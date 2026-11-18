@@ -218,6 +218,12 @@ python3 -I local-tools/boot-sheng.py out/flash/boot-v4-payload.bigwin-cdN-s2.img
 - 平板上的探测脚本拷过去用 `osascript -l JavaScript <脚本>` 跑：`tablet-icon-stress.js`（大量画图标，GPU 卡住的对照）、
   `tablet-ci-blur-probe.js`（Core Image 模糊这条路）、`tablet-pointer-probe.js`（指针跳动，结果用 `pointer-csv-stats.py` 比较）。
   触控板的报文间隔用 `ioreg` 读出来交给 `touchpad-timing.py` 解码。
+- 触控出问题时，运行中的系统上有两处能读：
+  - `tablet-ssh.py 'sysctl -n kern.unixnu_touch_diag'`：触控线程的一帧（帧计数、休眠计数、正在跟踪的手指、每个节点相对基线的差值）。
+    触控的统计行只写进板级日志，要下次开机后才读得到（`sysctl -b kern.unixnu_prev_log` 再用 `read-sheng-log.py --prev`）。
+  - WindowServer 的事件日志：在平板上 `log show --style compact --info --debug --predicate 'process == "WindowServer"' --start … > ws.txt`，
+    拿回来用 `windowserver-touch-log.py ws.txt [起 止]` 解出每帧命中测试的坐标（桌面点）。它每帧只记一两个点，用来看触点落在哪、什么时候出现和消失。
+  - 幽灵触点时的典型现象：`log show` 里内核每秒几十条 `IOHIDTransducerState overload`，`touchstats` 的 `pathsStillTouching` 一直不空，WindowServer 占满一个核。
 - 崩溃和卡顿报告、照片、录屏放到 `data/`（git 忽略）。
 
 同一份镜像两次开机的表现可能不同（卡顿、指针闪），下结论前同一份镜像至少开两次。
