@@ -479,10 +479,10 @@ index 79947ec..739c08d 100644
  		sfs.f_files = (user32_long_t)sfsp->f_files;
  		sfs.f_ffree = (user32_long_t)sfsp->f_ffree;
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 2b49e3c..e9d5b37 100644
+index 2b49e3c..b64a2fd 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -1943,3 +1943,160 @@ IOVnodeGetEntitlement(vnode_t vnode, int64_t off, const char *entitlement)
+@@ -1943,3 +1943,165 @@ IOVnodeGetEntitlement(vnode_t vnode, int64_t off, const char *entitlement)
  	}
  	return value;
  }
@@ -517,9 +517,9 @@ index 2b49e3c..e9d5b37 100644
 +		return NULL;
 +	}
 +	IOService *found = NULL;
-+	OSPtr<OSIterator> iter = IOService::getMatchingServices(matching);
++	OSIterator *iter = IOService::getMatchingServices(matching);
 +	matching->release();
-+	if (iter) {
++	if (iter != NULL) {
 +		while (OSObject *obj = iter->getNextObject()) {
 +			IOService *svc = OSDynamicCast(IOService, obj);
 +			if (svc != NULL && svc->metaCast("AppleAPFSVolume") != NULL) {
@@ -528,6 +528,7 @@ index 2b49e3c..e9d5b37 100644
 +				break;
 +			}
 +		}
++		iter->release();
 +	}
 +	return found;
 +}
@@ -607,35 +608,39 @@ index 2b49e3c..e9d5b37 100644
 +	    strcmp(base_mntfrom, sys_mntfrom) != 0) ? native_copy_apfs_volume(base_mntfrom) : NULL;
 +
 +	if (sys_vol != NULL && data_vol != NULL) {
-+		OSPtr<OSObject> uuid_obj = data_vol->copyProperty("UUID");
-+		OSString *group_uuid = OSDynamicCast(OSString, uuid_obj.get());
++		OSObject *uuid_obj = data_vol->copyProperty("UUID");
++		OSString *group_uuid = OSDynamicCast(OSString, uuid_obj);
 +		if (group_uuid != NULL) {
 +			native_set_apfs_volume_group_props(sys_vol, group_uuid, 1, "System", sys_mntfrom);
 +			native_set_apfs_volume_group_props(data_vol, group_uuid, 64, "Data", data_mntfrom);
 +			if (base_vol != NULL && base_vol != sys_vol) {
 +				native_set_apfs_volume_group_props(base_vol, group_uuid, 1, "System", sys_mntfrom);
 +			}
-+			OSPtr<IORegistryEntry> sys_container = sys_vol->copyParentEntry(gIOServicePlane);
-+			OSPtr<IORegistryEntry> data_container = data_vol->copyParentEntry(gIOServicePlane);
-+			if (sys_container && data_container && sys_container != data_container &&
++			IORegistryEntry *sys_container = sys_vol->copyParentEntry(gIOServicePlane);
++			IORegistryEntry *data_container = data_vol->copyParentEntry(gIOServicePlane);
++			if (sys_container != NULL && data_container != NULL && sys_container != data_container &&
 +			    sys_container->metaCast("AppleAPFSContainer") != NULL &&
 +			    data_container->metaCast("AppleAPFSContainer") != NULL) {
-+				data_vol->attachToParent(sys_container.get(), gIOServicePlane);
-+				sys_vol->attachToParent(data_container.get(), gIOServicePlane);
++				data_vol->attachToParent(sys_container, gIOServicePlane);
++				sys_vol->attachToParent(data_container, gIOServicePlane);
 +			}
 +			if (base_vol != NULL && base_vol != sys_vol) {
-+				OSPtr<IORegistryEntry> base_container = base_vol->copyParentEntry(gIOServicePlane);
-+				if (base_container && base_container != sys_container &&
++				IORegistryEntry *base_container = base_vol->copyParentEntry(gIOServicePlane);
++				if (base_container != NULL && base_container != sys_container &&
 +				    base_container != data_container &&
 +				    base_container->metaCast("AppleAPFSContainer") != NULL) {
-+					data_vol->attachToParent(base_container.get(), gIOServicePlane);
++					data_vol->attachToParent(base_container, gIOServicePlane);
 +				}
++				OSSafeReleaseNULL(base_container);
 +			}
++			OSSafeReleaseNULL(data_container);
++			OSSafeReleaseNULL(sys_container);
 +			IOLog("owner Data: APFS volume group %s (%s System, %s Data)\n",
 +			    group_uuid->getCStringNoCopy(),
 +			    sys_mntfrom != NULL ? sys_mntfrom : "?",
 +			    data_mntfrom != NULL ? data_mntfrom : "?");
 +		}
++		OSSafeReleaseNULL(uuid_obj);
 +	}
 +
 +	OSSafeReleaseNULL(base_vol);
