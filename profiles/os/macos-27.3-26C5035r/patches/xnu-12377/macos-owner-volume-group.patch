@@ -1,17 +1,18 @@
-The owner macOS System and Data mounts form one APFS volume group to userspace:
+The owner macOS System and Data mounts form one APFS volume group in IORegistry while keeping separate
+VFS inode namespaces for CarbonCore FileIDMap:
 - native_owner_macos_data_prepare marks the Data volume's block device Internal + Virtual Interface before
-  mount, mounts /System/Volumes/Data with MNT_DONTBROWSE, sets MNTK_SYSTEMDATA (MNT_EXT_ROOT_DATA_VOL) once
-  firmlinks are in place, and binds the active System volume (and its covered root volume under the SystemOS
-  union) with Data in IORegistry: shared VolGroupUUID (Data's UUID), RoleValue 1/64, Role System/Data,
-  VolGroupMntFromName, and secondary gIOServicePlane container links so IASFilesystemUtils, DistributionKit,
-  softwareupdated and PackageKit resolve the System/Data pair in both directions while keeping parents[0]
-  unchanged.
+  mount, and once firmlinks are in place binds the active System volume (and its covered root volume under
+  the SystemOS union) with Data in IORegistry: shared VolGroupUUID (Data's UUID), RoleValue 1/64, Role
+  System/Data, VolGroupMntFromName, and secondary gIOServicePlane container links so IASFilesystemUtils,
+  DistributionKit, softwareupdated and PackageKit resolve the System/Data pair in both directions while
+  keeping parents[0] unchanged. VFS MNT_EXT_ROOT_DATA_VOL and VOL_CAP_FMT_VOL_GROUPS stay unset because
+  the two volumes come from separate APFS containers with independent overlapping low inode numbers.
 - statfs, getfsstat, sysctl_vfs_ctlbyfsid and getattrlist report Data's shared container capacity and free
-  blocks on "/" while MNTK_SYSTEMDATA is live in mountlist (falling back to the root layer's own vfsstat once
-  Data unmounts at shutdown), and advertise VOL_CAP_FMT_VOL_GROUPS on both volumes.
+  blocks on "/" while /System/Volumes/Data is live in mountlist, falling back to the root layer's own
+  vfsstat once Data unmounts at shutdown.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 51f9cdf..5d83d98 100644
+index 51f9cdf..ed7412f 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -9663,6 +9663,9 @@ native_gpu_addon_release(void)
@@ -32,20 +33,10 @@ index 51f9cdf..5d83d98 100644
  	uint8_t payload[0x150] = {0};
  	user64_addr_t spec = scratch + 0x160;
  	uint16_t mode = 1;
-@@ -9694,7 +9698,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
- 	memcpy(payload + 0x144, &anonymous_owner, sizeof(anonymous_owner));
- 	memcpy(payload + 0x148, &anonymous_owner, sizeof(anonymous_owner));
- 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
--	    .flags = 0, .data = scratch + 0x200};
-+	    .flags = MNT_DONTBROWSE, .data = scratch + 0x200};
- 	int32_t result = 0;
- 	_Static_assert(sizeof(NATIVE_OWNER_DATA_MOUNT_POINT) <= 0x40, "mount point overlaps the device path");
- 	if ((error = copyout("apfs", request.type, 5)) ||
-@@ -9722,6 +9726,14 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+@@ -9722,6 +9726,13 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  		/* The root is the read-only system volume and its Data volume is mounted (kern_newsysctl.c). */
  		extern volatile int native_owner_rosv_state;
  		native_owner_rosv_state = 2;
-+		vfs_setmntsystemdata(data_mount);
 +		mount_t sys_mount = rootvnode != NULLVP ? vnode_mount(rootvnode) : NULL;
 +		mount_t base_mount = (sys_mount != NULL && (sys_mount->mnt_flag & MNT_UNION) &&
 +		    sys_mount->mnt_vnodecovered != NULLVP) ? vnode_mount(sys_mount->mnt_vnodecovered) : NULL;
@@ -57,37 +48,29 @@ index 51f9cdf..5d83d98 100644
  	if (!error) native_owner_macos_hardware_volume(p, scratch);
  	if (!error) native_owner_macos_vm_volume(p, scratch);
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
-index bf861ec..0a49f74 100644
+index bf861ec..77f1503 100644
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
-@@ -239,6 +239,9 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
+@@ -239,6 +239,7 @@ attrlist_pack_variable(struct _attrlist_buf *ab, const void *source, ssize_t cou
  
  #if XNU_TARGET_OS_OSX
  extern mount_t native_union_identity(mount_t mp);
-+extern bool native_is_owner_system_root(mount_t mp);
-+extern bool native_owner_has_systemdata(void);
 +extern void native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap);
  
  /*
   * The union that stands in for the volume of the object being packed (native_union_identity), or NULL: from the mount the file
-@@ -1134,6 +1137,15 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+@@ -1134,6 +1135,9 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  			VFS_DEBUG(ctx, vp, "ATTRLIST - ERROR: MAC framework returned %d", error);
  			goto out;
  		}
 +#endif
 +#if XNU_TARGET_OS_OSX
 +		native_owner_root_vfsattr(mnt, ctx, &vs);
-+		if (VFSATTR_IS_ACTIVE(&vs, f_capabilities) && VFSATTR_IS_SUPPORTED(&vs, f_capabilities) &&
-+		    ((mnt->mnt_kern_flag & MNTK_SYSTEMDATA) ||
-+		    (native_is_owner_system_root(mnt) && native_owner_has_systemdata()))) {
-+			vs.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
-+			vs.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_VOL_GROUPS;
-+		}
  #endif
  		/*
  		 * Did we ask for something the filesystem doesn't support?
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index 56d16c4..803ada7 100644
+index 56d16c4..c54b8ea 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -4933,6 +4933,10 @@ again:
@@ -95,7 +78,7 @@ index 56d16c4..803ada7 100644
  #if XNU_TARGET_OS_OSX
  mount_t native_union_identity(mount_t mp);
 +bool native_is_owner_system_root(mount_t mp);
-+bool native_owner_has_systemdata(void);
++bool native_is_owner_data_mount(mount_t scan);
 +bool native_owner_root_space(mount_t mp, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail);
 +void native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap);
  #endif
@@ -183,7 +166,7 @@ index 56d16c4..803ada7 100644
  			}
  			sfs->f_files = (user32_long_t)sp->f_files;
  			sfs->f_ffree = (user32_long_t)sp->f_ffree;
-@@ -7695,6 +7711,33 @@ vfs_update_vfsstat(mount_t mp, vfs_context_t ctx, __unused int eventtype)
+@@ -7695,6 +7711,31 @@ vfs_update_vfsstat(mount_t mp, vfs_context_t ctx, __unused int eventtype)
  		mp->mnt_vfsstat.f_fssubtype = va.f_fssubtype;
  	}
  
@@ -192,9 +175,7 @@ index 56d16c4..803ada7 100644
 +		mount_t dmp = NULL, scan;
 +		mount_list_lock();
 +		TAILQ_FOREACH(scan, &mountlist, mnt_list) {
-+			if ((scan->mnt_kern_flag & MNTK_SYSTEMDATA) &&
-+			    !(scan->mnt_kern_flag & MNTK_UNMOUNT) &&
-+			    !(scan->mnt_lflag & (MNT_LDEAD | MNT_LUNMOUNT))) {
++			if (native_is_owner_data_mount(scan)) {
 +				if (mount_iterref(scan, 1) == 0) {
 +					dmp = scan;
 +				}
@@ -217,7 +198,7 @@ index 56d16c4..803ada7 100644
  	return 0;
  }
  
-@@ -13589,3 +13632,154 @@ native_union_visflags(mount_t mp)
+@@ -13589,3 +13630,143 @@ native_union_visflags(mount_t mp)
  	}
  	return flags;
  }
@@ -229,7 +210,7 @@ index 56d16c4..803ada7 100644
 + * shared with /System/Volumes/Data; here the read-only SystemOS union on "/" has only its fixed
 + * image free space (~138 MiB), so installers (Command Line Tools, PackageKit, softwareupdated)
 + * reject "/" for multi-gigabyte installs unless "/" reports Data's container space while
-+ * MNTK_SYSTEMDATA is mounted. No mount_t is cached: mountlist is checked under mount_list_lock()
++ * /System/Volumes/Data is mounted. No mount_t is cached: mountlist is checked under mount_list_lock()
 + * so unmounting Data at shutdown falls back immediately to the root layer's own vfsstat.
 + */
 +bool
@@ -256,23 +237,16 @@ index 56d16c4..803ada7 100644
 +	return (count / to_bsize) * from_bsize + ((count % to_bsize) * from_bsize) / to_bsize;
 +}
 +
-+bool
-+native_owner_has_systemdata(void)
-+{
-+	mount_t scan;
-+	bool present = false;
++extern volatile int native_owner_rosv_state;
 +
-+	mount_list_lock();
-+	TAILQ_FOREACH(scan, &mountlist, mnt_list) {
-+		if ((scan->mnt_kern_flag & MNTK_SYSTEMDATA) &&
-+		    !(scan->mnt_kern_flag & MNTK_UNMOUNT) &&
-+		    !(scan->mnt_lflag & (MNT_LDEAD | MNT_LUNMOUNT))) {
-+			present = true;
-+			break;
-+		}
-+	}
-+	mount_list_unlock();
-+	return present;
++bool
++native_is_owner_data_mount(mount_t scan)
++{
++	return native_owner_rosv_state == 2 && scan != NULL &&
++	       !(scan->mnt_flag & MNT_RDONLY) &&
++	       !(scan->mnt_kern_flag & MNTK_UNMOUNT) &&
++	       !(scan->mnt_lflag & (MNT_LDEAD | MNT_LUNMOUNT)) &&
++	       strcmp(scan->mnt_vfsstat.f_mntonname, "/System/Volumes/Data") == 0;
 +}
 +
 +bool
@@ -289,9 +263,7 @@ index 56d16c4..803ada7 100644
 +	rbsize = mp->mnt_vfsstat.f_bsize;
 +	mount_list_lock();
 +	TAILQ_FOREACH(scan, &mountlist, mnt_list) {
-+		if (scan != mp && (scan->mnt_kern_flag & MNTK_SYSTEMDATA) &&
-+		    !(scan->mnt_kern_flag & MNTK_UNMOUNT) &&
-+		    !(scan->mnt_lflag & (MNT_LDEAD | MNT_LUNMOUNT)) &&
++		if (scan != mp && native_is_owner_data_mount(scan) &&
 +		    scan->mnt_vfsstat.f_blocks > 0) {
 +			dbsize = scan->mnt_vfsstat.f_bsize;
 +			dblocks = scan->mnt_vfsstat.f_blocks;
@@ -329,9 +301,7 @@ index 56d16c4..803ada7 100644
 +	}
 +	mount_list_lock();
 +	TAILQ_FOREACH(scan, &mountlist, mnt_list) {
-+		if (scan != mp && (scan->mnt_kern_flag & MNTK_SYSTEMDATA) &&
-+		    !(scan->mnt_kern_flag & MNTK_UNMOUNT) &&
-+		    !(scan->mnt_lflag & (MNT_LDEAD | MNT_LUNMOUNT))) {
++		if (scan != mp && native_is_owner_data_mount(scan)) {
 +			if (mount_iterref(scan, 1) == 0) {
 +				dmp = scan;
 +			}
@@ -479,7 +449,7 @@ index 79947ec..739c08d 100644
  		sfs.f_files = (user32_long_t)sfsp->f_files;
  		sfs.f_ffree = (user32_long_t)sfsp->f_ffree;
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 2b49e3c..b64a2fd 100644
+index 2b49e3c..2ee3c7a 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
 @@ -1943,3 +1943,165 @@ IOVnodeGetEntitlement(vnode_t vnode, int64_t off, const char *entitlement)

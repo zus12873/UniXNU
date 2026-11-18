@@ -37,8 +37,6 @@ class Macos27SystemIntegrationTest(unittest.TestCase):
             '--- a/bsd/vfs/vfs_subr.c',
             '--- a/bsd/vfs/vfs_syscalls.c',
             '--- a/bsd/vfs/vfs_attrlist.c',
-            'MNT_DONTBROWSE',
-            'vfs_setmntsystemdata(data_mount)',
             'native_owner_macos_data_device_internal',
             'native_owner_macos_volume_group',
             '"VolGroupUUID"',
@@ -47,12 +45,22 @@ class Macos27SystemIntegrationTest(unittest.TestCase):
             '"Physical Interconnect Location"',
             '"Virtual Interface"',
             'attachToParent',
+            'native_is_owner_data_mount',
             'native_owner_root_space',
             'native_owner_root_vfsattr',
-            'VOL_CAP_FMT_VOL_GROUPS',
-            'MNTK_SYSTEMDATA',
         ):
             self.assertIn(marker, text)
+
+        # Separate APFS containers have independent overlapping inode numbers (both start at ino 2);
+        # advertising VFS MNT_EXT_ROOT_DATA_VOL or VOL_CAP_FMT_VOL_GROUPS causes CarbonCore FileIDMap
+        # in coreservicesd to merge their inode namespaces and spin on zero entry refs.
+        diff_body = text[text.index('diff --git'):]
+        for forbidden in (
+            'vfs_setmntsystemdata(',
+            'VOL_CAP_FMT_VOL_GROUPS',
+            'MNT_DONTBROWSE',
+        ):
+            self.assertNotIn(forbidden, diff_body)
 
     def test_credential_manager_prelink_and_in_kernel_engine_defaults(self):
         profile = tomllib.loads((PROFILE_DIR / 'profile.toml').read_text())
