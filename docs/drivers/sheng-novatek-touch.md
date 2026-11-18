@@ -133,6 +133,8 @@ volatile int native_touch_ids[NVT_SLOTS];
 The writer increments the sequence before and after the update, so the reader detects a torn snapshot. `ShengHidInput` reads the snapshot and emits digitizer reports.
 
 On sheng, enable `tlog=1` with diagnostic export to capture `kernel.touchpath.bin`.
+
+`sysctl -n kern.unixnu_touch_diag` prints one scan of the running system: frame and doze counters, the tracked fingers, and the difference of every node from the reference with its extremes. The read waits up to two seconds for the next scan.
 Run `python3 scripts/decode-sheng-touchpath.py kernel.touchpath.bin --jsonl paths.jsonl` from the device repository.
 Each row follows a physical contact from its first observed centroid in units of 0.1 panel pixel.
 It includes raw and filtered displacement, holds, release, edge classification and the HID submission result.
