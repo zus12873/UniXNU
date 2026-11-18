@@ -146,6 +146,8 @@ python3 -I local-tools/record-build-provenance.py cdN-images --artifact out/flas
 
 同一份固件打出的镜像大小都一样，分辨哪个镜像装的是哪份载荷，只能靠 `bootimg-contents.py --payload`。
 
+内核里某条日志的格式串落在哪一节，用 `macho-string-section.py <内核> '<格式串的开头>'` 看。内核日志只有格式串在发日志的镜像的 `__TEXT` 段里才进统一日志（XNU `libkern/os/log.c` 的 `resolve_dso`），应当是 `com.apple.kernel:__TEXT,__cstring`；落在 `__DATA_CONST` 的那一行只进内核消息缓冲区。
+
 ## 6. 上机：只从内存启动
 
 **每次到 fastboot 先读槽位**（按电源键加音量下键进 fastboot）：
