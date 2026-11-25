@@ -183,5 +183,33 @@ int main(void) {
             self.assertIn('PASS: vmm-hide matcher', run.stdout)
 
 
+    def test_apple_topcase_v2_trackpad_personalities_prelinked(self):
+        profile = tomllib.loads((PROFILE_DIR / 'profile.toml').read_text())
+        roots = profile['kernel']['prelink']['roots']
+        self.assertIn('com.apple.driver.AppleTopCaseDriverV2', roots)
+        self.assertNotIn('com.apple.driver.AppleActuatorDriver', roots)
+
+        kc_path = Path('/Volumes/UniXNUBuild/unixnu-out/ipsw/26C5035r/kernelcache.decompressed')
+        if kc_path.is_file():
+            from fileset_emit import dependency_closure, prelink_info, rebase_collection
+            from kc_image import Image
+            cache = Image(kc_path.read_bytes())
+            closure = dependency_closure(cache, roots)
+            rebased, _, _ = rebase_collection(cache, cache.base, closure=closure, roots=roots)
+            _, meta = prelink_info(rebased)
+            entries = {e['CFBundleIdentifier']: e for e in meta['_PrelinkInfoDictionary']}
+            self.assertIn('com.apple.driver.AppleTopCaseDriverV2', entries)
+            personalities = entries['com.apple.driver.AppleTopCaseDriverV2'].get('IOKitPersonalities', {})
+            self.assertIn('Mac MTP MT - Mac17,11', personalities)
+            self.assertIn('Mac MTP MT - TopCase - MTP', personalities)
+            for name, item in personalities.items():
+                target = item.get('CFBundleIdentifierKernel') or item.get('CFBundleIdentifier')
+                self.assertNotIn(
+                    target,
+                    ('com.apple.driver.AppleActuatorDriver', 'com.apple.driver.AppleUSBTopCaseDriver'),
+                    f'dangling personality {name} -> {target} was not pruned',
+                )
+
+
 if __name__ == '__main__':
     unittest.main()
