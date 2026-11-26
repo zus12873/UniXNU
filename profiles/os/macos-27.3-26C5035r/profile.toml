@@ -169,10 +169,8 @@
 "atomic-firmware-update-support" = 1
 "ptp-large-files" = 1
 
-# The 20-byte product id of K114cAP, from DeviceTree.k114cap. FairPlayIOKit::GetProductID reads IODeviceTree:/product for it
-# and requires exactly 20 bytes.
-["adt"."product"."bytes"]
-"product-id" = "d7d8c529da92e037b5c4ef4d7b51765b657f1de5"
+# No product-id (K114cAP's is d7d8c529…1de5): with it, Photos turns on full HDR (IPXDefaultViewFullHDR) and raises
+# CAMetalLayerInvalid "unsupported extended range format" when it opens the library.
 
 
 # Apple sources of the macOS 26.5 release that pairs with xnu-12377.121.6.

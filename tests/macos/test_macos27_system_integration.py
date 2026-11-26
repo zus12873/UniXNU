@@ -82,7 +82,8 @@ class Macos27SystemIntegrationTest(unittest.TestCase):
         defaults = dict(typed_properties({k: v for k, v in adt['defaults'].items() if k in ('u32', 'bytes')}))
         product = dict(typed_properties({k: v for k, v in adt['product'].items() if k in ('u32', 'bytes')}))
         self.assertEqual(defaults.get('fp-identity-scrambler-version'), (2).to_bytes(4, 'little'))
-        self.assertEqual(product.get('product-id'), bytes.fromhex('d7d8c529da92e037b5c4ef4d7b51765b657f1de5'))
+        # Not product-id: with it, Photos turns on full HDR and asks CAMetalLayer for an extended-range format it refuses.
+        self.assertNotIn('product-id', product)
 
     def test_device_tree_property_miss_report_patch(self):
         series = [
