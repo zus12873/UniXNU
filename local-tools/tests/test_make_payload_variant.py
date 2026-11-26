@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,7 +32,7 @@ KERNEL_PATH = 'EFI/UniXNU/Payloads/kernel.macho'
 ARGS = 'debug=0x14e vm_compression_limit=1572864'
 
 
-def make_adt(size=0x240000000, floor=0x8C0000000):
+def make_adt(size=0x240000000, floor=0x8C0000000, sip0=0):
     return node('device-tree', [('model', b'fixture\0')], [
         # A node in front of /chosen with a property of the same name as one of /chosen.
         node('cpus', [('darwinboot-memory-floor', struct.pack('<Q', 0x1000))], [node('cpu0')]),
@@ -44,11 +45,23 @@ def make_adt(size=0x240000000, floor=0x8C0000000):
             ('darwinboot-memory-floor', struct.pack('<Q', floor)),
             # A darwinboot-* 8-byte property without rules of its own: any 64-bit value goes.
             ('darwinboot-fixture-word', struct.pack('<Q', 5)),
-        ], [node('memory-map', [('RAMDisk', bytes(16))])]),
+        ], [node('memory-map', [('RAMDisk', bytes(16))]),
+            # The local boot policy, as the payloads have it: lp-sip0 is 8 bytes, lp-sip1 4.
+            node('asmb', [('lp-sip0', struct.pack('<Q', sip0)), ('lp-sip1', struct.pack('<I', 1))])]),
     ])
 
 
 ADT = make_adt()
+
+
+def asmb_offset(blob, name):
+    """Where the value of the property name of /chosen/asmb starts in blob, read with adt-chosen.py's reader."""
+    spec = spec_from_file_location('adt_chosen', ADT_TOOL)
+    reader = module_from_spec(spec)
+    spec.loader.exec_module(reader)
+    asmb = [child for child in reader.find_chosen(blob)[1]
+            if dict((key, value) for key, value, _ in child[0]).get('name') == b'asmb\0']
+    return [offset for key, _, offset in asmb[0][0] if key == name][0]
 KERNEL = bytes((i * 13 + 5) & 0xff for i in range(1 << 20))
 
 # Stands in for mcopy: a write into the volume (-Q) does what was asked and also overwrites another file of the volume.
@@ -181,6 +194,43 @@ class MakePayloadVariant(unittest.TestCase):
         self.assertEqual(sha256(self.base.read_bytes()), self.base_sha)
         self.assertEqual({k: v for k, v in volume_files(data).items() if k not in (ADT_PATH, TOML_PATH)},
                          {k: v for k, v in volume_files(self.base.read_bytes()).items() if k not in (ADT_PATH, TOML_PATH)})
+
+    def test_sets_lp_sip0_and_nothing_else(self):
+        self.make_base()
+        result = self.run_tool('--sip0', '2')
+        self.assertEqual(self.last_line(result), 'adt: lp-sip0=0x2, args: unchanged, replaced: unchanged')
+        adt = self.read(self.out, ADT_PATH)
+        offset = asmb_offset(ADT, 'lp-sip0')
+        self.assertEqual(len(adt), len(ADT))
+        # 0 to 2 changes the low byte of lp-sip0 and nothing else: lp-sip1 and /chosen keep their bytes.
+        self.assertEqual([i for i in range(len(ADT)) if adt[i] != ADT[i]], [offset])
+        self.assertEqual(struct.unpack_from('<Q', adt, offset)[0], 2)
+        self.assertEqual(adt, make_adt(sip0=2))
+        self.assertEqual(self.read(self.out, TOML_PATH), toml())
+        self.assertEqual(sha256(self.read(self.out, KERNEL_PATH)), sha256(KERNEL))
+
+    def test_sip0_together_with_set_and_arg(self):
+        self.make_base()
+        result = self.run_tool('--set', 'darwinboot-memory-size=0x1E0000000', '--sip0', '0x2', '--arg', 'memory-outside=0')
+        self.assertEqual(self.last_line(result), 'adt: darwinboot-memory-size=0x1e0000000 lp-sip0=0x2, '
+                         'args: memory-outside=0, replaced: unchanged')
+        self.assertEqual(self.read(self.out, ADT_PATH), make_adt(size=0x1E0000000, sip0=2))
+        self.assertEqual(self.read(self.out, TOML_PATH), toml(f'memory-outside=0 {ARGS}'))
+
+    def test_refuses_bad_sip0(self):
+        self.make_base()
+        for text in ('-1', '0x100000000', 'abc', ''):
+            with self.subTest(text=text):
+                self.assertRefused(self.run_tool('--sip0', text), 'not an integer between 0 and 0xffffffff')
+        policy = [('lp-sip0', bytes(8))]
+        for children, word in (([], 'asmb'),
+                               ([node('asmb', [('lp-sip1', bytes(4))])], 'lp-sip0'),
+                               ([node('asmb', [('lp-sip0', bytes(4))])], '8 bytes'),
+                               ([node('asmb', policy), node('asmb', policy)], '2 /chosen/asmb nodes'),
+                               ([node('asmb', policy * 2)], '2 properties named lp-sip0')):
+            with self.subTest(word=word):
+                self.make_base(adt=node('device-tree', [], [node('chosen', [('fixture', bytes(4))], children)]))
+                self.assertRefused(self.run_tool('--sip0', '2'), word)
 
     def test_argument_only(self):
         self.make_base()

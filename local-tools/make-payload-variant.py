@@ -2,13 +2,18 @@
 """Derive a variant of a payload volume that differs only in a few device tree values and in the boot arguments.
 
     make-payload-variant.py BASE OUT [--set NAME=VALUE]... [--arg NAME=VALUE]... [--replace-arg NAME=VALUE]...
-                            [--remove-arg NAME]...
+                            [--remove-arg NAME]... [--sip0 VALUE]
 
 BASE is a payload volume (a FAT image holding EFI/UniXNU). OUT is a copy of it in which only two files change:
   --set NAME=VALUE          the 8-byte property NAME (darwinboot-*) of /chosen in Payloads/kernel.macho.adt becomes VALUE
                             (int(VALUE, 0), 0 to 2^64-1, little endian). The file keeps its length. darwinboot-memory-size
                             and darwinboot-memory-floor must also pass the device tree generator's own rules
                             (scripts/unixnu/devicetree.py memory_size and memory_floor).
+  --sip0 VALUE              the 8-byte lp-sip0 of /chosen/asmb in the same file becomes VALUE (int(VALUE, 0), 0 to
+                            0xffffffff). It is the SIP bit mask of the local boot policy: XNU's csr_bootstrap (kern_csr.c)
+                            takes its low 32 bits as the configuration. 2 (CSR_ALLOW_UNRESTRICTED_FS) turns off only the
+                            filesystem protection, for one maintenance boot that changes a protected path such as
+                            /Library/Apple; the payloads keep 0, every protection on.
   --arg NAME=VALUE          NAME=VALUE is put in front of the content of every `args = "..."` line of unixnu.toml; several
                             --arg keep their command-line order. NAME alone (no =VALUE) is allowed.
   --replace-arg NAME=VALUE  the argument named NAME, which every `args = "..."` line must hold exactly once, becomes
@@ -16,12 +21,13 @@ BASE is a payload volume (a FAT image holding EFI/UniXNU). OUT is a copy of it i
   --remove-arg NAME         the argument named NAME, which every `args = "..."` line must hold exactly once, leaves the
                             line with the blanks that separated it from its neighbour. It makes room under the 1000-byte
                             limit for the arguments a test image adds.
-With only --set unixnu.toml is not rewritten, without --set the device tree is not rewritten. The two files written get
+With only --set or --sip0 unixnu.toml is not rewritten, without them the device tree is not rewritten. The two files written get
 the modification time 1980-01-01 00:00 UTC, so the same command on the same BASE gives the same OUT byte for byte.
 
 It refuses, and leaves no OUT, when OUT or OUT.tmp exists or OUT is BASE, when there is nothing to change, when a property
 is missing, appears twice, is not 8 bytes long or does not start with darwinboot-, when a value is not a 64-bit integer or
-breaks the generator's rule for it, when an argument is malformed, named data-reset, named like one the kernel build
+breaks the generator's rule for it, when /chosen/asmb or its lp-sip0 is missing, appears twice or lp-sip0 is not 8 bytes
+long, when the --sip0 value is not an integer from 0 to 0xffffffff, when an argument is malformed, named data-reset, named like one the kernel build
 refuses (validation_disables, serverperfmode, lcks), given twice, or added under a name already on a line, when a replaced
 or removed argument is not on every line exactly once, when a removed name is also added or replaced, when data-reset is anywhere in unixnu.toml, when unixnu.toml is not UTF-8 or
 assigns args in another shape than `args = "..."` (column 0, nothing behind the closing quote), when a line would pass 1000
@@ -253,21 +259,42 @@ def new_toml(toml, arguments, replacements, removals=()):
     return b''.join(lines)
 
 
-def new_adt(reader, blob, values):
-    if not values:
+def parse_sip0(text):
+    """--sip0 VALUE: the SIP bit mask of the local boot policy, of which XNU uses 32 bits."""
+    try:
+        number = int(text, 0)
+    except ValueError:
+        number = -1
+    if not 0 <= number <= 0xffffffff:
+        raise Refusal(f'--sip0 {text}: not an integer between 0 and 0xffffffff')
+    return number
+
+
+def put_word(patched, properties, name, number, where):
+    """Overwrite the one 8-byte property name of a node (properties as read_node gives them) with number."""
+    found = [(value, offset) for key, value, offset in properties if key == name]
+    if len(found) != 1:
+        raise Refusal(f'{where} has {len(found)} properties named {name}, expected 1')
+    if len(found[0][0]) != 8:
+        raise Refusal(f'{where} {name} is {len(found[0][0])} bytes long, expected 8 bytes')
+    struct.pack_into('<Q', patched, found[0][1], number)
+
+
+def new_adt(reader, blob, values, sip0=None):
+    if not values and sip0 is None:
         return blob
     try:
-        properties = reader.find_chosen(blob)[0]
+        chosen = reader.find_chosen(blob)
     except reader.Malformed as error:
         raise Refusal(f'the device tree: {error}') from None
     patched = bytearray(blob)
     for name, number in values.items():
-        found = [(value, offset) for key, value, offset in properties if key == name]
-        if len(found) != 1:
-            raise Refusal(f'/chosen has {len(found)} properties named {name}, expected 1')
-        if len(found[0][0]) != 8:
-            raise Refusal(f'/chosen {name} is {len(found[0][0])} bytes long, expected 8')
-        struct.pack_into('<Q', patched, found[0][1], number)
+        put_word(patched, chosen[0], name, number, '/chosen')
+    if sip0 is not None:
+        asmb = [child for child in chosen[1] if dict((key, value) for key, value, _ in child[0]).get('name') == b'asmb\0']
+        if len(asmb) != 1:
+            raise Refusal(f'the device tree has {len(asmb)} /chosen/asmb nodes, expected 1')
+        put_word(patched, asmb[0][0], 'lp-sip0', sip0, '/chosen/asmb')
     return bytes(patched)
 
 
@@ -283,7 +310,7 @@ def extract_all(volume, into):
     return tree(into)
 
 
-def make_variant(base, out, values, arguments, replacements, removals=()):
+def make_variant(base, out, values, arguments, replacements, removals=(), sip0=None):
     reader = load_reader()
     temporary = out.with_name(out.name + '.tmp')
     if os.path.lexists(temporary):
@@ -305,7 +332,7 @@ def make_variant(base, out, values, arguments, replacements, removals=()):
             for path in (ADT, TOML):
                 if old.get(path) is None:
                     raise Refusal(f'BASE has no file ::/{path}')
-            adt = new_adt(reader, (work / 'old' / ADT).read_bytes(), values)
+            adt = new_adt(reader, (work / 'old' / ADT).read_bytes(), values, sip0)
             toml = new_toml((work / 'old' / TOML).read_bytes(), arguments, replacements, removals)
             for path, content in ((ADT, adt), (TOML, toml)):
                 if content != (work / 'old' / path).read_bytes():
@@ -347,15 +374,17 @@ def main():
     parser.add_argument('--arg', action='append', default=[], metavar='NAME=VALUE')
     parser.add_argument('--replace-arg', action='append', default=[], metavar='NAME=VALUE')
     parser.add_argument('--remove-arg', action='append', default=[], metavar='NAME')
+    parser.add_argument('--sip0', metavar='VALUE')
     args = parser.parse_args()
     try:
         if not args.base.is_file():
             raise Refusal(f'BASE {args.base} does not exist')
         if args.out.exists() or args.out.is_symlink():
             raise Refusal(f'OUT {args.out} exists' + (' (it is BASE)' if same_file(args.base, args.out) else ''))
-        if not args.set and not args.arg and not args.replace_arg and not args.remove_arg:
-            raise Refusal('nothing to do: give --set, --arg, --replace-arg or --remove-arg')
+        if not args.set and not args.arg and not args.replace_arg and not args.remove_arg and args.sip0 is None:
+            raise Refusal('nothing to do: give --set, --arg, --replace-arg, --remove-arg or --sip0')
         values = parse_sets(args.set)
+        sip0 = None if args.sip0 is None else parse_sip0(args.sip0)
         arguments = parse_arguments(args.arg, '--arg')
         replacements = parse_arguments(args.replace_arg, '--replace-arg')
         both = set(map(argument_name, arguments)) & set(map(argument_name, replacements))
@@ -367,12 +396,13 @@ def main():
             raise Refusal(f'{" ".join(sorted(both))} is given to --remove-arg and to --arg or --replace-arg')
         if not shutil.which('mcopy'):
             raise Refusal('mcopy not found (brew install mtools)')
-        size, digest = make_variant(args.base, args.out, values, arguments, replacements, removals)
+        size, digest = make_variant(args.base, args.out, values, arguments, replacements, removals, sip0)
     except Refusal as refusal:
         sys.exit(f'{PREFIX}{refusal}')
     except OSError as error:
         sys.exit(f'{PREFIX}{describe(error)}')
-    changes = ' '.join(f'{name}={number:#x}' for name, number in values.items()) or 'unchanged'
+    changes = ' '.join([f'{name}={number:#x}' for name, number in values.items()] +
+                       ([] if sip0 is None else [f'lp-sip0={sip0:#x}'])) or 'unchanged'
     print(f'{args.out}: {size} bytes, sha256 {digest}, adt: {changes}, args: {" ".join(arguments) or "unchanged"}, '
           f'replaced: {" ".join(replacements) or "unchanged"}' + (f', removed: {" ".join(removals)}' if removals else ''))
 
