@@ -74,6 +74,18 @@ class Macos27SystemIntegrationTest(unittest.TestCase):
         defaults_u32 = profile.get('adt', {}).get('defaults', {}).get('u32', {})
         self.assertEqual(defaults_u32.get('insecure_hpr'), 1)
 
+    def test_apple_key_store_state_catalog_and_submodule_alignment(self):
+        catalog = tomllib.loads((ROOT / 'components.toml').read_text())
+        by_id = {c['id']: c for c in catalog['component']}
+        self.assertIn('AppleKeyStoreState', by_id)
+        aks = by_id['AppleKeyStoreState']
+        self.assertIn('macos-27.3-26C5035r', aks['os_abi'])
+        head = subprocess.check_output(
+            ['git', '-C', str(ROOT / aks['path']), 'rev-parse', 'HEAD'],
+            text=True,
+        ).strip()
+        self.assertEqual(aks['revision'], head)
+
     def test_fairplay_iokit_prelink_and_vmm_present_filter_patch(self):
         profile = tomllib.loads((PROFILE_DIR / 'profile.toml').read_text())
         roots = profile['kernel']['prelink']['roots']

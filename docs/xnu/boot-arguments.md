@@ -68,6 +68,7 @@ Use `amfi_get_out_of_my_way=1` only in a diagnostic boot. It changes the securit
 | `touch-hid=1` | Publishes touch contacts to HID |
 | `aks=1` | Enables the AKS path |
 | `aks-sls=<n>` | Selects the reported lock state; 3 means no passcode |
+| `aks-user-notfound=<0\|1>` | Overrides per-user bag (`< -3`) `NotFound` answers (default 1 on macOS, 0 elsewhere) |
 | `usb=<n>` | Runs QcomDwc3; 2 adds register sampling, 3 also cycles the bus once |
 | `usb-host=<s>` | Forces USB host mode after a delay |
 | `usb-back=<s>` | Returns to the cable's role after this time in forced host mode |

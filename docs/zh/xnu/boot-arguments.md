@@ -68,6 +68,7 @@ mtype -i out/<device>/<os_profile>/<config>/payload/payload.img ::/EFI/UniXNU/un
 | `touch-hid=1` | 把触控点发布到 HID |
 | `aks=1` | 启用 AKS 路径 |
 | `aks-sls=<n>` | 选择上报的锁定状态；3 表示无密码 |
+| `aks-user-notfound=<0\|1>` | 覆盖按用户 keybag 句柄（`< -3`）返回 `NotFound` 的开关（macOS 默认 1，其余默认 0） |
 | `usb=<n>` | 运行 QcomDwc3；2 增加寄存器采样，3 另外让总线断开重连一次 |
 | `usb-host=<s>` | 延时后强制进入 USB 主机模式 |
 | `usb-back=<s>` | 强制主机模式持续该时间后，回到线缆决定的角色 |

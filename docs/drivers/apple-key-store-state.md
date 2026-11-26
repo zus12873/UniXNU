@@ -10,7 +10,7 @@ The component handles AppleKeyStore selectors and the state callbacks used by th
 
 Key wrapping is software: the device key derives from the identity the board returns through `native_aks_device_id`, and the keychain uses it to store and read items. This is not hardware data protection. Reference key operations and device lock are unsupported.
 
-On iPadOS without a keybag the board sets `aks-sls=3`, which reports no passcode. On macOS the device lock state stays at `0` (unlocked) while per-user session handles (`< -3`, such as `-501`) return `kIOReturnNotFound` so `MobileKeyBag` reports `NotFound` (`-8`) instead of claiming an empty passcode or a missing per-user SEP keybag.
+Without a keybag the board sets `aks-sls=3`, which reports no passcode on device-level state queries (`-3..0`). On macOS builds (`XNU_TARGET_OS_OSX`), selectors `17` and `35` return `kIOReturnNotFound` (`0xe00002f0`) for per-user bag handles (`< -3`) so `LocalAuthentication` verifies the login password through PAM/OpenDirectory; optional weak callbacks `native_aks_per_user_not_found` (`aks-user-notfound=0` disables it on `sheng`) and `native_aks_call_detail` expose board overrides and per-handle telemetry.
 
 ## Integration
 

@@ -10,7 +10,7 @@
 
 密钥封装由软件完成：设备密钥来自板级通过 `native_aks_device_id` 返回的标识，keychain 用它存取条目。这不是硬件数据保护。不支持引用密钥操作和设备锁定。
 
-在无 keybag 的 iPadOS 上，板级设置 `aks-sls=3` 上报无密码；在 macOS 上设备级锁态保持默认 `0`（已解锁），对用户会话负句柄（`< -3`，如 `-501`）返回 `kIOReturnNotFound`，使 `MobileKeyBag` 上报 `NotFound`（`-8`）而非空密码或不存在的用户 SEP keybag。
+没有 keybag 时，板级设置 `aks-sls=3`，在整机状态查询（句柄 `-3..0`）上上报无密码。在 macOS 构建（`XNU_TARGET_OS_OSX`）下，selector `17` 和 `35` 对按用户的 keybag 句柄（`< -3`）返回 `kIOReturnNotFound`（`0xe00002f0`），使 `LocalAuthentication` 回退通过 PAM/OpenDirectory 校验登录密码；可选弱符号回调 `native_aks_per_user_not_found`（`sheng` 上可通过 `aks-user-notfound=0` 关闭）和 `native_aks_call_detail` 提供板级覆盖与句柄诊断统计。
 
 ## 集成
 
