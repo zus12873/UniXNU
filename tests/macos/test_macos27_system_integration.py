@@ -74,6 +74,16 @@ class Macos27SystemIntegrationTest(unittest.TestCase):
         defaults_u32 = profile.get('adt', {}).get('defaults', {}).get('u32', {})
         self.assertEqual(defaults_u32.get('insecure_hpr'), 1)
 
+    def test_fairplay_identity_properties_from_the_k114c_device_tree(self):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from unixnu.devicetree import typed_properties
+
+        adt = tomllib.loads((PROFILE_DIR / 'profile.toml').read_text())['adt']
+        defaults = dict(typed_properties({k: v for k, v in adt['defaults'].items() if k in ('u32', 'bytes')}))
+        product = dict(typed_properties({k: v for k, v in adt['product'].items() if k in ('u32', 'bytes')}))
+        self.assertEqual(defaults.get('fp-identity-scrambler-version'), (2).to_bytes(4, 'little'))
+        self.assertEqual(product.get('product-id'), bytes.fromhex('d7d8c529da92e037b5c4ef4d7b51765b657f1de5'))
+
     def test_apple_key_store_state_catalog_and_submodule_alignment(self):
         catalog = tomllib.loads((ROOT / 'components.toml').read_text())
         by_id = {c['id']: c for c in catalog['component']}

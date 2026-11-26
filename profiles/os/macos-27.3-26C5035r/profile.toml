@@ -120,6 +120,10 @@
 
 ["adt"."defaults"."u32"]
 "insecure_hpr" = 1
+# DeviceTree.k114cap sets this in /defaults; fairplaydeviceidentityd reads IODeviceTree:/defaults for it. Without it, the
+# first FairPlay Streaming key request logs three FairPlayIOKit getDeviceProperty misses (-42651, FairPlayUtilities.cpp:44:
+# the node exists, the property does not).
+"fp-identity-scrambler-version" = 2
 
 
 ["adt"."product"]
@@ -164,6 +168,11 @@
 "dual-iboot-support" = 1
 "atomic-firmware-update-support" = 1
 "ptp-large-files" = 1
+
+# The 20-byte product id of K114cAP, from DeviceTree.k114cap. FairPlayIOKit::GetProductID reads IODeviceTree:/product for it
+# and requires exactly 20 bytes.
+["adt"."product"."bytes"]
+"product-id" = "d7d8c529da92e037b5c4ef4d7b51765b657f1de5"
 
 
 # Apple sources of the macOS 26.5 release that pairs with xnu-12377.121.6.
