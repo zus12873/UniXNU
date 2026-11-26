@@ -84,6 +84,31 @@ class Macos27SystemIntegrationTest(unittest.TestCase):
         self.assertEqual(defaults.get('fp-identity-scrambler-version'), (2).to_bytes(4, 'little'))
         self.assertEqual(product.get('product-id'), bytes.fromhex('d7d8c529da92e037b5c4ef4d7b51765b657f1de5'))
 
+    def test_device_tree_property_miss_report_patch(self):
+        series = [
+            line.strip()
+            for line in (PROFILE_DIR / 'patches/xnu/series').read_text().splitlines()
+            if line.strip() and not line.strip().startswith('#')
+        ]
+        entry = '../xnu-12377/iokit-dt-property-miss-report.patch'
+        self.assertIn(entry, series)
+        text = (PROFILE_DIR / 'patches/xnu-12377/iokit-dt-property-miss-report.patch').read_text()
+        added = '\n'.join(line[1:] for line in text.splitlines() if line.startswith('+') and not line.startswith('+++'))
+        self.assertIn('+++ b/iokit/Kernel/IORegistryEntry.cpp', text)
+        # The ring the board's kern.unixnu_dt_miss reads (DtMissExport.h has the same 64-byte layout).
+        for marker in ('struct unixnu_dt_miss unixnu_dt_misses[64];', 'uint32_t unixnu_dt_miss_seq;',
+                       'static_assert(sizeof(struct unixnu_dt_miss) == 64',
+                       'static_assert(offsetof(struct unixnu_dt_miss, key) == 32'):
+            self.assertIn(marker, added)
+        # Only a miss of the by-name lookup is noted, after the symbol is released, with the caller's address.
+        self.assertIn('if (!obj && aKey) {\n\t\tunixnu_note_dt_miss(this, aKey, __builtin_return_address(0));', added)
+        # The writer clears seq before the fields and publishes it last.
+        clear, fence, publish = (added.index('os_atomic_store(&slot->seq, 0u, relaxed);'),
+                                 added.index('os_atomic_thread_fence(release);'),
+                                 added.index('os_atomic_store(&slot->seq, seq, release);'))
+        self.assertLess(clear, fence)
+        self.assertLess(fence, publish)
+
     def test_apple_key_store_state_catalog_and_submodule_alignment(self):
         catalog = tomllib.loads((ROOT / 'components.toml').read_text())
         by_id = {c['id']: c for c in catalog['component']}
