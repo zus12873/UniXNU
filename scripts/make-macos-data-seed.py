@@ -8,11 +8,15 @@ such as _windowserver), so the copy keeps them: run this as root, for example wi
 installation state; keep it for later builds as make-data-seed.py describes.
 
 The seed travels in every payload beside the kernel, and the packed format holds at most 256 MiB, so the
-template (about 0.8 GiB) is not copied whole. Files below KEEP stay real files, as the system writes them;
-every other file becomes a symbolic link to the same file in the system volume's template, as macOS does
-for the paths of Data.symlink-patterns. The directories of READONLY, signed bundles that only system updates
-change, become one link each to their template directory instead: a link inside a bundle points outside it,
-and code signature validation (kernelmanagerd's kext validation of /Library/Apple) refuses such bundles.
+template (about 0.8 GiB) is not copied whole. Files below KEEP stay real files, as the system writes them.
+Library/Apple (about 53 MB) is one of them: PackageKit keeps the install sandboxes and the receipts of
+Apple-signed packages in /Library/Apple/System/Library, and a link there to the read-only system volume ends
+every such install (Command Line Tools, XProtect) with PKInstallErrorDomain code 100. Every other file
+becomes a symbolic link to the same file in the system volume's template, as macOS does for the paths of
+Data.symlink-patterns. The directories of READONLY, signed bundles that only system updates change, become
+one link each to their template directory instead: a link inside a bundle points outside it, and code
+signature validation (kernelmanagerd's kext validation of /Library/Apple) refuses such bundles, which is
+also why Library/Apple is copied whole rather than linked file by file.
 The copy is made in a scratch volume first and copied again into the seed's image, so the seed holds no
 blocks of the replaced files. --volume-uuid gives the Data volume the UUID the kernel mounts
 (CONFIG_XNU_OWNER_DATA_VOLUME_UUID), so a new seed can replace an older one without a kernel build.
@@ -55,7 +59,7 @@ sys.path.insert(0, str(ROOT / 'drivers/DarwinBoot/Test'))
 import packed_ramdisk  # noqa: E402
 
 TEMPLATE = 'System/Library/Templates/Data'
-KEEP = ('private/', 'Users/', 'Library/Preferences/', 'Library/Keychains/')
+KEEP = ('private/', 'Users/', 'Library/Preferences/', 'Library/Keychains/', 'Library/Apple/')
 DSLOCAL = 'private/var/db/dslocal/nodes/Default'
 SETUP_SKIP = 'Library/Managed Preferences/com.apple.SetupAssistant.managed.plist'
 LOGINWINDOW_PREFS = 'Library/Preferences/com.apple.loginwindow.plist'
@@ -67,7 +71,7 @@ SETUP_SKIP_ITEMS = ['Accessibility', 'AdditionalPrivacySettings', 'Appearance', 
                     'DisplayTone', 'EnableLockdownMode', 'FileVault', 'iCloudDiagnostics', 'iCloudStorage', 'Intelligence', 'Location',
                     'OSShowcase', 'Privacy', 'Restore', 'Safety', 'ScreenTime', 'Siri', 'SoftwareUpdate', 'TermsOfAddress', 'TextSize',
                     'TOS', 'TouchIDPrompt', 'UnlockWithWatch', 'Wallpaper', 'Welcome']
-READONLY = ('Library/Apple', 'Library/Application Support/Apple', 'Library/Documentation', 'Library/WebServer')
+READONLY = ('Library/Application Support/Apple', 'Library/Documentation', 'Library/WebServer')
 
 
 def main():
