@@ -294,6 +294,9 @@ int main() {
   assert(native_aes_kat_status == 1);
   assert(native_aes_registered == 1);
   assert(native_aes_last_unsupported_selector == 0);
+  // The start-up self test's deliberate 2001 refusal leaves no count or length behind: the telemetry holds requests only.
+  assert(native_aes_unsupported_key == 0);
+  assert(native_aes_last_unsupported_bits == 0);
   assert(provider->softwareKeysOnly);
 
   // Selector support matrix without unique-chip-id: derived selectors stay unsupported
