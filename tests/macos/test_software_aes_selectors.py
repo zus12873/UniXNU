@@ -441,8 +441,72 @@ int main() {
   assert(native_aes_last_unsupported_selector == 2000);
   assert(untouched == sentinel);
 
+  // Rejections record the key length asked for, so a selector refused for its length is told apart.
+  assert(native_aes_last_unsupported_bits == 128);  // the 2000 request above
+  native_aes_last_unsupported_bits = 0;
+  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+                              &iv, IOAESEncrypt, &wide899, nullptr, nullptr) == kIOReturnUnsupported);
+  assert(native_aes_last_unsupported_bits == 256);
+
+  // 0x89c (2204, UID-parented like 0x899): FairPlay Streaming asks for it when Music builds its playback context.
+  assert(provider->isKeySupported(0x89c));
+  assert(!provider->isKeySupported(0x89b));
+  assert(!provider->isKeySupported(0x89d));
+  setChipU64(kChip);
+  unsigned char expectedDigest89c[32];
+  {
+    CC_SHA256_CTX cctx;
+    CC_SHA256_Init(&cctx);
+    const char label89c[] = "UniXNU software AES key 0x89c";
+    CC_SHA256_Update(&cctx, label89c, sizeof(label89c));
+    CC_SHA256_Update(&cctx, &kChip, sizeof(kChip));
+    CC_SHA256_Final(expectedDigest89c, &cctx);
+  }
+  for (unsigned bits : {128u, 256u}) {
+    IOAESKeyData key89c = {};
+    key89c.bits = bits;
+    key89c.selector = 0x89c;
+    std::vector<uint8_t> cipher89c(plain.size()), ref89c(plain.size());
+    iv = ivOrig;
+    uint32_t before89c = native_aes_fairplay_89c_uses;
+    assert(provider->performAES(plain.data(), cipher89c.data(), kernel_task, plain.size(),
+                                &iv, IOAESEncrypt, &key89c, nullptr, nullptr) == kIOReturnSuccess);
+    assert(native_aes_fairplay_89c_uses == before89c + 1);
+    assert(CCCrypt(kCCEncrypt, kCCAlgorithmAES, 0, expectedDigest89c, bits / 8, ivOrig.bytes,
+                   plain.data(), plain.size(), ref89c.data(), ref89c.size(), &moved) == kCCSuccess);
+    assert(cipher89c == ref89c);
+    assert(cipher89c != cipher899);
+    iv = ivOrig;
+    assert(provider->performAES(cipher89c.data(), roundtrip.data(), kernel_task, plain.size(),
+                                &iv, IOAESDecrypt, &key89c, nullptr, nullptr) == kIOReturnSuccess);
+    assert(roundtrip == plain);
+  }
+  // 0x899 and 0x8a4 are unchanged by the new selector.
+  iv = ivOrig;
+  std::vector<uint8_t> again899(plain.size());
+  assert(provider->performAES(plain.data(), again899.data(), kernel_task, plain.size(),
+                              &iv, IOAESEncrypt, &key899, nullptr, nullptr) == kIOReturnSuccess);
+  assert(again899 == refCipher899);
+  // Without a chip ID 0x89c is refused like 0x899, with its selector and length recorded.
+  setChipU64(0);
+  IOAESKeyData key89c = {};
+  key89c.bits = 128;
+  key89c.selector = 0x89c;
+  native_aes_last_unsupported_selector = 0;
+  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+                              &iv, IOAESEncrypt, &key89c, nullptr, nullptr) == kIOReturnUnsupported);
+  assert(native_aes_last_unsupported_selector == 0x89c);
+  assert(native_aes_last_unsupported_bits == 128);
+  assert(untouched == sentinel);
+  // A neighbour stays refused.
+  setChipU64(kChip);
+  key89c.selector = 0x89d;
+  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+                              &iv, IOAESEncrypt, &key89c, nullptr, nullptr) == kIOReturnUnsupported);
+  assert(native_aes_last_unsupported_selector == 0x89d);
+
   provider->release();
-  std::puts("PASS: SoftwareAES 0x899/0x8a4 selectors and unsupported telemetry");
+  std::puts("PASS: SoftwareAES 0x899/0x89c/0x8a4 selectors and unsupported telemetry");
   return 0;
 }
 '''
@@ -473,7 +537,7 @@ class SoftwareAesSelectorTests(unittest.TestCase):
             self.assertEqual(build.returncode, 0, f'compile failed:\n{build.stderr}')
             run = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f'run failed:\n{run.stdout}\n{run.stderr}')
-            self.assertIn('PASS: SoftwareAES 0x899/0x8a4 selectors', run.stdout)
+            self.assertIn('PASS: SoftwareAES 0x899/0x89c/0x8a4 selectors', run.stdout)
 
 
 if __name__ == '__main__':
