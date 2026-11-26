@@ -297,6 +297,11 @@ int main() {
   // The start-up self test's deliberate 2001 refusal leaves no count or length behind: the telemetry holds requests only.
   assert(native_aes_unsupported_key == 0);
   assert(native_aes_last_unsupported_bits == 0);
+  // The self test's question about 2001 and its malformed request are cleared too.
+  assert(native_aes_key_queries == 0);
+  assert(native_aes_refused_queries == 0);
+  assert(native_aes_last_refused_query == 0);
+  assert(native_aes_bad_requests == 0);
   assert(provider->softwareKeysOnly);
 
   // Selector support matrix without unique-chip-id: derived selectors stay unsupported
@@ -308,6 +313,11 @@ int main() {
   assert(!provider->isKeySupported(1001));
   assert(!provider->isKeySupported(2000));
   assert(!provider->isKeySupported(2001));
+  // Every question is counted; a refused one never reaches performAES, so it records its own selector.
+  assert(native_aes_key_queries == 8);
+  assert(native_aes_refused_queries == 5);
+  assert(native_aes_last_refused_query == 2001);
+  assert(native_aes_unsupported_key == 0);
 
   // Valid non-zero chip ID enables 0x899/0x8a4 capability reporting and derivation
   const uint64_t kChip = 0x1122334455667788ULL;
@@ -455,6 +465,9 @@ int main() {
   assert(provider->isKeySupported(0x89c));
   assert(!provider->isKeySupported(0x89b));
   assert(!provider->isKeySupported(0x89d));
+  assert(native_aes_key_queries == 11);
+  assert(native_aes_refused_queries == 7);
+  assert(native_aes_last_refused_query == 0x89d);
   setChipU64(kChip);
   unsigned char expectedDigest89c[32];
   {
@@ -508,8 +521,25 @@ int main() {
                               &iv, IOAESEncrypt, &key89c, nullptr, nullptr) == kIOReturnUnsupported);
   assert(native_aes_last_unsupported_selector == 0x89d);
 
+  // Malformed requests are refused before the selector is read: counted apart, and not as refused selectors.
+  const uint32_t badBefore = native_aes_bad_requests, unsupportedBefore = native_aes_unsupported_key;
+  key89c.selector = 0x89c;
+  key89c.bits = 128;
+  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 15,
+                              &iv, IOAESEncrypt, &key89c, nullptr, nullptr) == kIOReturnBadArgument);
+  assert(native_aes_bad_requests == badBefore + 1);
+  key89c.bits = 64;
+  assert(provider->performAES(plain.data(), untouched.data(), kernel_task, 64,
+                              &iv, IOAESEncrypt, &key89c, nullptr, nullptr) == kIOReturnBadArgument);
+  assert(native_aes_bad_requests == badBefore + 2);
+  assert(provider->performAES(nullptr, untouched.data(), kernel_task, 64,
+                              &iv, IOAESEncrypt, &key89c, nullptr, nullptr) == kIOReturnBadArgument);
+  assert(native_aes_bad_requests == badBefore + 3);
+  assert(native_aes_unsupported_key == unsupportedBefore);
+  assert(untouched == sentinel);
+
   provider->release();
-  std::puts("PASS: SoftwareAES 0x899/0x89c/0x8a4 selectors and unsupported telemetry");
+  std::puts("PASS: SoftwareAES 0x899/0x89c/0x8a4 selectors, unsupported, refused-question and malformed-request telemetry");
   return 0;
 }
 '''
