@@ -48,6 +48,17 @@ class MockCDPServer:
         self.location_url = "https://beta.music.apple.com/cn/home"
         self.account_storefront = "us"
         self.preview_only = True
+        # Values location.href returns before the document commits (e.g. "about:blank" on a cold launch).
+        self.location_script: list[str] = []
+        self.location_polls = 0
+        # The next hang_evals Runtime.evaluate replies are delayed by hang_seconds (a busy renderer).
+        self.hang_evals = 0
+        self.hang_seconds = 0.0
+        self.ws_connections = 0
+        # window.__unixnuLoad as the page would hold it after a queue load was started.
+        self.load: dict | None = None
+        self.load_status = "ok"
+        self.load_error = ""
         self._stop = threading.Event()
 
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -105,7 +116,7 @@ class MockCDPServer:
         while not self._stop.is_set():
             try:
                 conn, _ = self._ws_sock.accept()
-            except TimeoutError:
+            except (TimeoutError, socket.timeout):  # distinct classes on Python 3.9 (the tablet's python3)
                 continue
             except OSError:
                 break
@@ -172,6 +183,8 @@ class MockCDPServer:
                     f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 ).encode("ascii")
             )
+            with self.lock:
+                self.ws_connections += 1
             # Send a Ping frame right away to verify RFC 6455 Pong handling!
             self._send_ws_frame(conn, 0x9, b"ping-check")
             while not self._stop.is_set():
@@ -196,6 +209,13 @@ class MockCDPServer:
                     self._send_ws_frame(conn, 0x1, json.dumps(reply).encode("utf-8"))
                     continue
                 expr = msg.get("params", {}).get("expression", "")
+                delay = 0.0
+                with self.lock:
+                    if self.hang_evals > 0:
+                        self.hang_evals -= 1
+                        delay = self.hang_seconds
+                if delay:
+                    time.sleep(delay)
                 val = self._eval_js(expr)
                 reply = {"id": msg_id, "result": {"result": {"type": "object", "value": val}}}
                 self._send_ws_frame(conn, 0x1, json.dumps(reply).encode("utf-8"))
@@ -210,6 +230,9 @@ class MockCDPServer:
     def _eval_js(self, expr: str):
         with self.lock:
             if "location.href" in expr:
+                self.location_polls += 1
+                if self.location_script:
+                    return self.location_script.pop(0)
                 return self.location_url
             if "account_storefront" in expr:
                 route = urllib.parse.urlsplit(self.location_url).path.split("/")[1:2]
@@ -231,8 +254,12 @@ class MockCDPServer:
                     "duration": self.duration,
                     "volume": self.volume,
                     "now_playing_id": self.now_playing_id,
+                    "load": dict(self.load) if self.load else None,
                 }
             if "mk.setQueue" in expr:
+                if not self.authorized:
+                    return {"authorized": False}
+                token = 0
                 if "mk.previewOnly = false" in expr:
                     self.preview_only = False
                     self.commands.append("preview_only:false")
@@ -245,11 +272,14 @@ class MockCDPServer:
                     elif line.startswith("mk.volume ="):
                         num = line.split("min(1,", 1)[1].split(")", 1)[0].strip()
                         self.volume = float(num)
+                    elif line.startswith("const loadToken ="):
+                        token = int(line.split("=", 1)[1].rstrip(";").strip())
                 want_play = "const wantPlay = true" in expr
                 self.playback_state = 2 if want_play else 3
                 mode = "playing" if want_play else "paused"
                 self.commands.append(f"load:{self.now_playing_id}@{self.current_time:.1f}:{mode}")
-                return {"authorized": self.authorized, "ok": True}
+                self.load = {"token": token, "id": self.now_playing_id, "status": self.load_status, "error": self.load_error}
+                return {"authorized": True, "started": True, "token": token}
             if ".pause()" in expr:
                 self.playback_state = 3
                 self.commands.append("pause")
@@ -274,6 +304,22 @@ class MockCDPServer:
                 self.commands.append("stop")
                 return True
             return None
+
+
+def _wait_until(pred, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
+
+
+def _log_text(state_dir: Path) -> str:
+    try:
+        return (state_dir / "sidecar.log").read_text(encoding="utf-8")
+    except OSError:
+        return ""
 
 
 class MusicSidecarTests(unittest.TestCase):
@@ -562,6 +608,90 @@ class MusicSidecarTests(unittest.TestCase):
             controller.shutdown()
             cdp.close()
             td.cleanup()
+
+    def _controller(self, name: str, cdp: MockCDPServer):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        state_dir = Path(td.name) / name
+        httpd, controller, _ = SIDECAR.create_server(state_dir=state_dir, port=0, external_cdp_http=cdp.http_url)
+        self.addCleanup(cdp.close)
+        self.addCleanup(controller.shutdown)
+        self.addCleanup(httpd.server_close)
+        return controller, state_dir
+
+    def test_poll_timeout_reattaches_instead_of_relaunching(self):
+        cdp = MockCDPServer()
+        controller, state_dir = self._controller("sidecar-reattach", cdp)
+        controller.POLL_EVAL_TIMEOUT = 0.3
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        with cdp.lock:
+            cdp.hang_seconds = 1.0
+            cdp.hang_evals = 1
+        # One slow renderer reply drops only the DevTools socket; the next poll reattaches to the same page.
+        self.assertTrue(_wait_until(lambda: "reattach" in _log_text(state_dir), 5.0), _log_text(state_dir))
+        self.assertTrue(_wait_until(lambda: controller.get_state()["chrome_ready"], 3.0))
+        with cdp.lock:
+            self.assertGreaterEqual(cdp.ws_connections, 2)
+        self.assertNotIn("teardown", _log_text(state_dir))
+
+        # A page that stays unresponsive is relaunched after MAX_POLL_FAILURES consecutive failures.
+        controller.MAX_POLL_FAILURES = 2
+        with cdp.lock:
+            cdp.hang_evals = 10**6
+        self.assertTrue(_wait_until(lambda: "teardown" in _log_text(state_dir), 8.0), _log_text(state_dir))
+        self.assertFalse(controller.get_state()["chrome_ready"])
+
+    def test_failed_load_from_page_is_reported_and_retryable(self):
+        cdp = MockCDPServer()
+        cdp.load_status = "pending"
+        controller, state_dir = self._controller("sidecar-load-error", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
+        self.assertEqual(controller._last_load_adam_id, "1536128950")
+        with cdp.lock:
+            cdp.load["status"] = "error"
+            cdp.load["error"] = "MEDIA_LICENSE"
+        self.assertTrue(_wait_until(lambda: "MEDIA_LICENSE" in str(controller.get_state().get("last_error")), 3.0))
+        # The page no longer holds the track, so a later play/seek or a bridge resend must load it again.
+        self.assertEqual(controller._last_load_adam_id, "")
+        time.sleep(0.6)  # several successful polls clear `error` but keep `last_error`
+        state = controller.get_state()
+        self.assertIsNone(state["error"])
+        self.assertIn("MEDIA_LICENSE", state["last_error"])
+        self.assertGreater(state["last_error_at"], 0)
+        self.assertIn("MEDIA_LICENSE", _log_text(state_dir))
+
+    def test_stale_load_token_is_ignored(self):
+        cdp = MockCDPServer()
+        controller, _ = self._controller("sidecar-stale-token", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
+        with cdp.lock:
+            token = cdp.load["token"]
+            cdp.load = {"token": token - 1, "id": "1", "status": "error", "error": "OLD_LOAD"}
+        time.sleep(0.6)
+        self.assertNotIn("OLD_LOAD", str(controller.get_state().get("last_error")))
+        self.assertEqual(controller._last_load_adam_id, "1536128950")
+
+    def test_initial_page_waits_for_document_commit(self):
+        cdp = MockCDPServer()
+        cdp.location_url = "https://beta.music.apple.com/us/search"
+        cdp.location_script = ["about:blank"] * 3
+        controller, state_dir = self._controller("sidecar-cold-attach", cdp)
+        controller.DOC_COMMIT_WAIT_SECONDS = 3.0
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        with cdp.lock:
+            self.assertGreaterEqual(cdp.location_polls, 4)
+            self.assertFalse(any(c.startswith("navigate:") for c in cdp.commands), cdp.commands)
+
+        # A page that never reaches music.apple.com is sent to the launch URL, not the GeoIP home page.
+        (state_dir / "storefront").write_text("us\n", encoding="utf-8")
+        controller.DOC_COMMIT_WAIT_SECONDS = 0.3
+        with cdp.lock:
+            cdp.location_script = ["about:blank"] * 1000
+        controller._settle_initial_page(navigate=True)
+        with cdp.lock:
+            self.assertIn("navigate:https://beta.music.apple.com/us/search", cdp.commands)
 
     def test_storefront_alignment_waits_for_authorization(self):
         cdp = MockCDPServer()

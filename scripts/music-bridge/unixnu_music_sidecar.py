@@ -34,7 +34,11 @@ DEFAULT_URL = "https://beta.music.apple.com/"
 CHROME_BIN_DEFAULT = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 IDLE_REAP_SECONDS = 1200.0
 MAX_BODY_BYTES = 16384
+LOG_MAX_BYTES = 512 * 1024
 _STOREFRONT_RE = re.compile(r"^[a-z]{2}$")
+# Failures of the DevTools transport itself (as opposed to a JS exception, reported as RuntimeError).
+# socket.timeout is listed separately: on Python 3.9 it is an OSError but not a TimeoutError.
+_CDP_TRANSPORT_ERRORS = (socket.timeout, TimeoutError, ConnectionError, OSError, struct.error, ValueError)
 # Environment passed to Chrome. The sidecar may have been started from inside Music.app, whose
 # environment carries LaunchServices / XPC identity (__CFBundleIdentifier, XPC_SERVICE_NAME, ...)
 # that Chrome must not inherit.
@@ -442,6 +446,13 @@ STOREFRONT_PROBE_JS = r"""(() => {
 class SidecarController:
     """Manages the hidden/login Chrome process and MusicKit playback state machine."""
 
+    # A single slow DevTools reply only drops the socket (the page keeps playing and is reattached);
+    # Chrome is relaunched after MAX_POLL_FAILURES consecutive failed polls.
+    POLL_EVAL_TIMEOUT = 3.0
+    MAX_POLL_FAILURES = 5
+    MUSICKIT_WAIT_SECONDS = 45.0
+    DOC_COMMIT_WAIT_SECONDS = 15.0
+
     def __init__(
         self,
         state_dir: Path,
@@ -458,6 +469,7 @@ class SidecarController:
         self.external_cdp_http = external_cdp_http
 
         self._state_lock = threading.Lock()
+        self._log_lock = threading.Lock()
         self._cmd_cv = threading.Condition()
         self._cmd_queue: list[dict] = []
         self._stop_event = threading.Event()
@@ -468,6 +480,13 @@ class SidecarController:
         self._login_mode = False
         self._storefront_checked = False
         self._last_activity = time.monotonic()
+        # A Chrome page is open (launched here or reachable through external_cdp_http), whether or not the
+        # DevTools socket to it is currently connected.
+        self._session_open = False
+        self._poll_failures = 0
+        # window.__unixnuLoad token of the last queue load started in the page, and its reported outcome.
+        self._load_token = 0
+        self._load_reported = ""
 
         self._desired_adam_id = ""
         self._desired_play = False
@@ -493,6 +512,10 @@ class SidecarController:
             "volume": 1.0,
             "updated_at": time.time(),
             "error": None,
+            # Unlike `error`, which every successful poll clears, these keep the last failure for diagnosis.
+            "last_error": None,
+            "last_error_at": 0.0,
+            "chrome_launches": 0,
         }
         self._worker = threading.Thread(target=self._run_loop, name="music-sidecar-worker", daemon=True)
         self._worker.start()
@@ -502,7 +525,7 @@ class SidecarController:
         with self._cmd_cv:
             self._cmd_cv.notify_all()
         self._worker.join(timeout=3.0)
-        self._teardown_chrome()
+        self._teardown_chrome("shutdown")
 
     def get_state(self) -> dict:
         with self._state_lock:
@@ -547,6 +570,41 @@ class SidecarController:
             self._snapshot.update(kwargs)
             self._snapshot["updated_at"] = time.time()
 
+    def _log(self, msg: str) -> None:
+        """Append one line to state_dir/sidecar.log, rotated to sidecar.log.1 past LOG_MAX_BYTES."""
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n".encode("utf-8", errors="replace")
+        path = self.state_dir / "sidecar.log"
+        with self._log_lock:
+            try:
+                if path.is_file() and path.stat().st_size > LOG_MAX_BYTES:
+                    os.replace(path, self.state_dir / "sidecar.log.1")
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    os.write(fd, line)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+
+    def _set_error(self, msg: str) -> None:
+        self._log(f"error: {msg}")
+        self._update_snapshot(error=msg, last_error=msg, last_error_at=time.time())
+
+    def _drop_ws(self, reason: str) -> None:
+        """Close only the DevTools socket; Chrome, its page and any playback keep running."""
+        if self._ws is not None:
+            self._ws.close()
+            self._ws = None
+            self._log(f"devtools socket dropped: {reason}")
+        self._update_snapshot(chrome_ready=False)
+
+    def _session_alive(self) -> bool:
+        if not self._session_open:
+            return False
+        if self.external_cdp_http:
+            return True
+        return self._proc is not None and self._proc.poll() is None
+
     def _reap_stale_profile_chrome(self) -> None:
         pids: set[int] = set()
         pid_file = self.state_dir / "chrome.pid"
@@ -587,7 +645,11 @@ class SidecarController:
                 except OSError:
                     pass
 
-    def _teardown_chrome(self) -> None:
+    def _teardown_chrome(self, reason: str = "") -> None:
+        if self._session_open or self._ws is not None or self._proc is not None:
+            self._log(f"teardown chrome: {reason or 'requested'}")
+        self._session_open = False
+        self._poll_failures = 0
         if self._ws is not None:
             try:
                 if not self.external_cdp_http:
@@ -642,24 +704,93 @@ class SidecarController:
             return f"{self._app_origin()}/{sf}/search"
         return self.app_url
 
+    def _attach_ws(self, timeout: float) -> bool:
+        """Connect the DevTools socket to the Chrome page (preferring music.apple.com)."""
+        ws_url = None
+        deadline = time.monotonic() + timeout
+        while self._cdp_http and time.monotonic() < deadline and not self._stop_event.is_set():
+            try:
+                with urllib.request.urlopen(f"{self._cdp_http}/json", timeout=1.0) as resp:
+                    targets = json.loads(resp.read().decode("utf-8"))
+                pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                if pages:
+                    chosen = next((p for p in pages if "music.apple.com" in p.get("url", "")), pages[0])
+                    ws_url = chosen["webSocketDebuggerUrl"]
+                    break
+            except Exception:
+                pass
+            time.sleep(0.2)
+        if not ws_url:
+            return False
+        try:
+            self._ws = CDPWebSocket(ws_url, timeout=6.0)
+        except Exception as exc:
+            self._log(f"devtools attach failed: {exc!r}")
+            self._ws = None
+            return False
+        return True
+
     def _wait_musickit(self, timeout: float) -> dict | None:
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and not self._stop_event.is_set() and self._ws is not None:
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            if self._ws is None and not self._attach_ws(min(3.0, max(0.5, deadline - time.monotonic()))):
+                time.sleep(0.35)
+                continue
             try:
                 st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=4.0)
             except RuntimeError:
                 # The execution context is replaced while a navigation commits.
+                st = None
+            except _CDP_TRANSPORT_ERRORS as exc:
+                # A busy renderer (page load on a loaded tablet) can miss the reply deadline; CDPWebSocket
+                # then closes itself. Reattach to the same page and keep waiting.
+                self._drop_ws(f"waiting for MusicKit: {exc!r}")
                 st = None
             if isinstance(st, dict) and st.get("ready"):
                 return st
             time.sleep(0.35)
         return None
 
+    def _settle_initial_page(self, navigate: bool) -> None:
+        """Wait for the launch document to commit before judging the URL: a cold page still reads about:blank.
+
+        Only a page that never reaches music.apple.com is navigated, and to the launch URL (the cached
+        storefront), not to the GeoIP-redirected home page that the storefront alignment would leave again.
+        """
+        deadline = time.monotonic() + self.DOC_COMMIT_WAIT_SECONDS
+        while not self._stop_event.is_set():
+            cur = ""
+            if self._ws is None:
+                self._attach_ws(2.0)
+            if self._ws is not None:
+                try:
+                    cur = str(self._ws.evaluate("String(location.href)", timeout=4.0) or "")
+                except RuntimeError:
+                    cur = ""
+                except _CDP_TRANSPORT_ERRORS as exc:
+                    self._drop_ws(f"reading location: {exc!r}")
+            if "music.apple.com" in cur:
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        if navigate and self._ws is not None:
+            url = self._launch_url()
+            self._log(f"initial page is not on music.apple.com; navigating to {url}")
+            self._ws.call("Page.navigate", {"url": url}, timeout=6.0)
+
     def _align_storefront(self) -> None:
         """Route the page to the account's subscription storefront so MusicKit plays full tracks."""
         if self._storefront_checked or self._login_mode or self._ws is None:
             return
-        info = self._ws.evaluate(STOREFRONT_PROBE_JS, timeout=4.0)
+        try:
+            info = self._ws.evaluate(STOREFRONT_PROBE_JS, timeout=4.0)
+        except RuntimeError as exc:
+            self._log(f"storefront probe failed: {exc}")
+            return
+        except _CDP_TRANSPORT_ERRORS as exc:
+            self._drop_ws(f"storefront probe: {exc!r}")
+            return
         if not isinstance(info, dict) or not info.get("authorized"):
             return
         self._storefront_checked = True
@@ -669,20 +800,46 @@ class SidecarController:
         if self._cached_storefront() != sf:
             _atomic_write_secret(self.state_dir / "storefront", sf + "\n")
         self._update_snapshot(storefront=sf)
-        if str(info.get("route_storefront", "")) == sf:
+        route = str(info.get("route_storefront", ""))
+        if route == sf:
             return
-        self._ws.call("Page.navigate", {"url": f"{self._app_origin()}/{sf}/search"}, timeout=6.0)
+        self._log(f"aligning storefront: route {route or '-'} -> {sf}")
+        try:
+            self._ws.call("Page.navigate", {"url": f"{self._app_origin()}/{sf}/search"}, timeout=6.0)
+        except RuntimeError as exc:
+            self._log(f"storefront navigation failed: {exc}")
+            return
+        except _CDP_TRANSPORT_ERRORS as exc:
+            self._drop_ws(f"storefront navigation: {exc!r}")
+            return
         time.sleep(0.5)
-        st = self._wait_musickit(20.0)
+        st = self._wait_musickit(self.MUSICKIT_WAIT_SECONDS)
         if st is None:
-            raise RuntimeError(f"MusicKit did not return after switching to storefront {sf}")
+            self._set_error(f"MusicKit did not return after switching to storefront {sf}")
+            return
         self._update_snapshot(authorized=bool(st.get("authorized")), preview_only=bool(st.get("preview_only")))
 
     def _ensure_chrome(self, login_window: bool = False) -> bool:
-        if self._ws is not None and (self.external_cdp_http or (self._proc and self._proc.poll() is None)):
+        reason = ""
+        if self._session_alive():
             if self._login_mode == login_window or self.external_cdp_http:
-                return True
-        self._teardown_chrome()
+                if self._ws is not None:
+                    return True
+                # Only the DevTools socket was lost: reattach to the running page instead of relaunching
+                # Chrome, which would also drop whatever the page is playing or loading.
+                if self._attach_ws(5.0):
+                    st = self._wait_musickit(10.0)
+                    if st is not None:
+                        self._log("reattached devtools socket")
+                        self._poll_failures = 0
+                        self._update_snapshot(chrome_ready=True, authorized=bool(st.get("authorized")), error=None)
+                        return True
+                reason = "page unreachable after the devtools socket was lost"
+            else:
+                reason = "switching window mode"
+        elif self._session_open:
+            reason = "chrome exited"
+        self._teardown_chrome(reason)
 
         if not self.external_cdp_http:
             if not Path(self.chrome_bin).is_file():
@@ -724,31 +881,21 @@ class SidecarController:
             _atomic_write_secret(self.state_dir / "chrome.pid", f"{self._proc.pid}\n")
             self._cdp_http = f"http://127.0.0.1:{port}"
             self._login_mode = login_window
+            with self._state_lock:
+                launches = int(self._snapshot.get("chrome_launches", 0)) + 1
+            self._update_snapshot(chrome_launches=launches)
+            self._log(f"launched chrome pid {self._proc.pid} ({'login window' if login_window else 'headless'})")
 
-        ws_url = None
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline and not self._stop_event.is_set():
-            try:
-                with urllib.request.urlopen(f"{self._cdp_http}/json", timeout=1.0) as resp:
-                    targets = json.loads(resp.read().decode("utf-8"))
-                pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-                if pages:
-                    chosen = next((p for p in pages if "music.apple.com" in p.get("url", "")), pages[0])
-                    ws_url = chosen["webSocketDebuggerUrl"]
-                    break
-            except Exception:
-                time.sleep(0.2)
-        if not ws_url:
-            self._update_snapshot(error="Failed to attach to Chrome CDP target")
-            self._teardown_chrome()
+        if not self._attach_ws(15.0):
+            self._set_error("Failed to attach to Chrome CDP target")
+            self._teardown_chrome("no devtools target")
             return False
+        self._session_open = True
+        self._poll_failures = 0
 
         try:
-            self._ws = CDPWebSocket(ws_url, timeout=6.0)
-            cur_url = self._ws.evaluate("String(location.href)", timeout=4.0) or ""
-            if "music.apple.com" not in cur_url and not self.external_cdp_http:
-                self._ws.call("Page.navigate", {"url": self.app_url}, timeout=6.0)
-            st = self._wait_musickit(20.0)
+            self._settle_initial_page(navigate=not self.external_cdp_http)
+            st = self._wait_musickit(self.MUSICKIT_WAIT_SECONDS)
             if st is not None:
                 self._update_snapshot(
                     chrome_ready=True,
@@ -759,10 +906,10 @@ class SidecarController:
                 )
                 self._align_storefront()
                 return True
-            self._update_snapshot(error="Timed out waiting for MusicKit JS instance")
+            self._set_error("Timed out waiting for MusicKit JS instance")
         except Exception as exc:
-            self._update_snapshot(error=str(exc))
-        self._teardown_chrome()
+            self._set_error(str(exc) or exc.__class__.__name__)
+        self._teardown_chrome("MusicKit never became ready")
         return False
 
     def _exec_load_play(self, adam_id: str, start_time: float, play: bool, volume: float) -> None:
@@ -771,7 +918,9 @@ class SidecarController:
         self._align_storefront()
         if not self._ws:
             return
-        js = f"""(async () => {{
+        self._load_token += 1
+        token = self._load_token
+        js = f"""(() => {{
           const mk = window.MusicKit.getInstance();
           if (!mk.isAuthorized) return {{ authorized: false }};
           try {{ mk.previewOnly = false; }} catch (e) {{}}
@@ -789,25 +938,57 @@ class SidecarController:
           const songId = {json.dumps(str(adam_id))};
           const wantPlay = { 'true' if play else 'false' };
           const startAt = {float(max(0.0, start_time)):.3f};
-          await mk.setQueue({{ song: songId, startPlaying: wantPlay }});
-          window.__unixnuLoadedSongId = songId;
-          if (wantPlay && mk.playbackState !== 2 && mk.playbackState !== 'playing') {{
-            try {{ await mk.play(); }} catch (e) {{}}
-          }}
-          if (startAt > 0.35) {{
-            try {{ await mk.seekToTime(startAt); }} catch (e) {{}}
-          }}
-          return {{ authorized: true, ok: true }};
+          const loadToken = {token};
+          // Start the load and return at once: setQueue of a full Widevine track (certificate, license,
+          // CDM start) takes 10+ s here, and the state poll reports how it ended via window.__unixnuLoad.
+          window.__unixnuLoad = {{ token: loadToken, id: songId, status: 'pending', error: '' }};
+          const finish = (status, error) => {{
+            if (window.__unixnuLoad && window.__unixnuLoad.token === loadToken) {{
+              window.__unixnuLoad = {{ token: loadToken, id: songId, status: status, error: String(error || '').slice(0, 200) }};
+            }}
+          }};
+          (async () => {{
+            await mk.setQueue({{ song: songId, startPlaying: wantPlay }});
+            window.__unixnuLoadedSongId = songId;
+            if (wantPlay && mk.playbackState !== 2 && mk.playbackState !== 'playing') {{
+              try {{ await mk.play(); }} catch (e) {{}}
+            }}
+            if (startAt > 0.35) {{
+              try {{ await mk.seekToTime(startAt); }} catch (e) {{}}
+            }}
+          }})().then(() => finish('ok', ''), (e) => finish('error', (e && (e.errorCode || e.name || e.message)) || e));
+          return {{ authorized: true, started: true, token: loadToken }};
         }})()"""
-        res = self._ws.evaluate(js, timeout=15.0)
+        res = self._ws.evaluate(js, timeout=8.0)
         if isinstance(res, dict) and res.get("authorized") is False:
             # Switch once to visible login window so user can authenticate Apple Music Web.
             if not self._login_mode and not self.external_cdp_http:
+                self._log("MusicKit is not authorized; opening the login window")
                 self._ensure_chrome(login_window=True)
-        elif isinstance(res, dict) and res.get("ok"):
+        elif isinstance(res, dict) and res.get("started"):
             self._last_load_adam_id = adam_id
             self._last_load_start = start_time
             self._last_load_mono = time.monotonic()
+            self._load_reported = ""
+            self._log(f"load started {adam_id} at {start_time:.1f}s play={play}")
+
+    def _handle_load_status(self, load) -> None:
+        """React once to the outcome of the page's current queue load (window.__unixnuLoad)."""
+        if not isinstance(load, dict) or self._load_token == 0 or load.get("token") != self._load_token:
+            return
+        status = str(load.get("status", ""))
+        if status == self._load_reported or status not in ("ok", "error"):
+            return
+        self._load_reported = status
+        adam_id = str(load.get("id", ""))
+        if status == "ok":
+            self._log(f"load ok {adam_id} after {time.monotonic() - self._last_load_mono:.1f}s")
+            return
+        # The page does not hold the track: let a later play/seek or a bridge resend load it again.
+        if self._last_load_adam_id == adam_id:
+            self._last_load_adam_id = ""
+            self._last_load_mono = 0.0
+        self._set_error(f"load {adam_id} failed: {load.get('error') or 'unknown error'}")
 
     def _handle_command(self, cmd: dict) -> None:
         self._last_activity = time.monotonic()
@@ -827,8 +1008,8 @@ class SidecarController:
                         "try{await MusicKit.getInstance().stop();}catch(e){}})()",
                         timeout=4.0,
                     )
-                except Exception:
-                    self._teardown_chrome()
+                except Exception as exc:
+                    self._drop_ws(f"stop failed: {exc!r}")
             self._update_snapshot(adam_id="", playback_state="stopped", current_time=0.0)
             return
 
@@ -889,24 +1070,38 @@ class SidecarController:
                         f"(() => {{ MusicKit.getInstance().volume = {vol:.4f}; return true; }})()",
                         timeout=4.0,
                     )
-        except Exception:
-            self._teardown_chrome()
+        except Exception as exc:
+            # Keep Chrome and its page: a failed or slow DevTools call is not a dead browser. The next poll
+            # or command reattaches; Chrome is relaunched only after MAX_POLL_FAILURES failed polls.
+            self._drop_ws(f"{op} failed: {exc!r}")
             raise
 
+    def _note_poll_failure(self, why: str) -> None:
+        self._poll_failures += 1
+        self._set_error(why)
+        if self._poll_failures >= self.MAX_POLL_FAILURES:
+            self._teardown_chrome(f"poll failed {self._poll_failures} times in a row: {why}")
+
     def _poll_once(self) -> None:
+        if not self._session_open:
+            return
+        if not self.external_cdp_http and (self._proc is None or self._proc.poll() is not None):
+            self._teardown_chrome("chrome exited")
+            return
         if self._ws is None:
-            return
-        if self._proc is not None and self._proc.poll() is not None:
-            self._teardown_chrome()
-            return
+            if not self._attach_ws(2.0):
+                self._note_poll_failure("devtools target unreachable")
+                return
+            self._log("reattached devtools socket")
         try:
             t_before = time.time()
-            st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=3.0)
+            st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=self.POLL_EVAL_TIMEOUT)
             sampled_at = (t_before + time.time()) / 2.0
         except Exception as exc:
-            self._update_snapshot(error=str(exc))
-            self._teardown_chrome()
+            self._drop_ws(f"poll: {exc!r}")
+            self._note_poll_failure(f"poll: {exc!r}")
             return
+        self._poll_failures = 0
         if not isinstance(st, dict) or not st.get("ready"):
             return
 
@@ -928,6 +1123,7 @@ class SidecarController:
             volume=float(st.get("volume", self._desired_volume)),
             error=None,
         )
+        self._handle_load_status(st.get("load"))
 
         # Once user completes sign-in in the visible login window, switch back to hidden headless Chrome!
         if self._login_mode and authorized and not self.external_cdp_http:
@@ -948,14 +1144,14 @@ class SidecarController:
             and playback_state in ("none", "paused", "stopped", "ended", "completed")
             and (time.monotonic() - self._last_activity) > IDLE_REAP_SECONDS
         ):
-            self._teardown_chrome()
+            self._teardown_chrome("idle")
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             batch: list[dict] = []
             with self._cmd_cv:
                 if not self._cmd_queue:
-                    timeout = 0.20 if self._ws is not None else 1.0
+                    timeout = 0.20 if self._session_open else 1.0
                     self._cmd_cv.wait(timeout=timeout)
                 if self._cmd_queue:
                     batch = list(self._cmd_queue)
@@ -966,7 +1162,7 @@ class SidecarController:
                 try:
                     self._handle_command(item)
                 except Exception as exc:
-                    self._update_snapshot(error=str(exc))
+                    self._set_error(f"{item.get('cmd')}: {exc!r}")
             if not self._stop_event.is_set():
                 self._poll_once()
 
