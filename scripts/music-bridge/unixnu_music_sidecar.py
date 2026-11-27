@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -24,6 +25,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 DEFAULT_PORT = 29741
@@ -31,6 +33,14 @@ DEFAULT_URL = "https://beta.music.apple.com/"
 CHROME_BIN_DEFAULT = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 IDLE_REAP_SECONDS = 1200.0
 MAX_BODY_BYTES = 16384
+_STOREFRONT_RE = re.compile(r"^[a-z]{2}$")
+# Environment passed to Chrome. The sidecar may have been started from inside Music.app, whose
+# environment carries LaunchServices / XPC identity (__CFBundleIdentifier, XPC_SERVICE_NAME, ...)
+# that Chrome must not inherit.
+_CHILD_ENV_KEEP = (
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR",
+    "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "__CF_USER_TEXT_ENCODING",
+)
 
 _LIBC = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 _LIBC.sysctl.argtypes = [
@@ -96,6 +106,14 @@ def _read_pid_cmdline(pid: int) -> str:
     return " ".join(parts)
 
 
+def _child_env(base: dict | None = None) -> dict:
+    """Allow-listed environment for spawned helpers, without LaunchServices/XPC/dyld identity."""
+    src = os.environ if base is None else base
+    env = {k: v for k, v in src.items() if k in _CHILD_ENV_KEEP}
+    env.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    return env
+
+
 class _SpawnedProcess:
     """Pipe-free child process handle backed directly by os.posix_spawn and waitpid."""
 
@@ -106,7 +124,7 @@ class _SpawnedProcess:
             (os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0),
             (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0),
         ]
-        self.pid = os.posix_spawn(args[0], args, os.environ, file_actions=file_actions)
+        self.pid = os.posix_spawn(args[0], args, _child_env(), file_actions=file_actions)
         self._returncode: int | None = None
 
     def poll(self) -> int | None:
@@ -375,11 +393,26 @@ MUSICKIT_POLL_JS = r"""(() => {
   return {
     ready: true,
     authorized: Boolean(mk.isAuthorized),
+    preview_only: Boolean(mk.previewOnly),
     playback_state: state,
     current_time: Number(mk.currentPlaybackTime || 0),
     duration: Number(mk.currentPlaybackDuration || 0),
     volume: typeof mk.volume === 'number' ? Number(mk.volume) : 1.0,
     now_playing_id: itemId
+  };
+})()"""
+
+# The web player forces 30 s previews (MusicKit previewOnly = true) whenever the storefront in the
+# page route differs from the account's subscription storefront (setPreviewOnlyBasedOnSF), e.g. a
+# US subscription opened from a mainland China IP, which beta.music.apple.com/ redirects to /cn/home.
+STOREFRONT_PROBE_JS = r"""(() => {
+  let mk = null;
+  try { mk = window.MusicKit && window.MusicKit.getInstance(); } catch (e) { mk = null; }
+  return {
+    authorized: Boolean(mk && mk.isAuthorized),
+    account_storefront: String((mk && mk.storefrontCountryCode) || '').toLowerCase(),
+    route_storefront: String(location.pathname.split('/')[1] || '').toLowerCase(),
+    preview_only: Boolean(mk && mk.previewOnly)
   };
 })()"""
 
@@ -411,6 +444,7 @@ class SidecarController:
         self._cdp_http: str | None = external_cdp_http
         self._ws: CDPWebSocket | None = None
         self._login_mode = False
+        self._storefront_checked = False
         self._last_activity = time.monotonic()
 
         self._desired_adam_id = ""
@@ -426,6 +460,8 @@ class SidecarController:
             "chrome_ready": False,
             "authorized": False,
             "login_window_open": False,
+            "storefront": "",
+            "preview_only": False,
             "adam_id": "",
             "now_playing_id": "",
             "playback_state": "none",
@@ -555,6 +591,7 @@ class SidecarController:
         if not self.external_cdp_http:
             self._cdp_http = None
         self._login_mode = False
+        self._storefront_checked = False
         self._last_load_adam_id = ""
         self._last_load_mono = 0.0
         self._update_snapshot(chrome_ready=False, login_window_open=False)
@@ -563,6 +600,60 @@ class SidecarController:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             return int(sock.getsockname()[1])
+
+    def _cached_storefront(self) -> str:
+        try:
+            sf = (self.state_dir / "storefront").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            return ""
+        return sf if _STOREFRONT_RE.match(sf) else ""
+
+    def _app_origin(self) -> str:
+        parts = urllib.parse.urlsplit(self.app_url)
+        return f"{parts.scheme}://{parts.netloc}"
+
+    def _launch_url(self) -> str:
+        """Open the account's storefront directly once known, instead of the GeoIP-redirected home page."""
+        sf = self._cached_storefront()
+        if sf and urllib.parse.urlsplit(self.app_url).path in ("", "/"):
+            return f"{self._app_origin()}/{sf}/search"
+        return self.app_url
+
+    def _wait_musickit(self, timeout: float) -> dict | None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not self._stop_event.is_set() and self._ws is not None:
+            try:
+                st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=4.0)
+            except RuntimeError:
+                # The execution context is replaced while a navigation commits.
+                st = None
+            if isinstance(st, dict) and st.get("ready"):
+                return st
+            time.sleep(0.35)
+        return None
+
+    def _align_storefront(self) -> None:
+        """Route the page to the account's subscription storefront so MusicKit plays full tracks."""
+        if self._storefront_checked or self._login_mode or self._ws is None:
+            return
+        info = self._ws.evaluate(STOREFRONT_PROBE_JS, timeout=4.0)
+        if not isinstance(info, dict) or not info.get("authorized"):
+            return
+        self._storefront_checked = True
+        sf = str(info.get("account_storefront", ""))
+        if not _STOREFRONT_RE.match(sf):
+            return
+        if self._cached_storefront() != sf:
+            _atomic_write_secret(self.state_dir / "storefront", sf + "\n")
+        self._update_snapshot(storefront=sf)
+        if str(info.get("route_storefront", "")) == sf:
+            return
+        self._ws.call("Page.navigate", {"url": f"{self._app_origin()}/{sf}/search"}, timeout=6.0)
+        time.sleep(0.5)
+        st = self._wait_musickit(20.0)
+        if st is None:
+            raise RuntimeError(f"MusicKit did not return after switching to storefront {sf}")
+        self._update_snapshot(authorized=bool(st.get("authorized")), preview_only=bool(st.get("preview_only")))
 
     def _ensure_chrome(self, login_window: bool = False) -> bool:
         if self._ws is not None and (self.external_cdp_http or (self._proc and self._proc.poll() is None)):
@@ -605,7 +696,7 @@ class SidecarController:
                     "--window-size=1120,760",
                 ])
             else:
-                args.extend(["--headless=new", self.app_url])
+                args.extend(["--headless=new", self._launch_url()])
             self._proc = _SpawnedProcess(args)
             _atomic_write_secret(self.state_dir / "chrome.pid", f"{self._proc.pid}\n")
             self._cdp_http = f"http://127.0.0.1:{port}"
@@ -634,18 +725,17 @@ class SidecarController:
             cur_url = self._ws.evaluate("String(location.href)", timeout=4.0) or ""
             if "music.apple.com" not in cur_url and not self.external_cdp_http:
                 self._ws.call("Page.navigate", {"url": self.app_url}, timeout=6.0)
-            mk_deadline = time.monotonic() + 20.0
-            while time.monotonic() < mk_deadline and not self._stop_event.is_set():
-                st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=4.0)
-                if isinstance(st, dict) and st.get("ready"):
-                    self._update_snapshot(
-                        chrome_ready=True,
-                        authorized=bool(st.get("authorized")),
-                        login_window_open=self._login_mode,
-                        error=None,
-                    )
-                    return True
-                time.sleep(0.35)
+            st = self._wait_musickit(20.0)
+            if st is not None:
+                self._update_snapshot(
+                    chrome_ready=True,
+                    authorized=bool(st.get("authorized")),
+                    preview_only=bool(st.get("preview_only")),
+                    login_window_open=self._login_mode,
+                    error=None,
+                )
+                self._align_storefront()
+                return True
             self._update_snapshot(error="Timed out waiting for MusicKit JS instance")
         except Exception as exc:
             self._update_snapshot(error=str(exc))
@@ -655,9 +745,13 @@ class SidecarController:
     def _exec_load_play(self, adam_id: str, start_time: float, play: bool, volume: float) -> None:
         if not self._ws:
             return
+        self._align_storefront()
+        if not self._ws:
+            return
         js = f"""(async () => {{
           const mk = window.MusicKit.getInstance();
           if (!mk.isAuthorized) return {{ authorized: false }};
+          try {{ mk.previewOnly = false; }} catch (e) {{}}
           if (!window.__unixnuHooked) {{
             window.__unixnuHooked = true;
             mk.addEventListener('playbackStateDidChange', () => {{
@@ -799,6 +893,7 @@ class SidecarController:
         self._update_snapshot(
             chrome_ready=True,
             authorized=authorized,
+            preview_only=bool(st.get("preview_only")),
             login_window_open=self._login_mode,
             now_playing_id=str(st.get("now_playing_id", "")),
             playback_state=playback_state,

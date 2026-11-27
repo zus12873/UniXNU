@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,6 +41,10 @@ class MockCDPServer:
         self.now_playing_id = ""
         self.commands: list[str] = []
         self.pings_answered = 0
+        # GeoIP redirect of a US subscriber opening beta.music.apple.com/ from mainland China.
+        self.location_url = "https://beta.music.apple.com/cn/home"
+        self.account_storefront = "us"
+        self.preview_only = True
         self._stop = threading.Event()
 
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -176,6 +181,17 @@ class MockCDPServer:
                     return
                 msg = json.loads(data.decode("utf-8"))
                 msg_id = msg["id"]
+                if msg.get("method") == "Page.navigate":
+                    url = msg.get("params", {}).get("url", "")
+                    with self.lock:
+                        self.location_url = url
+                        route = urllib.parse.urlsplit(url).path.split("/")[1:2]
+                        # The web player sets previewOnly = (route storefront != account storefront).
+                        self.preview_only = (route[0] if route else "") != self.account_storefront
+                        self.commands.append(f"navigate:{url}")
+                    reply = {"id": msg_id, "result": {"frameId": "1"}}
+                    self._send_ws_frame(conn, 0x1, json.dumps(reply).encode("utf-8"))
+                    continue
                 expr = msg.get("params", {}).get("expression", "")
                 val = self._eval_js(expr)
                 reply = {"id": msg_id, "result": {"result": {"type": "object", "value": val}}}
@@ -191,12 +207,21 @@ class MockCDPServer:
     def _eval_js(self, expr: str):
         with self.lock:
             if "location.href" in expr:
-                return "https://beta.music.apple.com/"
+                return self.location_url
+            if "account_storefront" in expr:
+                route = urllib.parse.urlsplit(self.location_url).path.split("/")[1:2]
+                return {
+                    "authorized": self.authorized,
+                    "account_storefront": self.account_storefront,
+                    "route_storefront": route[0] if route else "",
+                    "preview_only": self.preview_only,
+                }
             if "const stateMap =" in expr:
                 state_map = {0: "none", 1: "loading", 2: "playing", 3: "paused", 4: "stopped", 5: "ended"}
                 return {
                     "ready": True,
                     "authorized": self.authorized,
+                    "preview_only": self.preview_only,
                     "playback_state": state_map.get(self.playback_state, "none"),
                     "current_time": self.current_time,
                     "duration": self.duration,
@@ -204,6 +229,9 @@ class MockCDPServer:
                     "now_playing_id": self.now_playing_id,
                 }
             if "mk.setQueue" in expr:
+                if "mk.previewOnly = false" in expr:
+                    self.preview_only = False
+                    self.commands.append("preview_only:false")
                 for line in expr.splitlines():
                     line = line.strip()
                     if line.startswith("const songId ="):
@@ -410,6 +438,104 @@ class MusicSidecarTests(unittest.TestCase):
                 controller._handle_command({"cmd": "pause"})
             self.assertIsNone(controller._ws)
             self.assertFalse(controller.get_state()["chrome_ready"])
+        finally:
+            httpd.server_close()
+            controller.shutdown()
+            cdp.close()
+            td.cleanup()
+
+    def test_child_env_drops_launchservices_identity(self):
+        env = SIDECAR._child_env({
+            "HOME": "/Users/u",
+            "PATH": "/usr/bin:/bin",
+            "LANG": "zh_CN.UTF-8",
+            "__CFBundleIdentifier": "com.apple.Music",
+            "XPC_SERVICE_NAME": "application.com.apple.Music.1152921500311889689",
+            "XPC_FLAGS": "0x0",
+            "DYLD_INSERT_LIBRARIES": "/usr/lib/libunixnu_music_bridge.dylib",
+            "MallocNanoZone": "0",
+        })
+        self.assertEqual(env, {"HOME": "/Users/u", "PATH": "/usr/bin:/bin", "LANG": "zh_CN.UTF-8"})
+        self.assertEqual(SIDECAR._child_env({"HOME": "/Users/u"})["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
+
+        # The spawned child really receives only the allow-listed environment.
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "env.txt"
+            script = Path(td) / "dump.sh"
+            script.write_text(f'#!/bin/sh\n/usr/bin/env > "{out}"\n', encoding="utf-8")
+            script.chmod(0o755)
+            saved = dict(os.environ)
+            os.environ["__CFBundleIdentifier"] = "com.apple.Music"
+            os.environ["XPC_SERVICE_NAME"] = "application.com.apple.Music.1"
+            try:
+                proc = SIDECAR._SpawnedProcess([str(script)])
+                self.assertEqual(proc.wait(timeout=5.0), 0)
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
+            names = {line.split("=", 1)[0] for line in out.read_text(encoding="utf-8").splitlines() if "=" in line}
+            self.assertNotIn("__CFBundleIdentifier", names)
+            self.assertNotIn("XPC_SERVICE_NAME", names)
+            self.assertIn("HOME", names)
+
+    def test_storefront_alignment_lifts_preview_only(self):
+        cdp = MockCDPServer()
+        td = tempfile.TemporaryDirectory()
+        state_dir = Path(td.name) / "sidecar-storefront"
+        httpd, controller, _ = SIDECAR.create_server(state_dir=state_dir, port=0, external_cdp_http=cdp.http_url)
+        try:
+            self.assertEqual(controller._launch_url(), SIDECAR.DEFAULT_URL)
+            self.assertTrue(controller._ensure_chrome(login_window=False))
+            with cdp.lock:
+                cmds = list(cdp.commands)
+                preview = cdp.preview_only
+            # /cn/home with a US subscription forces previews; the sidecar moves to /us/ once.
+            self.assertEqual(cmds, ["navigate:https://beta.music.apple.com/us/search"])
+            self.assertFalse(preview)
+            state = controller.get_state()
+            self.assertEqual(state["storefront"], "us")
+            self.assertFalse(state["preview_only"])
+            self.assertEqual((state_dir / "storefront").read_text(encoding="utf-8").strip(), "us")
+            # Next Chrome launch opens the account storefront directly instead of the GeoIP home page.
+            self.assertEqual(controller._launch_url(), "https://beta.music.apple.com/us/search")
+            controller.app_url = "https://beta.music.apple.com/jp/browse"
+            self.assertEqual(controller._launch_url(), "https://beta.music.apple.com/jp/browse")
+            controller.app_url = SIDECAR.DEFAULT_URL
+
+            # A web-player reset of previewOnly is overridden before every queue load.
+            with cdp.lock:
+                cdp.preview_only = True
+            controller._handle_command({"cmd": "load_play", "adam_id": "1799868485", "play": False})
+            with cdp.lock:
+                cmds = list(cdp.commands)
+                preview = cdp.preview_only
+            self.assertIn("preview_only:false", cmds)
+            self.assertIn("load:1799868485@0.0:paused", cmds)
+            self.assertFalse(preview)
+            # Alignment runs once per Chrome session.
+            self.assertEqual(sum(c.startswith("navigate:") for c in cmds), 1)
+        finally:
+            httpd.server_close()
+            controller.shutdown()
+            cdp.close()
+            td.cleanup()
+
+    def test_storefront_alignment_waits_for_authorization(self):
+        cdp = MockCDPServer()
+        cdp.authorized = False
+        td = tempfile.TemporaryDirectory()
+        state_dir = Path(td.name) / "sidecar-unauth"
+        httpd, controller, _ = SIDECAR.create_server(state_dir=state_dir, port=0, external_cdp_http=cdp.http_url)
+        try:
+            self.assertTrue(controller._ensure_chrome(login_window=False))
+            with cdp.lock:
+                self.assertEqual(cdp.commands, [])
+            self.assertFalse((state_dir / "storefront").exists())
+            with cdp.lock:
+                cdp.authorized = True
+            controller._align_storefront()
+            with cdp.lock:
+                self.assertEqual(cdp.commands, ["navigate:https://beta.music.apple.com/us/search"])
         finally:
             httpd.server_close()
             controller.shutdown()
