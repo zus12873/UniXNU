@@ -139,9 +139,11 @@ class Macos27SystemIntegrationTest(unittest.TestCase):
         # Noted after the method returned and the IPC lock was left, for every path into callExternalMethod.
         self.assertIn(' \tipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : '
                       'kIPCLockNone);\n+\tunixnu_note_uc_call(this, selector, args, ret);\n \n \treturn ret;', text)
-        clear, fence, publish = (added.index('os_atomic_store(&slot->seq, 0u, relaxed);'),
-                                 added.index('os_atomic_thread_fence(release);'),
-                                 added.index('os_atomic_store(&slot->seq, seq, release);'))
+        # IOUserClient.cpp has no <machine/atomic.h>, so the compiler's own atomics (os_atomic_* did not build, cd45).
+        self.assertNotIn('os_atomic_', added)
+        clear, fence, publish = (added.index('__atomic_store_n(&slot->seq, 0u, __ATOMIC_RELAXED);'),
+                                 added.index('__atomic_thread_fence(__ATOMIC_RELEASE);'),
+                                 added.index('__atomic_store_n(&slot->seq, seq, __ATOMIC_RELEASE);'))
         self.assertLess(clear, fence)
         self.assertLess(fence, publish)
 

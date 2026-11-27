@@ -11,7 +11,7 @@ class-name comparison.
 Not run on hardware.
 
 --- a/iokit/Kernel/IOUserClient.cpp	2026-11-27 11:26:53
-+++ b/iokit/Kernel/IOUserClient.cpp	2026-11-27 11:26:53
++++ b/iokit/Kernel/IOUserClient.cpp	2026-11-27 11:34:30
 @@ -6615,7 +6615,71 @@
  	return kIOReturnSuccess;
  }
@@ -55,19 +55,19 @@ Not run on hardware.
 +		return;
 +	}
 +	if (selector < 64) {
-+		os_atomic_inc(&unixnu_uc_sel_calls[selector], relaxed);
++		__atomic_fetch_add(&unixnu_uc_sel_calls[selector], 1u, __ATOMIC_RELAXED);
 +		if (ret != kIOReturnSuccess) {
-+			os_atomic_inc(&unixnu_uc_sel_failures[selector], relaxed);
-+			os_atomic_store(&unixnu_uc_sel_last_failure[selector], (int32_t)ret, relaxed);
++			__atomic_fetch_add(&unixnu_uc_sel_failures[selector], 1u, __ATOMIC_RELAXED);
++			__atomic_store_n(&unixnu_uc_sel_last_failure[selector], (int32_t)ret, __ATOMIC_RELAXED);
 +		}
 +	} else {
-+		os_atomic_inc(&unixnu_uc_other_selectors, relaxed);
++		__atomic_fetch_add(&unixnu_uc_other_selectors, 1u, __ATOMIC_RELAXED);
 +	}
-+	const uint32_t seq = os_atomic_inc(&unixnu_uc_seq, relaxed);
++	const uint32_t seq = __atomic_add_fetch(&unixnu_uc_seq, 1u, __ATOMIC_RELAXED);
 +	struct unixnu_uc_call * slot = &unixnu_uc_calls[(seq - 1) & 63];
 +
-+	os_atomic_store(&slot->seq, 0u, relaxed);
-+	os_atomic_thread_fence(release);
++	__atomic_store_n(&slot->seq, 0u, __ATOMIC_RELAXED);
++	__atomic_thread_fence(__ATOMIC_RELEASE);
 +	slot->pid = proc_selfpid();
 +	slot->selector = selector;
 +	slot->result = (int32_t)ret;
@@ -78,7 +78,7 @@ Not run on hardware.
 +	slot->struct_out = args->structureOutputDescriptor ?
 +	    (0x80000000u | (args->structureOutputDescriptorSize & 0x7fffffffu)) : args->structureOutputSize;
 +	slot->time = mach_absolute_time();
-+	os_atomic_store(&slot->seq, seq, release);
++	__atomic_store_n(&slot->seq, seq, __ATOMIC_RELEASE);
 +}
 +
  IOReturn
