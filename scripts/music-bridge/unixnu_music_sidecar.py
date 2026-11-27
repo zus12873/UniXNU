@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -20,7 +21,6 @@ import shutil
 import signal
 import socket
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -31,6 +31,120 @@ DEFAULT_URL = "https://beta.music.apple.com/"
 CHROME_BIN_DEFAULT = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 IDLE_REAP_SECONDS = 1200.0
 MAX_BODY_BYTES = 16384
+
+_LIBC = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+_LIBC.sysctl.argtypes = [
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.c_uint,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_size_t),
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+]
+_LIBC.sysctl.restype = ctypes.c_int
+_CTL_KERN = 1
+_KERN_PROCARGS2 = 49
+
+
+def _ensure_standard_fds() -> None:
+    """Guarantee fds 0, 1, 2 are open on /dev/null so socket/file opens never take fd 0..2."""
+    for target_fd, flags in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY)):
+        try:
+            os.fstat(target_fd)
+        except OSError:
+            fd = os.open("/dev/null", flags)
+            if fd != target_fd:
+                try:
+                    os.dup2(fd, target_fd)
+                finally:
+                    os.close(fd)
+
+
+def _read_pid_cmdline(pid: int) -> str:
+    """Read a same-UID process's argv via sysctl KERN_PROCARGS2 without spawning ps or pipes."""
+    if pid <= 1:
+        return ""
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, int(pid))
+    size = ctypes.c_size_t(0)
+    if _LIBC.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return ""
+    cap = min(size.value + 4096, 262144)
+    size = ctypes.c_size_t(cap)
+    buf = ctypes.create_string_buffer(cap)
+    if _LIBC.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return ""
+    raw = buf.raw[: size.value]
+    argc = struct.unpack_from("<i", raw, 0)[0]
+    if argc <= 0 or argc > 4096:
+        return ""
+    end_exec = raw.find(b"\x00", 4)
+    if end_exec < 0:
+        return ""
+    pos = end_exec + 1
+    while pos < len(raw) and raw[pos] == 0:
+        pos += 1
+    parts: list[str] = []
+    for _ in range(argc):
+        if pos >= len(raw):
+            break
+        nul = raw.find(b"\x00", pos)
+        if nul < 0:
+            parts.append(raw[pos:].decode("utf-8", errors="replace"))
+            break
+        parts.append(raw[pos:nul].decode("utf-8", errors="replace"))
+        pos = nul + 1
+    return " ".join(parts)
+
+
+class _SpawnedProcess:
+    """Pipe-free child process handle backed directly by os.posix_spawn and waitpid."""
+
+    def __init__(self, args: list[str]):
+        _ensure_standard_fds()
+        file_actions = [
+            (os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0),
+            (os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0),
+            (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0),
+        ]
+        self.pid = os.posix_spawn(args[0], args, os.environ, file_actions=file_actions)
+        self._returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self._returncode is not None:
+            return self._returncode
+        try:
+            wpid, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            self._returncode = 0
+            return 0
+        if wpid == 0:
+            return None
+        self._returncode = os.waitstatus_to_exitcode(status)
+        return self._returncode
+
+    def terminate(self) -> None:
+        if self.poll() is None:
+            try:
+                os.kill(self.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+    def kill(self) -> None:
+        if self.poll() is None:
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def wait(self, timeout: float = 4.0) -> int:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            rc = self.poll()
+            if rc is not None:
+                return rc
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Process {self.pid} did not exit within {timeout}s")
+            time.sleep(0.05)
 
 
 def _atomic_write_secret(path: Path, content: str) -> None:
@@ -293,7 +407,7 @@ class SidecarController:
         self._cmd_queue: list[dict] = []
         self._stop_event = threading.Event()
 
-        self._proc: subprocess.Popen | None = None
+        self._proc: _SpawnedProcess | None = None
         self._cdp_http: str | None = external_cdp_http
         self._ws: CDPWebSocket | None = None
         self._login_mode = False
@@ -394,10 +508,7 @@ class SidecarController:
         for pid in pids:
             if pid <= 1 or pid == os.getpid():
                 continue
-            try:
-                cmdline = subprocess.check_output(["ps", "-p", str(pid), "-o", "command="], text=True, timeout=2.0)
-            except Exception:
-                continue
+            cmdline = _read_pid_cmdline(pid)
             if "Chrome" not in cmdline or str(self.profile_dir) not in cmdline:
                 continue
             try:
@@ -495,7 +606,7 @@ class SidecarController:
                 ])
             else:
                 args.extend(["--headless=new", self.app_url])
-            self._proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._proc = _SpawnedProcess(args)
             _atomic_write_secret(self.state_dir / "chrome.pid", f"{self._proc.pid}\n")
             self._cdp_http = f"http://127.0.0.1:{port}"
             self._login_mode = login_window
@@ -600,66 +711,70 @@ class SidecarController:
                         timeout=4.0,
                     )
                 except Exception:
-                    pass
+                    self._teardown_chrome()
             self._update_snapshot(adam_id="", playback_state="stopped", current_time=0.0)
             return
 
         if not self._ensure_chrome(login_window=self._login_mode):
             return
 
-        if op == "load_play":
-            adam_id = str(cmd.get("adam_id", "")).strip()
-            if not adam_id or not adam_id.isdigit():
-                self._update_snapshot(error=f"Invalid adam_id: {adam_id}")
-                return
-            self._desired_adam_id = adam_id
-            self._desired_play = bool(cmd.get("play", True))
-            if "volume" in cmd:
-                self._desired_volume = max(0.0, min(1.0, float(cmd["volume"])))
-            self._pending_start_time = max(0.0, float(cmd.get("start_time", 0.0)))
-            if (
-                adam_id == self._last_load_adam_id
-                and (time.monotonic() - self._last_load_mono) < 1.5
-                and abs(self._pending_start_time - self._last_load_start) < 1.0
-                and self._ws is not None
-            ):
-                act = "play" if self._desired_play else "pause"
-                self._ws.evaluate(
-                    f"(async () => {{ const mk = MusicKit.getInstance(); "
-                    f"mk.volume = {self._desired_volume:.4f}; await mk.{act}(); return true; }})()",
-                    timeout=6.0,
+        try:
+            if op == "load_play":
+                adam_id = str(cmd.get("adam_id", "")).strip()
+                if not adam_id or not adam_id.isdigit():
+                    self._update_snapshot(error=f"Invalid adam_id: {adam_id}")
+                    return
+                self._desired_adam_id = adam_id
+                self._desired_play = bool(cmd.get("play", True))
+                if "volume" in cmd:
+                    self._desired_volume = max(0.0, min(1.0, float(cmd["volume"])))
+                self._pending_start_time = max(0.0, float(cmd.get("start_time", 0.0)))
+                if (
+                    adam_id == self._last_load_adam_id
+                    and (time.monotonic() - self._last_load_mono) < 1.5
+                    and abs(self._pending_start_time - self._last_load_start) < 1.0
+                    and self._ws is not None
+                ):
+                    act = "play" if self._desired_play else "pause"
+                    self._ws.evaluate(
+                        f"(async () => {{ const mk = MusicKit.getInstance(); "
+                        f"mk.volume = {self._desired_volume:.4f}; await mk.{act}(); return true; }})()",
+                        timeout=6.0,
+                    )
+                    return
+                self._update_snapshot(
+                    adam_id=adam_id,
+                    playback_state="loading",
+                    current_time=self._pending_start_time,
+                    error=None,
                 )
-                return
-            self._update_snapshot(
-                adam_id=adam_id,
-                playback_state="loading",
-                current_time=self._pending_start_time,
-                error=None,
-            )
-            self._exec_load_play(adam_id, self._pending_start_time, self._desired_play, self._desired_volume)
-        elif op == "play":
-            self._desired_play = True
-            if self._ws:
-                self._ws.evaluate("(async () => { await MusicKit.getInstance().play(); return true; })()", timeout=6.0)
-        elif op == "pause":
-            self._desired_play = False
-            if self._ws:
-                self._ws.evaluate("(async () => { await MusicKit.getInstance().pause(); return true; })()", timeout=6.0)
-        elif op == "seek":
-            target = max(0.0, float(cmd.get("time", 0.0)))
-            if self._ws:
-                self._ws.evaluate(
-                    f"(async () => {{ await MusicKit.getInstance().seekToTime({target:.3f}); return true; }})()",
-                    timeout=6.0,
-                )
-        elif op == "volume":
-            vol = max(0.0, min(1.0, float(cmd.get("volume", 1.0))))
-            self._desired_volume = vol
-            if self._ws:
-                self._ws.evaluate(
-                    f"(() => {{ MusicKit.getInstance().volume = {vol:.4f}; return true; }})()",
-                    timeout=4.0,
-                )
+                self._exec_load_play(adam_id, self._pending_start_time, self._desired_play, self._desired_volume)
+            elif op == "play":
+                self._desired_play = True
+                if self._ws:
+                    self._ws.evaluate("(async () => { await MusicKit.getInstance().play(); return true; })()", timeout=6.0)
+            elif op == "pause":
+                self._desired_play = False
+                if self._ws:
+                    self._ws.evaluate("(async () => { await MusicKit.getInstance().pause(); return true; })()", timeout=6.0)
+            elif op == "seek":
+                target = max(0.0, float(cmd.get("time", 0.0)))
+                if self._ws:
+                    self._ws.evaluate(
+                        f"(async () => {{ await MusicKit.getInstance().seekToTime({target:.3f}); return true; }})()",
+                        timeout=6.0,
+                    )
+            elif op == "volume":
+                vol = max(0.0, min(1.0, float(cmd.get("volume", 1.0))))
+                self._desired_volume = vol
+                if self._ws:
+                    self._ws.evaluate(
+                        f"(() => {{ MusicKit.getInstance().volume = {vol:.4f}; return true; }})()",
+                        timeout=4.0,
+                    )
+        except Exception:
+            self._teardown_chrome()
+            raise
 
     def _poll_once(self) -> None:
         if self._ws is None:
@@ -839,6 +954,7 @@ def create_server(
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_standard_fds()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--state-dir",

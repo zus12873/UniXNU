@@ -370,5 +370,52 @@ class MusicSidecarTests(unittest.TestCase):
             td.cleanup()
 
 
+    def test_pipe_free_process_helpers_and_dead_websocket_teardown(self):
+        orig_pipe = os.pipe
+
+        def _forbid_pipe():
+            raise AssertionError("os.pipe must not be called by unixnu_music_sidecar")
+
+        os.pipe = _forbid_pipe
+        try:
+            cmdline = SIDECAR._read_pid_cmdline(os.getpid())
+            self.assertIn("python", cmdline.lower())
+
+            proc_ok = SIDECAR._SpawnedProcess(["/usr/bin/true"])
+            self.assertEqual(proc_ok.wait(timeout=2.0), 0)
+            self.assertEqual(proc_ok.poll(), 0)
+
+            proc_sleep = SIDECAR._SpawnedProcess(["/bin/sleep", "30"])
+            self.assertIsNone(proc_sleep.poll())
+            proc_sleep.terminate()
+            rc = proc_sleep.wait(timeout=2.0)
+            self.assertNotEqual(rc, 0)
+        finally:
+            os.pipe = orig_pipe
+
+        cdp = MockCDPServer()
+        td = tempfile.TemporaryDirectory()
+        state_dir = Path(td.name) / "sidecar-dead-ws"
+        httpd, controller, _ = SIDECAR.create_server(
+            state_dir=state_dir,
+            port=0,
+            external_cdp_http=cdp.http_url,
+        )
+        try:
+            self.assertTrue(controller._ensure_chrome(login_window=False))
+            self.assertTrue(controller.get_state()["chrome_ready"])
+            # Simulate Chrome renderer / CDP socket dying mid-command; _handle_command must tear down _ws.
+            controller._ws._sock.close()
+            with self.assertRaises(Exception):
+                controller._handle_command({"cmd": "pause"})
+            self.assertIsNone(controller._ws)
+            self.assertFalse(controller.get_state()["chrome_ready"])
+        finally:
+            httpd.server_close()
+            controller.shutdown()
+            cdp.close()
+            td.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()
