@@ -76,6 +76,7 @@ bool g_lastSentPlaying = false;
 bool g_hasSentPlayState = false;
 double g_targetStartSec = 0.0;
 double g_seekGraceUntilMono = 0.0;
+double g_lastLoadSentMono = 0.0;
 double g_lastSidecarSpawnMono = 0.0;
 pid_t g_spawnedSidecarPid = 0;
 // Set once AppKit posts NSApplicationDidFinishLaunchingNotification, i.e. after Music checked in with
@@ -93,6 +94,36 @@ struct WeakState {
 WeakState &weakStateLocked() {
     static WeakState *s = new WeakState();
     return *s;
+}
+
+// Lyric clock alignment. The sidecar reports the media element clock and the wall-clock time it was sampled
+// (time_sampled_at); MusicKit's own currentPlaybackTime is whole seconds, and the snapshot is up to ~0.3 s old
+// when read, so a tolerance tighter than that kept re-seeking the silent player and bounced the lyrics back.
+constexpr double kClockResyncThreshold = 0.6;
+constexpr double kClockResyncGrace = 1.0;
+constexpr double kMaxSampleAge = 1.5;
+// A load the sidecar lost (relaunched Chrome, failed setQueue) is requested again at most this often.
+constexpr double kLoadResendInterval = 10.0;
+
+bool clockSyncTarget(double localTime, double chromeTime, double sampleAgeSec, bool chromePlaying, bool idMatch,
+                     double nowMono, double graceUntilMono, double *target) {
+    if (!chromePlaying || !idMatch || nowMono < graceUntilMono) {
+        return false;
+    }
+    if (!isfinite(localTime) || !isfinite(chromeTime) || chromeTime < 0.0 || !isfinite(sampleAgeSec) ||
+        sampleAgeSec < 0.0 || sampleAgeSec > kMaxSampleAge) {
+        return false;
+    }
+    double expected = chromeTime + sampleAgeSec;
+    if (fabs(localTime - expected) <= kClockResyncThreshold) {
+        return false;
+    }
+    *target = expected;
+    return true;
+}
+
+bool shouldResendLoad(bool authorized, bool idMatch, bool sidecarLoading, bool wantPlaying, double secondsSinceLastLoad) {
+    return authorized && !idMatch && !sidecarLoading && wantPlaying && secondsSinceLastLoad >= kLoadResendInterval;
 }
 
 double monotonicSeconds() {
@@ -738,6 +769,7 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay) 
         g_hasSentPlayState = true;
         g_targetStartSec = startSec;
         g_seekGraceUntilMono = monotonicSeconds() + 0.9;
+        g_lastLoadSentMono = monotonicSeconds();
         vol = g_desiredVolume;
     }
     postSidecarCommandAsync(@{
@@ -953,13 +985,45 @@ void pollSidecarAndSyncClock() {
     }
     BOOL chromeReady = [st[@"chrome_ready"] respondsToSelector:@selector(boolValue)] && [st[@"chrome_ready"] boolValue];
     BOOL authorized = [st[@"authorized"] respondsToSelector:@selector(boolValue)] && [st[@"authorized"] boolValue];
-    if (!chromeReady || !authorized) {
-        return;
-    }
     NSString *nowPlayingID = [st[@"now_playing_id"] isKindOfClass:[NSString class]] ? st[@"now_playing_id"] : @"";
     NSString *playState = [st[@"playback_state"] isKindOfClass:[NSString class]] ? st[@"playback_state"] : @"none";
     double chromeTime = [st[@"current_time"] respondsToSelector:@selector(doubleValue)] ? [st[@"current_time"] doubleValue] : 0.0;
+    double sampledAt = [st[@"time_sampled_at"] respondsToSelector:@selector(doubleValue)] ? [st[@"time_sampled_at"] doubleValue] : 0.0;
     NSString *expectedID = [NSString stringWithFormat:@"%lld", static_cast<long long>(activeAdam)];
+    bool idMatch = [nowPlayingID isEqualToString:expectedID];
+    bool sidecarLoading = [playState isEqualToString:@"loading"];
+
+    // The sidecar lost the track (Chrome relaunched, the load failed, the sidecar restarted) while Music is
+    // playing it: ask again from the current local position. This runs even while Chrome is not ready, since
+    // the command itself makes the sidecar start Chrome.
+    {
+        bool wantPlaying = false;
+        double sinceLoad = 0.0;
+        {
+            UnfairLockGuard guard(g_lock);
+            wantPlaying = g_lastSentPlaying;
+            sinceLoad = monotonicSeconds() - g_lastLoadSentMono;
+        }
+        if (shouldResendLoad(authorized, idMatch, sidecarLoading, wantPlaying, sinceLoad)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                AVPlayerItem *pi = nil;
+                {
+                    UnfairLockGuard guard(g_lock);
+                    if (g_activeAdamID != activeAdam) {
+                        return;
+                    }
+                    pi = weakStateLocked().activePlayerItem;
+                }
+                if (pi) {
+                    activateBridgedPlayerItem(pi, activeAdam, true);
+                }
+            });
+            return;
+        }
+    }
+    if (!chromeReady || !authorized) {
+        return;
+    }
 
     dispatch_async(dispatch_get_main_queue(), ^{
         AVPlayerItem *pi = nil;
@@ -976,7 +1040,8 @@ void pollSidecarAndSyncClock() {
             targetStart = g_targetStartSec;
             wantPlaying = g_lastSentPlaying;
         }
-        if (!pi || !wantPlaying || monotonicSeconds() < graceUntil) {
+        double now = monotonicSeconds();
+        if (!pi || !wantPlaying || now < graceUntil) {
             return;
         }
         double localTime = CMTimeGetSeconds(pi.currentTime);
@@ -984,11 +1049,11 @@ void pollSidecarAndSyncClock() {
             return;
         }
         // Hold lyric clock at targetStart while Chrome is buffering the requested position.
-        bool buffering = ([playState isEqualToString:@"loading"] ||
+        bool buffering = (sidecarLoading ||
                           [playState isEqualToString:@"seeking"] ||
                           [playState isEqualToString:@"waiting"] ||
                           [playState isEqualToString:@"stalled"] ||
-                          ![nowPlayingID isEqualToString:expectedID]);
+                          !idMatch);
         if (buffering && fabs(chromeTime - targetStart) < 0.25 &&
             fabs(localTime - targetStart) > 0.35 && fabs(localTime - targetStart) < 2.5) {
             ScopedInternalSeek guard;
@@ -996,17 +1061,20 @@ void pollSidecarAndSyncClock() {
             [pi seekToTime:holdAt toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
             return;
         }
-        if ([playState isEqualToString:@"playing"] &&
-            [nowPlayingID isEqualToString:expectedID] &&
-            isfinite(chromeTime) && chromeTime >= 0.0 &&
-            fabs(localTime - chromeTime) > 0.22) {
+        double sampleAge = sampledAt > 0.0 ? [[NSDate date] timeIntervalSince1970] - sampledAt : -1.0;
+        double target = 0.0;
+        if (clockSyncTarget(localTime, chromeTime, sampleAge, [playState isEqualToString:@"playing"], idMatch, now,
+                            graceUntil, &target)) {
+            {
+                UnfairLockGuard guard(g_lock);
+                g_seekGraceUntilMono = now + kClockResyncGrace;
+            }
             ScopedInternalSeek guard;
-            CMTime target = CMTimeMakeWithSeconds(chromeTime, 1000);
-            [pi seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
+            CMTime at = CMTimeMakeWithSeconds(target, 1000);
+            [pi seekToTime:at toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
             return;
         }
-        if (([playState isEqualToString:@"ended"] || [playState isEqualToString:@"completed"]) &&
-            [nowPlayingID isEqualToString:expectedID]) {
+        if (([playState isEqualToString:@"ended"] || [playState isEqualToString:@"completed"]) && idMatch) {
             CMTime dur = pi.duration;
             double durSec = CMTimeGetSeconds(dur);
             if (isfinite(durSec) && durSec > 1.0 && localTime > 1.0 && (durSec - localTime) > 0.15) {
@@ -1118,6 +1186,21 @@ void installMusicBridgeHooks() {
 
 extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_install_for_testing(void) {
     installMusicBridgeHooks();
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_clock_sync_target_for_testing(
+    double localTime, double chromeTime, double sampleAgeSec, int chromePlaying, int idMatch, double nowMono,
+    double graceUntilMono, double *target) {
+    return clockSyncTarget(localTime, chromeTime, sampleAgeSec, chromePlaying != 0, idMatch != 0, nowMono,
+                           graceUntilMono, target)
+               ? 1
+               : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_should_resend_load_for_testing(
+    int authorized, int idMatch, int sidecarLoading, int wantPlaying, double secondsSinceLastLoad) {
+    return shouldResendLoad(authorized != 0, idMatch != 0, sidecarLoading != 0, wantPlaying != 0, secondsSinceLastLoad) ? 1
+                                                                                                                       : 0;
 }
 
 extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_spawn_sidecar_for_testing(void) {

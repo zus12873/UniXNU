@@ -224,6 +224,81 @@ int main(int argc, char **argv) {
 """
 
 
+CLOCK_HARNESS_MM = r"""
+#import <Foundation/Foundation.h>
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+
+extern "C" int unixnu_music_bridge_clock_sync_target_for_testing(double localTime, double chromeTime, double sampleAgeSec,
+                                                                  int chromePlaying, int idMatch, double nowMono,
+                                                                  double graceUntilMono, double *target);
+extern "C" int unixnu_music_bridge_should_resend_load_for_testing(int authorized, int idMatch, int sidecarLoading,
+                                                                  int wantPlaying, double secondsSinceLastLoad);
+
+// 60 s of the bridge's 250 ms poll against sidecar samples taken every 0.20-0.28 s (as measured on hardware).
+// quantize: the sample is MusicKit's whole-second currentPlaybackTime instead of the media element clock.
+static int simulateSeeks(bool quantize) {
+    double truth = 0.0, local = 0.0, snapVal = 0.0, snapAt = 0.0, nextSnap = 0.0, nextPoll = 0.25, grace = 0.0;
+    unsigned seed = 1;
+    int seeks = 0;
+    for (int i = 1; i <= 6000; ++i) {
+        double t = i * 0.01;
+        truth = t;
+        local += 0.01;
+        if (t >= nextSnap) {
+            snapVal = quantize ? round(truth) : truth;
+            snapAt = t;
+            seed = seed * 1103515245u + 12345u;
+            nextSnap = t + 0.20 + (double)((seed >> 8) % 80) / 1000.0;
+        }
+        if (t >= nextPoll) {
+            nextPoll = t + 0.25;
+            double target = 0.0;
+            if (unixnu_music_bridge_clock_sync_target_for_testing(local, snapVal, t - snapAt, 1, 1, t, grace, &target)) {
+                ++seeks;
+                local = target;
+                grace = t + 1.0;
+            }
+        }
+    }
+    return seeks;
+}
+
+int main(void) {
+    @autoreleasepool {
+        int q = simulateSeeks(true), f = simulateSeeks(false);
+        printf("seeks quantized=%d fractional=%d\n", q, f);
+        assert(q == 0);
+        assert(f == 0);
+
+        double target = -1.0;
+        // Local clock 2 s ahead: realign to the sample extrapolated by its age.
+        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 0.1, 1, 1, 100.0, 0.0, &target) == 1);
+        assert(fabs(target - 40.1) < 1e-9);
+        // Within the grace period after a realignment, during which the local seek settles.
+        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 0.1, 1, 1, 100.0, 100.5, &target) == 0);
+        // Stale or future-dated samples, paused playback and another track never move the lyric clock.
+        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 2.0, 1, 1, 100.0, 0.0, &target) == 0);
+        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, -0.1, 1, 1, 100.0, 0.0, &target) == 0);
+        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 0.1, 0, 1, 100.0, 0.0, &target) == 0);
+        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 0.1, 1, 0, 100.0, 0.0, &target) == 0);
+        // Whole-second rounding alone (40.65 s read as 41) stays inside the tolerance.
+        assert(unixnu_music_bridge_clock_sync_target_for_testing(40.65, 41.0, 0.0, 1, 1, 100.0, 0.0, &target) == 0);
+
+        // Resend load_play when the sidecar holds another track and is not loading, at most every 10 s.
+        assert(unixnu_music_bridge_should_resend_load_for_testing(1, 0, 0, 1, 10.5) == 1);
+        assert(unixnu_music_bridge_should_resend_load_for_testing(1, 0, 1, 1, 30.0) == 0);
+        assert(unixnu_music_bridge_should_resend_load_for_testing(1, 1, 0, 1, 30.0) == 0);
+        assert(unixnu_music_bridge_should_resend_load_for_testing(1, 0, 0, 0, 30.0) == 0);
+        assert(unixnu_music_bridge_should_resend_load_for_testing(0, 0, 0, 1, 30.0) == 0);
+        assert(unixnu_music_bridge_should_resend_load_for_testing(1, 0, 0, 1, 9.9) == 0);
+    }
+    return 0;
+}
+"""
+
+
 def _compile_harness(source: Path, binary: Path) -> None:
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
     subprocess.run(
@@ -323,6 +398,16 @@ class MusicBridgeTests(unittest.TestCase):
             controller.shutdown()
             cdp.close()
             td.cleanup()
+
+    def test_clock_sync_and_load_resend_rules(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            harness_src = base / "clock_harness.mm"
+            harness_bin = base / "clock_harness"
+            harness_src.write_text(CLOCK_HARNESS_MM, encoding="utf-8")
+            _compile_harness(harness_src, harness_bin)
+            out = subprocess.run([str(harness_bin)], check=True, timeout=30.0, capture_output=True, text=True)
+            self.assertIn("seeks quantized=0 fractional=0", out.stdout)
 
     def test_sidecar_starts_outside_music_job_with_scrubbed_env(self):
         with tempfile.TemporaryDirectory() as td:
