@@ -101,8 +101,14 @@ class Macos27SystemIntegrationTest(unittest.TestCase):
                        'static_assert(sizeof(struct unixnu_dt_miss) == 64',
                        'static_assert(offsetof(struct unixnu_dt_miss, key) == 32'):
             self.assertIn(marker, added)
-        # Only a miss of the by-name lookup is noted, after the symbol is released, with the caller's address.
-        self.assertIn('if (!obj && aKey) {\n\t\tunixnu_note_dt_miss(this, aKey, __builtin_return_address(0));', added)
+        # Only a miss of the by-name lookup is noted, after the symbol is released, with the caller's stripped address, and
+        # then offered to the board; the default answers nothing and is weak, so a board's strong definition replaces it.
+        self.assertIn('if (!obj && aKey) {\n'
+                      '\t\tconst void * caller = ptrauth_strip(__builtin_return_address(0), ptrauth_key_return_address);\n\n'
+                      '\t\tunixnu_note_dt_miss(this, aKey, caller);\n'
+                      '\t\tobj = unixnu_dt_property_fallback(this, aKey, caller);\n\t}', added)
+        self.assertIn('extern "C" __attribute__((weak)) OSObject *\nunixnu_dt_property_fallback(', added)
+        self.assertIn('\treturn NULL;\n}', added)
         # The writer clears seq before the fields and publishes it last.
         clear, fence, publish = (added.index('os_atomic_store(&slot->seq, 0u, relaxed);'),
                                  added.index('os_atomic_thread_fence(release);'),
