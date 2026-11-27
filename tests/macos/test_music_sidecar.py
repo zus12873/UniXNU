@@ -693,6 +693,42 @@ class MusicSidecarTests(unittest.TestCase):
         with cdp.lock:
             self.assertIn("navigate:https://beta.music.apple.com/us/search", cdp.commands)
 
+    def test_play_after_session_loss_replays_desired_track(self):
+        cdp = MockCDPServer()
+        controller, state_dir = self._controller("sidecar-replay", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 12.5, "play": False})
+        controller._handle_command({"cmd": "seek", "time": 30.0})
+        # Chrome lost the page (relaunched): the new page has an empty queue.
+        controller._teardown_chrome("test: page lost")
+        with cdp.lock:
+            cdp.now_playing_id = ""
+            cdp.playback_state = 0
+            cdp.load = None
+            cdp.commands.clear()
+        controller._handle_command({"cmd": "play"})
+        with cdp.lock:
+            cmds = list(cdp.commands)
+        # The bridge only sends `play` for a track it already loaded; the sidecar loads it again itself.
+        self.assertTrue(cmds and cmds[-1] == "load:1536128950@30.0:playing", cmds)
+        self.assertNotIn("play", cmds)
+        self.assertIn("replay", _log_text(state_dir))
+
+    def test_paused_estimate_does_not_advance(self):
+        cdp = MockCDPServer()
+        controller, _ = self._controller("sidecar-estimate", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 5.0, "play": True})
+        time.sleep(0.3)
+        controller._handle_command({"cmd": "pause"})
+        paused_at = controller._estimate_desired_pos()
+        self.assertGreater(paused_at, 5.2)
+        time.sleep(0.3)
+        self.assertAlmostEqual(controller._estimate_desired_pos(), paused_at, delta=0.05)
+        controller._handle_command({"cmd": "play"})
+        time.sleep(0.3)
+        self.assertGreater(controller._estimate_desired_pos(), paused_at + 0.2)
+
     def test_storefront_alignment_waits_for_authorization(self):
         cdp = MockCDPServer()
         cdp.authorized = False

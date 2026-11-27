@@ -492,6 +492,9 @@ class SidecarController:
         self._desired_play = False
         self._desired_volume = 1.0
         self._pending_start_time = 0.0
+        # Where the wanted track should be now (the bridge's clock), for reloading it after a lost page.
+        self._desired_pos = 0.0
+        self._desired_pos_mono = time.monotonic()
         self._last_load_adam_id = ""
         self._last_load_start = 0.0
         self._last_load_mono = 0.0
@@ -569,6 +572,25 @@ class SidecarController:
         with self._state_lock:
             self._snapshot.update(kwargs)
             self._snapshot["updated_at"] = time.time()
+
+    def _estimate_desired_pos(self) -> float:
+        if self._desired_play:
+            return self._desired_pos + (time.monotonic() - self._desired_pos_mono)
+        return self._desired_pos
+
+    def _set_desired_pos(self, pos: float, play: bool) -> None:
+        self._desired_pos = max(0.0, pos)
+        self._desired_pos_mono = time.monotonic()
+        self._desired_play = play
+
+    def _needs_replay(self) -> bool:
+        return bool(self._desired_adam_id) and self._last_load_adam_id != self._desired_adam_id
+
+    def _replay_desired(self, why: str) -> None:
+        pos = self._estimate_desired_pos()
+        self._log(f"replay {self._desired_adam_id} at {pos:.1f}s play={self._desired_play} ({why})")
+        self._update_snapshot(adam_id=self._desired_adam_id, playback_state="loading", current_time=pos, error=None)
+        self._exec_load_play(self._desired_adam_id, pos, self._desired_play, self._desired_volume)
 
     def _log(self, msg: str) -> None:
         """Append one line to state_dir/sidecar.log, rotated to sidecar.log.1 past LOG_MAX_BYTES."""
@@ -997,7 +1019,7 @@ class SidecarController:
             self._ensure_chrome(login_window=False)
             return
         if op == "stop":
-            self._desired_play = False
+            self._set_desired_pos(0.0, False)
             self._desired_adam_id = ""
             self._last_load_adam_id = ""
             self._last_load_mono = 0.0
@@ -1023,10 +1045,10 @@ class SidecarController:
                     self._update_snapshot(error=f"Invalid adam_id: {adam_id}")
                     return
                 self._desired_adam_id = adam_id
-                self._desired_play = bool(cmd.get("play", True))
                 if "volume" in cmd:
                     self._desired_volume = max(0.0, min(1.0, float(cmd["volume"])))
                 self._pending_start_time = max(0.0, float(cmd.get("start_time", 0.0)))
+                self._set_desired_pos(self._pending_start_time, bool(cmd.get("play", True)))
                 if (
                     adam_id == self._last_load_adam_id
                     and (time.monotonic() - self._last_load_mono) < 1.5
@@ -1048,16 +1070,23 @@ class SidecarController:
                 )
                 self._exec_load_play(adam_id, self._pending_start_time, self._desired_play, self._desired_volume)
             elif op == "play":
-                self._desired_play = True
-                if self._ws:
+                self._set_desired_pos(self._estimate_desired_pos(), True)
+                if self._needs_replay():
+                    # The page lost the track (relaunched Chrome, failed load); the bridge only sends `play`
+                    # for a track it already loaded, so load it again here.
+                    self._replay_desired("play without the track loaded")
+                elif self._ws:
                     self._ws.evaluate("(async () => { await MusicKit.getInstance().play(); return true; })()", timeout=6.0)
             elif op == "pause":
-                self._desired_play = False
+                self._set_desired_pos(self._estimate_desired_pos(), False)
                 if self._ws:
                     self._ws.evaluate("(async () => { await MusicKit.getInstance().pause(); return true; })()", timeout=6.0)
             elif op == "seek":
                 target = max(0.0, float(cmd.get("time", 0.0)))
-                if self._ws:
+                self._set_desired_pos(target, self._desired_play)
+                if self._needs_replay():
+                    self._replay_desired("seek without the track loaded")
+                elif self._ws:
                     self._ws.evaluate(
                         f"(async () => {{ await MusicKit.getInstance().seekToTime({target:.3f}); return true; }})()",
                         timeout=6.0,
@@ -1131,7 +1160,7 @@ class SidecarController:
             if self._ensure_chrome(login_window=False) and self._desired_adam_id:
                 self._exec_load_play(
                     self._desired_adam_id,
-                    self._pending_start_time,
+                    self._estimate_desired_pos(),
                     self._desired_play,
                     self._desired_volume,
                 )
