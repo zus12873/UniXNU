@@ -27,6 +27,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -72,9 +73,12 @@ int64_t g_activeAdamID = 0;
 float g_desiredVolume = 1.0f;
 bool g_lastSentPlaying = false;
 bool g_hasSentPlayState = false;
+double g_targetStartSec = 0.0;
 double g_seekGraceUntilMono = 0.0;
 double g_lastSidecarSpawnMono = 0.0;
+pid_t g_spawnedSidecarPid = 0;
 __unsafe_unretained dispatch_queue_t g_ipcQueue = nil;
+__unsafe_unretained dispatch_queue_t g_pollQueue = nil;
 __unsafe_unretained dispatch_source_t g_pollTimer = nil;
 
 struct WeakState {
@@ -119,12 +123,23 @@ bool readTrimmedFile(NSString *path, std::string &out) {
 
 void maybeSpawnSidecar() {
     double now = monotonicSeconds();
+    pid_t prevPid = 0;
     {
         UnfairLockGuard guard(g_lock);
+        prevPid = g_spawnedSidecarPid;
         if (now - g_lastSidecarSpawnMono < 5.0) {
             return;
         }
         g_lastSidecarSpawnMono = now;
+    }
+    if (prevPid > 0) {
+        int status = 0;
+        if (waitpid(prevPid, &status, WNOHANG) == prevPid) {
+            UnfairLockGuard guard(g_lock);
+            if (g_spawnedSidecarPid == prevPid) {
+                g_spawnedSidecarPid = 0;
+            }
+        }
     }
     const char *script = getenv("UNIXNU_MUSIC_SIDECAR_SCRIPT");
     if (!script || script[0] == '\0') {
@@ -133,8 +148,22 @@ void maybeSpawnSidecar() {
     if (access(script, R_OK) != 0) {
         return;
     }
-    const char *python = "/usr/bin/python3";
-    if (access(python, X_OK) != 0) {
+    // Never invoke /usr/bin/python3 (libxcselect stub), which pops up an interactive
+    // Command Line Developer Tools prompt when CLT is absent.
+    const char *candidates[] = {
+        getenv("UNIXNU_MUSIC_PYTHON3"),
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+    };
+    const char *python = nullptr;
+    for (const char *cand : candidates) {
+        if (cand && cand[0] != '\0' && access(cand, X_OK) == 0) {
+            python = cand;
+            break;
+        }
+    }
+    if (!python) {
         return;
     }
     posix_spawn_file_actions_t actions;
@@ -148,12 +177,16 @@ void maybeSpawnSidecar() {
 
     char *argv[] = {const_cast<char *>(python), const_cast<char *>(script), nullptr};
     pid_t pid = 0;
-    (void)posix_spawn(&pid, python, &actions, &attr, argv, environ);
+    if (posix_spawn(&pid, python, &actions, &attr, argv, environ) == 0 && pid > 0) {
+        UnfairLockGuard guard(g_lock);
+        g_spawnedSidecarPid = pid;
+    }
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
 }
 
-bool sendHttpLoopback(const char *method, const char *path, const std::string &body, std::string &responseOut) {
+bool sendHttpLoopback(const char *method, const char *path, const std::string &body, std::string &responseOut,
+                      bool isPoll = false) {
     NSString *dir = sidecarStateDir();
     std::string token;
     std::string portStr;
@@ -170,11 +203,17 @@ bool sendHttpLoopback(const char *method, const char *path, const std::string &b
         }
     }
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        if (!readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token) && attempt == 0) {
+    const int maxAttempts = isPoll ? 1 : 2;
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        if (!readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token)) {
+            if (isPoll || attempt > 0) {
+                return false;
+            }
             maybeSpawnSidecar();
             usleep(250000);
-            (void)readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token);
+            if (!readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token)) {
+                return false;
+            }
         }
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) {
@@ -183,8 +222,8 @@ bool sendHttpLoopback(const char *method, const char *path, const std::string &b
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
         struct timeval tv {};
-        tv.tv_sec = 1;
-        tv.tv_usec = 500000;
+        tv.tv_sec = isPoll ? 0 : 1;
+        tv.tv_usec = isPoll ? 250000 : 500000;
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
@@ -196,7 +235,7 @@ bool sendHttpLoopback(const char *method, const char *path, const std::string &b
         if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
             int err = errno;
             close(fd);
-            if (attempt == 0 && (err == ECONNREFUSED || err == ETIMEDOUT)) {
+            if (!isPoll && attempt == 0 && (err == ECONNREFUSED || err == ETIMEDOUT)) {
                 maybeSpawnSidecar();
                 usleep(300000);
                 continue;
@@ -411,12 +450,29 @@ id invokeObjSelector(id obj, SEL sel) {
     return reinterpret_cast<Fn>(objc_msgSend)(obj, sel);
 }
 
+NSURL *coerceAssetURL(id raw) {
+    if (!raw) {
+        return nil;
+    }
+    if ([raw isKindOfClass:[NSURL class]]) {
+        return static_cast<NSURL *>(raw);
+    }
+    if ([raw isKindOfClass:[NSString class]]) {
+        NSString *str = static_cast<NSString *>(raw);
+        if (str.length == 0) {
+            return nil;
+        }
+        return [str hasPrefix:@"/"] ? [NSURL fileURLWithPath:str] : [NSURL URLWithString:str];
+    }
+    return nil;
+}
+
 bool isUnencryptedLocalURL(NSURL *url, BOOL isHLS) {
     if (!url || !url.isFileURL || isHLS) {
         return false;
     }
     NSString *ext = url.pathExtension.lowercaseString ?: @"";
-    if ([ext isEqualToString:@"movpkg"] || [ext isEqualToString:@"m3u8"]) {
+    if ([ext isEqualToString:@"movpkg"] || [ext isEqualToString:@"m3u8"] || [ext isEqualToString:@"m4p"]) {
         return false;
     }
     return true;
@@ -439,12 +495,16 @@ int64_t resolveBridgedAdamID(id item) {
     }
     BOOL isHLS = invokeBoolSelector(item, sel_registerName("isHLSAsset"));
     id itavAsset = invokeObjSelector(item, sel_registerName("itavAsset"));
-    NSURL *assetURL = invokeObjSelector(itavAsset, sel_registerName("assetURL"));
-    if (isUnencryptedLocalURL(assetURL, isHLS)) {
-        objc_setAssociatedObject(item, kBridgedAdamIDKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return 0;
+    // Only memoize once itavAsset has been populated so a purchased DRM-free local file
+    // whose itavAsset is still nil at createAVAsset entry is not permanently misclassified.
+    if (itavAsset != nil) {
+        NSURL *assetURL = coerceAssetURL(invokeObjSelector(itavAsset, sel_registerName("assetURL")));
+        if (isUnencryptedLocalURL(assetURL, isHLS)) {
+            objc_setAssociatedObject(item, kBridgedAdamIDKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return 0;
+        }
+        objc_setAssociatedObject(item, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    objc_setAssociatedObject(item, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return adamID;
 }
 
@@ -470,14 +530,14 @@ IMP_Float g_orig_ITMPC_setRelVol = nullptr;
 IMP_Float g_orig_MPC_setRelVol = nullptr;
 
 void swz_ITMP_setupForHLS(id self, SEL _cmd, id asset, id keyStore, BOOL offline) {
-    if (resolveBridgedAdamID(self) > 0) {
+    if (!tl_forceUnbridged && resolveBridgedAdamID(self) > 0) {
         return;
     }
     g_orig_ITMP_setupForHLS(self, _cmd, asset, keyStore, offline);
 }
 
 void swz_ITMP_prepareProtected(id self, SEL _cmd) {
-    if (resolveBridgedAdamID(self) > 0) {
+    if (!tl_forceUnbridged && resolveBridgedAdamID(self) > 0) {
         return;
     }
     g_orig_ITMP_prepareProtected(self, _cmd);
@@ -485,10 +545,10 @@ void swz_ITMP_prepareProtected(id self, SEL _cmd) {
 
 void swz_ITAVAsset_loadAVAsset(id self, SEL _cmd) {
     if (tl_silentAssetOverrideURL != nil) {
-        NSURL *origURL = invokeObjSelector(self, sel_registerName("assetURL"));
+        NSURL *origURL = coerceAssetURL(invokeObjSelector(self, sel_registerName("assetURL")));
         if (origURL != nil && origURL.isFileURL) {
             NSString *ext = origURL.pathExtension.lowercaseString ?: @"";
-            if (![ext isEqualToString:@"movpkg"] && ![ext isEqualToString:@"m3u8"]) {
+            if (![ext isEqualToString:@"movpkg"] && ![ext isEqualToString:@"m3u8"] && ![ext isEqualToString:@"m4p"]) {
                 tl_forceUnbridged = true;
                 g_orig_ITAVAsset_loadAVAsset(self, _cmd);
                 return;
@@ -504,6 +564,15 @@ void swz_ITAVAsset_loadAVAsset(id self, SEL _cmd) {
     g_orig_ITAVAsset_loadAVAsset(self, _cmd);
 }
 
+AVPlayerItem *extractPlayerItem(id item) {
+    AVPlayerItem *pi = invokeObjSelector(item, sel_registerName("playerItem"));
+    if (!pi) {
+        id itavPI = invokeObjSelector(item, sel_registerName("itavPlayerItem"));
+        pi = invokeObjSelector(itavPI, sel_registerName("avPlayerItem"));
+    }
+    return pi;
+}
+
 void swz_ITMP_createAVAsset(id self, SEL _cmd) {
     int64_t adamID = resolveBridgedAdamID(self);
     if (adamID <= 0) {
@@ -515,7 +584,8 @@ void swz_ITMP_createAVAsset(id self, SEL _cmd) {
         dur = 240.0;
     }
     objc_setAssociatedObject(self, kBridgedDurationKey, @(dur), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    NSURL *silentURL = ensureSilentWavForDuration(dur);
+    // Add 1.0s pad because durationFromExternalMetadata truncates totalTime_ms / 1000.
+    NSURL *silentURL = ensureSilentWavForDuration(dur + 1.0);
     if (!silentURL) {
         g_orig_ITMP_createAVAsset(self, _cmd);
         return;
@@ -524,6 +594,8 @@ void swz_ITMP_createAVAsset(id self, SEL _cmd) {
     g_orig_ITMP_createAVAsset(self, _cmd);
     if (tl_forceUnbridged) {
         objc_setAssociatedObject(self, kBridgedAdamIDKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else {
+        objc_setAssociatedObject(self, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
 
@@ -533,11 +605,7 @@ void swz_ITMP_createAVPlayerItem(id self, SEL _cmd) {
     if (adamID <= 0) {
         return;
     }
-    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
-    if (!pi) {
-        id itavPI = invokeObjSelector(self, sel_registerName("itavPlayerItem"));
-        pi = invokeObjSelector(itavPI, sel_registerName("avPlayerItem"));
-    }
+    AVPlayerItem *pi = extractPlayerItem(self);
     if (pi) {
         objc_setAssociatedObject(pi, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSNumber *dur = objc_getAssociatedObject(self, kBridgedDurationKey);
@@ -562,6 +630,7 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay) 
         weakStateLocked().activePlayerItem = pi;
         g_lastSentPlaying = wantPlay;
         g_hasSentPlayState = true;
+        g_targetStartSec = startSec;
         g_seekGraceUntilMono = monotonicSeconds() + 0.9;
         vol = g_desiredVolume;
     }
@@ -585,6 +654,7 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
                 g_activeAdamID = 0;
                 weakStateLocked().activePlayerItem = nil;
                 g_hasSentPlayState = false;
+                g_lastSentPlaying = false;
                 shouldStop = true;
             }
         }
@@ -593,26 +663,37 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
         }
         return;
     }
-    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
-    if (!pi) {
-        id itavPI = invokeObjSelector(self, sel_registerName("itavPlayerItem"));
-        pi = invokeObjSelector(itavPI, sel_registerName("avPlayerItem"));
-    }
+    AVPlayerItem *pi = extractPlayerItem(self);
     if (pi) {
         objc_setAssociatedObject(pi, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        AVPlayer *obs = nil;
+        bool alreadyActive = false;
+        bool wantPlay = false;
+        bool needToggle = false;
         {
             UnfairLockGuard guard(g_lock);
-            obs = weakStateLocked().observedPlayer;
+            AVPlayer *obs = weakStateLocked().observedPlayer;
+            wantPlay = (obs != nil) && (obs.rate > 0.01f);
+            if (g_activeAdamID == adamID && weakStateLocked().activePlayerItem == pi) {
+                alreadyActive = true;
+                if (!g_hasSentPlayState || g_lastSentPlaying != wantPlay) {
+                    g_hasSentPlayState = true;
+                    g_lastSentPlaying = wantPlay;
+                    g_seekGraceUntilMono = monotonicSeconds() + 0.5;
+                    needToggle = true;
+                }
+            }
         }
-        bool wantPlay = (obs == nil) ? true : (obs.rate > 0.01f);
-        activateBridgedPlayerItem(pi, adamID, wantPlay);
+        if (!alreadyActive) {
+            activateBridgedPlayerItem(pi, adamID, wantPlay);
+        } else if (needToggle) {
+            postSidecarCommandAsync(@{@"cmd": (wantPlay ? @"play" : @"pause")});
+        }
     }
 }
 
 void swz_ITMP_didResignActive(id self, SEL _cmd) {
     g_orig_ITMP_didResignActive(self, _cmd);
-    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
+    AVPlayerItem *pi = extractPlayerItem(self);
     UnfairLockGuard guard(g_lock);
     if (pi && pi == weakStateLocked().activePlayerItem) {
         weakStateLocked().activePlayerItem = nil;
@@ -623,13 +704,28 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
     if (!player) {
         return;
     }
+    bool playing = (newRate > 0.01f);
     AVPlayerItem *cur = player.currentItem;
     NSNumber *itemAdam = cur ? objc_getAssociatedObject(cur, kBridgedAdamIDKey) : nil;
     int64_t adamID = itemAdam ? itemAdam.longLongValue : 0;
     if (adamID <= 0) {
+        bool shouldStop = false;
+        {
+            UnfairLockGuard guard(g_lock);
+            weakStateLocked().observedPlayer = player;
+            if (g_activeAdamID != 0 && (cur != nil || !playing || weakStateLocked().activePlayerItem == nil)) {
+                g_activeAdamID = 0;
+                weakStateLocked().activePlayerItem = nil;
+                g_hasSentPlayState = false;
+                g_lastSentPlaying = false;
+                shouldStop = true;
+            }
+        }
+        if (shouldStop) {
+            postSidecarCommandAsync(@{@"cmd": @"stop"});
+        }
         return;
     }
-    bool playing = (newRate > 0.01f);
     bool needLoad = false;
     bool needToggle = false;
     {
@@ -640,6 +736,7 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
         } else if (!g_hasSentPlayState || g_lastSentPlaying != playing) {
             g_hasSentPlayState = true;
             g_lastSentPlaying = playing;
+            g_seekGraceUntilMono = monotonicSeconds() + 0.5;
             needToggle = true;
         }
     }
@@ -721,6 +818,7 @@ void swz_AVPlayerItem_seek(id self, SEL _cmd, CMTime time, CMTime before, CMTime
         UnfairLockGuard guard(g_lock);
         if (pi == weakStateLocked().activePlayerItem && g_activeAdamID == adamObj.longLongValue) {
             isActive = true;
+            g_targetStartSec = sec;
             g_seekGraceUntilMono = monotonicSeconds() + 0.85;
         }
     }
@@ -739,7 +837,7 @@ void pollSidecarAndSyncClock() {
         return;
     }
     std::string raw;
-    if (!sendHttpLoopback("GET", "/v1/state", "", raw)) {
+    if (!sendHttpLoopback("GET", "/v1/state", "", raw, true)) {
         return;
     }
     NSData *data = [NSData dataWithBytes:raw.data() length:raw.size()];
@@ -747,14 +845,21 @@ void pollSidecarAndSyncClock() {
     if (![st isKindOfClass:[NSDictionary class]]) {
         return;
     }
+    BOOL chromeReady = [st[@"chrome_ready"] respondsToSelector:@selector(boolValue)] && [st[@"chrome_ready"] boolValue];
+    BOOL authorized = [st[@"authorized"] respondsToSelector:@selector(boolValue)] && [st[@"authorized"] boolValue];
+    if (!chromeReady || !authorized) {
+        return;
+    }
     NSString *nowPlayingID = [st[@"now_playing_id"] isKindOfClass:[NSString class]] ? st[@"now_playing_id"] : @"";
     NSString *playState = [st[@"playback_state"] isKindOfClass:[NSString class]] ? st[@"playback_state"] : @"none";
     double chromeTime = [st[@"current_time"] respondsToSelector:@selector(doubleValue)] ? [st[@"current_time"] doubleValue] : 0.0;
-    std::string expectedID = std::to_string(activeAdam);
+    NSString *expectedID = [NSString stringWithFormat:@"%lld", static_cast<long long>(activeAdam)];
 
     dispatch_async(dispatch_get_main_queue(), ^{
         AVPlayerItem *pi = nil;
         double graceUntil = 0.0;
+        double targetStart = 0.0;
+        bool wantPlaying = false;
         {
             UnfairLockGuard guard(g_lock);
             if (g_activeAdamID != activeAdam) {
@@ -762,41 +867,45 @@ void pollSidecarAndSyncClock() {
             }
             pi = weakStateLocked().activePlayerItem;
             graceUntil = g_seekGraceUntilMono;
+            targetStart = g_targetStartSec;
+            wantPlaying = g_lastSentPlaying;
         }
-        if (!pi || monotonicSeconds() < graceUntil) {
+        if (!pi || !wantPlaying || monotonicSeconds() < graceUntil) {
             return;
         }
         double localTime = CMTimeGetSeconds(pi.currentTime);
         if (!isfinite(localTime)) {
             return;
         }
-        // Hold lyric clock at 0:00 while Chrome is buffering or waiting for initial sign-in.
+        // Hold lyric clock at targetStart while Chrome is buffering the requested position.
         bool buffering = ([playState isEqualToString:@"loading"] ||
                           [playState isEqualToString:@"seeking"] ||
                           [playState isEqualToString:@"waiting"] ||
                           [playState isEqualToString:@"stalled"] ||
-                          ![nowPlayingID isEqualToString:[NSString stringWithUTF8String:expectedID.c_str()]]);
-        if (buffering && chromeTime < 0.15 && localTime > 0.35) {
+                          ![nowPlayingID isEqualToString:expectedID]);
+        if (buffering && fabs(chromeTime - targetStart) < 0.25 &&
+            fabs(localTime - targetStart) > 0.35 && fabs(localTime - targetStart) < 2.5) {
             ScopedInternalSeek guard;
-            [pi seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:nil];
+            CMTime holdAt = CMTimeMakeWithSeconds(targetStart, 1000);
+            [pi seekToTime:holdAt toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
             return;
         }
         if ([playState isEqualToString:@"playing"] &&
-            [nowPlayingID isEqualToString:[NSString stringWithUTF8String:expectedID.c_str()]] &&
+            [nowPlayingID isEqualToString:expectedID] &&
             isfinite(chromeTime) && chromeTime >= 0.0 &&
             fabs(localTime - chromeTime) > 0.22) {
             ScopedInternalSeek guard;
             CMTime target = CMTimeMakeWithSeconds(chromeTime, 1000);
-            [pi seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:nil];
+            [pi seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
             return;
         }
         if (([playState isEqualToString:@"ended"] || [playState isEqualToString:@"completed"]) &&
-            [nowPlayingID isEqualToString:[NSString stringWithUTF8String:expectedID.c_str()]]) {
+            [nowPlayingID isEqualToString:expectedID]) {
             CMTime dur = pi.duration;
             double durSec = CMTimeGetSeconds(dur);
-            if (isfinite(durSec) && durSec > 1.0 && (durSec - localTime) > 0.25 && (durSec - localTime) < 3.0) {
+            if (isfinite(durSec) && durSec > 1.0 && localTime > 1.0 && (durSec - localTime) > 0.15) {
                 ScopedInternalSeek guard;
-                [pi seekToTime:dur toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:nil];
+                [pi seekToTime:dur toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
             }
         }
     });
@@ -819,9 +928,12 @@ void installMusicBridgeHooks() {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         static dispatch_queue_t sQueue;
+        static dispatch_queue_t sPollQueue;
         static dispatch_source_t sTimer;
         sQueue = dispatch_queue_create("org.unixnu.music-bridge.ipc", DISPATCH_QUEUE_SERIAL);
+        sPollQueue = dispatch_queue_create("org.unixnu.music-bridge.poll", DISPATCH_QUEUE_SERIAL);
         g_ipcQueue = sQueue;
+        g_pollQueue = sPollQueue;
 
         Class itmpCls = objc_getClass("ITMPAVItem");
         Class itavAssetCls = objc_getClass("ITAVAsset");
@@ -864,7 +976,7 @@ void installMusicBridgeHooks() {
                         }
                     }];
 
-        sTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_ipcQueue);
+        sTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_pollQueue);
         g_pollTimer = sTimer;
         dispatch_source_set_timer(g_pollTimer,
                                   dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),

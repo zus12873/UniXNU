@@ -32,7 +32,7 @@ HARNESS_MM = r"""
 extern "C" void unixnu_music_bridge_install_for_testing(void);
 
 @interface ITAVAsset : NSObject
-@property (nonatomic, strong) NSURL *assetURL;
+@property (nonatomic, copy) NSString *assetURL;
 @property (nonatomic, strong) AVURLAsset *avAsset;
 @property (nonatomic, assign) int loadOriginalCount;
 - (void)loadAVAsset;
@@ -47,8 +47,11 @@ extern "C" void unixnu_music_bridge_install_for_testing(void);
 }
 - (void)loadAVAsset {
     self.loadOriginalCount += 1;
-    if (self.assetURL) {
-        self.avAsset = [AVURLAsset URLAssetWithURL:self.assetURL options:nil];
+    if (self.assetURL.length > 0) {
+        NSURL *u = [self.assetURL hasPrefix:@"/"] ? [NSURL fileURLWithPath:self.assetURL] : [NSURL URLWithString:self.assetURL];
+        if (u) {
+            self.avAsset = [AVURLAsset URLAssetWithURL:u options:nil];
+        }
     }
 }
 @end
@@ -58,7 +61,7 @@ extern "C" void unixnu_music_bridge_install_for_testing(void);
 @property (nonatomic, assign) int64_t storeItemInt64ID;
 @property (nonatomic, assign) double durationFromExternalMetadata;
 @property (nonatomic, assign) BOOL isHLSAsset;
-@property (nonatomic, strong) NSURL *sourceURL;
+@property (nonatomic, copy) NSString *sourceURLString;
 @property (nonatomic, strong) ITAVAsset *itavAsset;
 @property (nonatomic, strong) AVURLAsset *asset;
 @property (nonatomic, strong) AVPlayerItem *playerItem;
@@ -82,7 +85,7 @@ extern "C" void unixnu_music_bridge_install_for_testing(void);
 }
 - (void)createAVAsset {
     self.itavAsset = [[ITAVAsset alloc] init];
-    self.itavAsset.assetURL = self.sourceURL;
+    self.itavAsset.assetURL = self.sourceURLString;
     AVURLAsset *a = [self.itavAsset avAsset];
     if (self.isHLSAsset) {
         [self setupForHLSStreaming:a contentKeyStore:nil isOfflineHLS:NO];
@@ -114,12 +117,12 @@ int main(void) {
     @autoreleasepool {
         unixnu_music_bridge_install_for_testing();
 
-        // 1. Encrypted streaming catalog item -> replaced with silent local WAV, zero FairPlay HLS setup!
+        // 1. Encrypted streaming catalog item (NSString *assetURL, matching real Music.app ABI!) -> replaced with silent local WAV, zero FairPlay HLS setup!
         ITMPAVItem *streamItem = [[ITMPAVItem alloc] init];
         streamItem.storeSubscriptionAdamID = 1440857781;
-        streamItem.durationFromExternalMetadata = 3.2;
+        streamItem.durationFromExternalMetadata = 3.0;
         streamItem.isHLSAsset = YES;
-        streamItem.sourceURL = [NSURL URLWithString:@"https://aod-ssl.itunes.apple.com/encrypted/master.m3u8"];
+        streamItem.sourceURLString = @"https://aod-ssl.itunes.apple.com/encrypted/master.m3u8";
         [streamItem createAVAsset];
         [streamItem createAVPlayerItem];
 
@@ -130,7 +133,7 @@ int main(void) {
         assert(streamItem.asset.URL.isFileURL);
         assert([streamItem.asset.URL.path containsString:@"unixnu-music-silence-"]);
 
-        // 2. Local DRM-free WAV file -> untouched native playback!
+        // 2. Purchased DRM-free local WAV file WITH storeItemInt64ID > 0 -> must force unbridged and play natively!
         NSString *localWav = [NSTemporaryDirectory() stringByAppendingPathComponent:@"native_local_test.wav"];
         NSMutableData *wd = [NSMutableData dataWithLength:44 + 8000];
         uint8_t *b = (uint8_t *)wd.mutableBytes;
@@ -142,17 +145,19 @@ int main(void) {
         [wd writeToFile:localWav atomically:YES];
 
         ITMPAVItem *localItem = [[ITMPAVItem alloc] init];
-        localItem.storeSubscriptionAdamID = 0;
+        localItem.storeItemInt64ID = 999888777;
         localItem.isHLSAsset = NO;
-        localItem.sourceURL = [NSURL fileURLWithPath:localWav];
+        localItem.sourceURLString = [[NSURL fileURLWithPath:localWav] absoluteString];
         [localItem createAVAsset];
         [localItem createAVPlayerItem];
         assert(localItem.itavAsset.loadOriginalCount == 1);
+        assert(localItem.protectedPrepCalls == 1);
         assert([localItem.asset.URL.path isEqualToString:localWav]);
 
-        // 3. Drive real AVQueuePlayer on streamItem -> verify load_play, seek, volume, pause, resume, and stop on local switch!
+        // 3. Paused restore on launch (_didBecomeActivePlayerItem while paused) must NOT auto-play until [qp play]!
         AVQueuePlayer *qp = [AVQueuePlayer queuePlayerWithItems:@[streamItem.playerItem, localItem.playerItem]];
         [streamItem _didBecomeActivePlayerItem];
+        spinRunLoop(0.25);
         [qp play];
         spinRunLoop(0.35);
 
@@ -246,7 +251,9 @@ class MusicBridgeTests(unittest.TestCase):
 
             with cdp.lock:
                 cmds = list(cdp.commands)
-            self.assertTrue(any(c.startswith("load:1440857781@") for c in cmds), f"missing load in {cmds}")
+            self.assertIn("load:1440857781@0.0:paused", cmds, f"expected initial paused load in {cmds}")
+            self.assertIn("play", cmds, f"expected play after [qp play] in {cmds}")
+            self.assertFalse(any(c.startswith("load:999888777") for c in cmds), f"local item should not bridge: {cmds}")
             self.assertIn("vol:0.65", cmds)
             self.assertIn("seek:1.4", cmds)
             self.assertIn("pause", cmds)

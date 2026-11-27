@@ -100,9 +100,14 @@ def main() -> None:
                 "Label": "org.unixnu.music-sidecar",
                 "LimitLoadToSessionType": "Aqua",
                 "RunAtLoad": True,
-                "KeepAlive": True,
+                "KeepAlive": {"SuccessfulExit": False},
                 "ThrottleInterval": 5,
-                "ProgramArguments": ["/usr/bin/python3", "/private/var/ngpu/bin/unixnu-music-sidecar"],
+                "ProgramArguments": [
+                    "/bin/sh",
+                    "-c",
+                    "for py in /Library/Developer/CommandLineTools/usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do "
+                    "[ -x \"$py\" ] && exec \"$py\" /private/var/ngpu/bin/unixnu-music-sidecar; done; exit 0",
+                ],
             },
             fmt=plistlib.FMT_XML,
         )

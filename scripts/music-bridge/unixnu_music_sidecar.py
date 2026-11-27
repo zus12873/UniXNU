@@ -63,22 +63,28 @@ def seed_profile_from_webapp(sidecar_profile: Path, webapp_profile: Path) -> boo
 
     local_state = webapp_profile / "Local State"
     if local_state.is_file():
-        shutil.copy2(local_state, sidecar_profile / "Local State")
+        try:
+            shutil.copy2(local_state, sidecar_profile / "Local State")
+        except (OSError, shutil.Error):
+            pass
 
     for rel in ("Cookies", "Cookies-journal", "Preferences", "Local Storage", "IndexedDB", "Session Storage"):
         src = webapp_profile / "Default" / rel
         dst = sidecar_profile / "Default" / rel
-        if src.is_file():
-            shutil.copy2(src, dst)
-        elif src.is_dir():
-            if dst.exists():
-                shutil.rmtree(dst, ignore_errors=True)
-            shutil.copytree(
-                src,
-                dst,
-                ignore=shutil.ignore_patterns("LOCK", "*.lock", "Singleton*"),
-                dirs_exist_ok=True,
-            )
+        try:
+            if src.is_file():
+                shutil.copy2(src, dst)
+            elif src.is_dir():
+                if dst.exists():
+                    shutil.rmtree(dst, ignore_errors=True)
+                shutil.copytree(
+                    src,
+                    dst,
+                    ignore=shutil.ignore_patterns("LOCK", "*.lock", "Singleton*"),
+                    dirs_exist_ok=True,
+                )
+        except (OSError, shutil.Error):
+            pass
     marker.write_text("1\n", encoding="utf-8")
     return True
 
@@ -159,6 +165,7 @@ class CDPWebSocket:
 
     def _recv_message(self) -> str:
         fragments: list[bytes] = []
+        total_len = 0
         while True:
             b0, b1 = self._read_exact(2)
             fin = bool(b0 & 0x80)
@@ -183,27 +190,36 @@ class CDPWebSocket:
             if opcode == 0xA:  # Pong
                 continue
             if opcode in (0x0, 0x1, 0x2):
+                total_len += len(data)
+                if total_len > (16 << 20):
+                    raise ConnectionError("CDP message too large")
                 fragments.append(data)
                 if fin:
                     return b"".join(fragments).decode("utf-8", errors="replace")
 
     def call(self, method: str, params: dict | None = None, timeout: float = 8.0) -> dict:
         with self._lock:
-            self._sock.settimeout(timeout)
             msg_id = self._next_id
             self._next_id += 1
             req = {"id": msg_id, "method": method, "params": params or {}}
-            self._send_frame(0x1, json.dumps(req).encode("utf-8"))
             deadline = time.monotonic() + timeout
-            while True:
-                if time.monotonic() > deadline:
-                    raise TimeoutError(f"CDP call timed out: {method}")
-                raw = self._recv_message()
-                msg = json.loads(raw)
-                if msg.get("id") == msg_id:
-                    if "error" in msg:
-                        raise RuntimeError(f"CDP error in {method}: {msg['error']}")
-                    return msg.get("result", {})
+            try:
+                self._sock.settimeout(max(0.05, timeout))
+                self._send_frame(0x1, json.dumps(req).encode("utf-8"))
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"CDP call timed out: {method}")
+                    self._sock.settimeout(max(0.05, remaining))
+                    raw = self._recv_message()
+                    msg = json.loads(raw)
+                    if msg.get("id") == msg_id:
+                        if "error" in msg:
+                            raise RuntimeError(f"CDP error in {method}: {msg['error']}")
+                        return msg.get("result", {})
+            except (OSError, TimeoutError, ConnectionError, struct.error, json.JSONDecodeError):
+                self.close()
+                raise
 
     def evaluate(self, expression: str, timeout: float = 8.0):
         res = self.call(
@@ -231,13 +247,16 @@ MUSICKIT_POLL_JS = r"""(() => {
   };
   const rawState = mk.playbackState;
   const state = (typeof rawState === 'number' ? stateMap[rawState] : String(rawState || 'none')) || 'none';
-  let itemId = '';
+    let itemId = '';
   const item = mk.nowPlayingItem;
   if (item) {
     itemId = String(
+      window.__unixnuLoadedSongId ||
       (item.attributes && item.attributes.playParams && item.attributes.playParams.id) ||
       item.id || ''
     );
+  } else if (state === 'ended' || state === 'completed') {
+    itemId = String(window.__unixnuEndedSongId || window.__unixnuLoadedSongId || '');
   }
   return {
     ready: true,
@@ -284,6 +303,9 @@ class SidecarController:
         self._desired_play = False
         self._desired_volume = 1.0
         self._pending_start_time = 0.0
+        self._last_load_adam_id = ""
+        self._last_load_start = 0.0
+        self._last_load_mono = 0.0
 
         self._snapshot = {
             "ok": True,
@@ -336,6 +358,13 @@ class SidecarController:
                 self._cmd_queue = [c for c in self._cmd_queue if c.get("cmd") != op]
             elif op == "load_play":
                 self._cmd_queue = [c for c in self._cmd_queue if c.get("cmd") not in ("load_play", "seek", "play", "pause")]
+            elif op in ("play", "pause"):
+                for existing in reversed(self._cmd_queue):
+                    if existing.get("cmd") == "load_play":
+                        existing["play"] = op == "play"
+                        self._cmd_cv.notify()
+                        return {"ok": True, "queued": op, "merged": True}
+                self._cmd_queue = [c for c in self._cmd_queue if c.get("cmd") not in ("play", "pause")]
             self._cmd_queue.append(dict(cmd))
             self._cmd_cv.notify()
         return {"ok": True, "queued": op}
@@ -345,8 +374,56 @@ class SidecarController:
             self._snapshot.update(kwargs)
             self._snapshot["updated_at"] = time.time()
 
+    def _reap_stale_profile_chrome(self) -> None:
+        pids: set[int] = set()
+        pid_file = self.state_dir / "chrome.pid"
+        if pid_file.is_file():
+            try:
+                pids.add(int(pid_file.read_text(encoding="utf-8").strip()))
+            except (OSError, ValueError):
+                pass
+        singleton_lock = self.profile_dir / "SingletonLock"
+        if singleton_lock.is_symlink():
+            try:
+                target = os.readlink(singleton_lock)
+                tail = target.rsplit("-", 1)[-1]
+                if tail.isdigit():
+                    pids.add(int(tail))
+            except OSError:
+                pass
+        for pid in pids:
+            if pid <= 1 or pid == os.getpid():
+                continue
+            try:
+                cmdline = subprocess.check_output(["ps", "-p", str(pid), "-o", "command="], text=True, timeout=2.0)
+            except Exception:
+                continue
+            if "Chrome" not in cmdline or str(self.profile_dir) not in cmdline:
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                continue
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.05)
+                except OSError:
+                    break
+            else:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
     def _teardown_chrome(self) -> None:
         if self._ws is not None:
+            try:
+                if not self.external_cdp_http:
+                    self._ws.call("Browser.close", timeout=1.2)
+            except Exception:
+                pass
             self._ws.close()
             self._ws = None
         if self._proc is not None:
@@ -356,12 +433,19 @@ class SidecarController:
             except Exception:
                 try:
                     self._proc.kill()
+                    self._proc.wait(timeout=2.0)
                 except Exception:
                     pass
             self._proc = None
+        try:
+            (self.state_dir / "chrome.pid").unlink()
+        except OSError:
+            pass
         if not self.external_cdp_http:
             self._cdp_http = None
         self._login_mode = False
+        self._last_load_adam_id = ""
+        self._last_load_mono = 0.0
         self._update_snapshot(chrome_ready=False, login_window_open=False)
 
     def _pick_free_port(self) -> int:
@@ -382,6 +466,7 @@ class SidecarController:
             seed_profile_from_webapp(self.profile_dir, self.webapp_dir)
             self.profile_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(self.profile_dir, 0o700)
+            self._reap_stale_profile_chrome()
             for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
                 lock_path = self.profile_dir / lock_name
                 if lock_path.is_symlink() or lock_path.exists():
@@ -394,7 +479,6 @@ class SidecarController:
                 self.chrome_bin,
                 f"--user-data-dir={self.profile_dir}",
                 f"--remote-debugging-port={port}",
-                "--remote-allow-origins=http://127.0.0.1",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--autoplay-policy=no-user-gesture-required",
@@ -412,6 +496,7 @@ class SidecarController:
             else:
                 args.extend(["--headless=new", self.app_url])
             self._proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _atomic_write_secret(self.state_dir / "chrome.pid", f"{self._proc.pid}\n")
             self._cdp_http = f"http://127.0.0.1:{port}"
             self._login_mode = login_window
 
@@ -462,11 +547,22 @@ class SidecarController:
         js = f"""(async () => {{
           const mk = window.MusicKit.getInstance();
           if (!mk.isAuthorized) return {{ authorized: false }};
+          if (!window.__unixnuHooked) {{
+            window.__unixnuHooked = true;
+            mk.addEventListener('playbackStateDidChange', () => {{
+              const s = mk.playbackState;
+              if (s === 5 || s === 10 || s === 'ended' || s === 'completed') {{
+                window.__unixnuEndedSongId = window.__unixnuLoadedSongId || '';
+              }}
+            }});
+          }}
+          window.__unixnuEndedSongId = '';
           mk.volume = Math.max(0, Math.min(1, {float(volume):.4f}));
           const songId = {json.dumps(str(adam_id))};
           const wantPlay = { 'true' if play else 'false' };
           const startAt = {float(max(0.0, start_time)):.3f};
           await mk.setQueue({{ song: songId, startPlaying: wantPlay }});
+          window.__unixnuLoadedSongId = songId;
           if (wantPlay && mk.playbackState !== 2 && mk.playbackState !== 'playing') {{
             try {{ await mk.play(); }} catch (e) {{}}
           }}
@@ -480,6 +576,10 @@ class SidecarController:
             # Switch once to visible login window so user can authenticate Apple Music Web.
             if not self._login_mode and not self.external_cdp_http:
                 self._ensure_chrome(login_window=True)
+        elif isinstance(res, dict) and res.get("ok"):
+            self._last_load_adam_id = adam_id
+            self._last_load_start = start_time
+            self._last_load_mono = time.monotonic()
 
     def _handle_command(self, cmd: dict) -> None:
         self._last_activity = time.monotonic()
@@ -490,9 +590,15 @@ class SidecarController:
         if op == "stop":
             self._desired_play = False
             self._desired_adam_id = ""
+            self._last_load_adam_id = ""
+            self._last_load_mono = 0.0
             if self._ws:
                 try:
-                    self._ws.evaluate("(async()=>{try{await MusicKit.getInstance().stop();}catch(e){}})()", timeout=4.0)
+                    self._ws.evaluate(
+                        "(async()=>{window.__unixnuLoadedSongId='';window.__unixnuEndedSongId='';"
+                        "try{await MusicKit.getInstance().stop();}catch(e){}})()",
+                        timeout=4.0,
+                    )
                 except Exception:
                     pass
             self._update_snapshot(adam_id="", playback_state="stopped", current_time=0.0)
@@ -511,6 +617,19 @@ class SidecarController:
             if "volume" in cmd:
                 self._desired_volume = max(0.0, min(1.0, float(cmd["volume"])))
             self._pending_start_time = max(0.0, float(cmd.get("start_time", 0.0)))
+            if (
+                adam_id == self._last_load_adam_id
+                and (time.monotonic() - self._last_load_mono) < 1.5
+                and abs(self._pending_start_time - self._last_load_start) < 1.0
+                and self._ws is not None
+            ):
+                act = "play" if self._desired_play else "pause"
+                self._ws.evaluate(
+                    f"(async () => {{ const mk = MusicKit.getInstance(); "
+                    f"mk.volume = {self._desired_volume:.4f}; await mk.{act}(); return true; }})()",
+                    timeout=6.0,
+                )
+                return
             self._update_snapshot(
                 adam_id=adam_id,
                 playback_state="loading",
@@ -616,7 +735,7 @@ class SidecarController:
                 self._poll_once()
 
 
-def make_http_handler(controller: SidecarController, token: str):
+def make_http_handler(controller_ref: list[SidecarController | None], token: str):
     class SidecarHTTPHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -648,13 +767,21 @@ def make_http_handler(controller: SidecarController, token: str):
             if self.path != "/v1/state":
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return
-            self._send_json(200, controller.get_state())
+            ctrl = controller_ref[0]
+            if ctrl is None:
+                self._send_json(503, {"ok": False, "error": "starting"})
+                return
+            self._send_json(200, ctrl.get_state())
 
         def do_POST(self) -> None:  # noqa: N802
             if not self._authorize():
                 return
             if self.path != "/v1/command":
                 self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            ctrl = controller_ref[0]
+            if ctrl is None:
+                self._send_json(503, {"ok": False, "error": "starting"})
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -668,7 +795,7 @@ def make_http_handler(controller: SidecarController, token: str):
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 if not isinstance(payload, dict):
                     raise ValueError("JSON object required")
-                result = controller.submit_command(payload)
+                result = ctrl.submit_command(payload)
                 self._send_json(200, result)
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -689,17 +816,25 @@ def create_server(
     state_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
     token = secrets.token_hex(32)
-    _atomic_write_secret(state_dir / "ipc.token", token + "\n")
-    controller = SidecarController(
-        state_dir=state_dir,
-        chrome_bin=chrome_bin,
-        app_url=app_url,
-        webapp_dir=webapp_dir,
-        external_cdp_http=external_cdp_http,
-    )
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), make_http_handler(controller, token))
-    actual_port = int(httpd.server_address[1])
-    _atomic_write_secret(state_dir / "ipc.port", f"{actual_port}\n")
+    controller_ref: list[SidecarController | None] = [None]
+    # Bind the loopback port BEFORE writing ipc.token or starting worker threads so a duplicate
+    # sidecar invocation fails with EADDRINUSE without clobbering the active instance's token.
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), make_http_handler(controller_ref, token))
+    try:
+        controller = SidecarController(
+            state_dir=state_dir,
+            chrome_bin=chrome_bin,
+            app_url=app_url,
+            webapp_dir=webapp_dir,
+            external_cdp_http=external_cdp_http,
+        )
+        controller_ref[0] = controller
+        actual_port = int(httpd.server_address[1])
+        _atomic_write_secret(state_dir / "ipc.token", token + "\n")
+        _atomic_write_secret(state_dir / "ipc.port", f"{actual_port}\n")
+    except Exception:
+        httpd.server_close()
+        raise
     return httpd, controller, token
 
 
@@ -732,6 +867,7 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGHUP, _stop)
     try:
         httpd.serve_forever(poll_interval=0.25)
     finally:

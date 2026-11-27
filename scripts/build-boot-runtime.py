@@ -451,6 +451,7 @@ def main():
             candidate.replace(addon)
             (out / 'appsync-service.json').write_bytes((appsync / 'report.json').read_bytes())
         absent_report = None
+        music_report = None
         if request.get('target') == 'macos27' and addon is not None:
             # macOS: the stand-in the kernel runs in place of a daemon on its deny-exec list (scripts/absent-service), at
             # /private/var/ngpu/bin/unixnu-absentd; its hash joins the owner trust with the addon's other executables.
@@ -466,6 +467,7 @@ def main():
             # (/private/var/ngpu/bin/unixnu-music-sidecar), for catalog streaming on boards without Apple SEP hardware.
             music = work / 'music-bridge'
             script('music-bridge/build.py', music, 'macos27')
+            music_report = json.loads((music / 'report.json').read_text())
             candidate = work / 'music-addon.bin'
             script('addon-add-dir.py', addon, candidate, 'lib', music / 'lib', 'bin', music / 'bin',
                    'Library/LaunchAgents', music / 'agents')
@@ -533,7 +535,7 @@ def main():
             addon = out / 'test-addon.bin'
             candidate.replace(addon)
         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
-                                  or absent_report is not None):
+                                  or absent_report is not None or music_report is not None):
             # Keep every original module intact. Append only absent hashes;
             # rebuilding from a previously integrated addon stays idempotent.
             hashes = addon_hashes(addon, work / 'signed-addon', request.get('audio_system_plugins', ()),

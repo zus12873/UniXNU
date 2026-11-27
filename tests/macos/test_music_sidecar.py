@@ -213,8 +213,10 @@ class MockCDPServer:
                     elif line.startswith("mk.volume ="):
                         num = line.split("min(1,", 1)[1].split(")", 1)[0].strip()
                         self.volume = float(num)
-                self.playback_state = 2 if "const wantPlay = true" in expr else 3
-                self.commands.append(f"load:{self.now_playing_id}@{self.current_time:.1f}")
+                want_play = "const wantPlay = true" in expr
+                self.playback_state = 2 if want_play else 3
+                mode = "playing" if want_play else "paused"
+                self.commands.append(f"load:{self.now_playing_id}@{self.current_time:.1f}:{mode}")
                 return {"authorized": self.authorized, "ok": True}
             if ".pause()" in expr:
                 self.playback_state = 3
@@ -354,6 +356,12 @@ class MusicSidecarTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx3:
                 post_cmd({"cmd": "load_play", "adam_id": "123;alert(1)", "play": True})
             self.assertEqual(ctx3.exception.code, 400)
+
+            # 6. Duplicate create_server on an already-bound port raises OSError WITHOUT overwriting ipc.token!
+            with self.assertRaises(OSError):
+                SIDECAR.create_server(state_dir=state_dir, port=port, external_cdp_http=cdp.http_url)
+            self.assertEqual((state_dir / "ipc.token").read_text().strip(), token)
+            self.assertTrue(get_state()["ok"])
         finally:
             httpd.shutdown()
             httpd.server_close()
