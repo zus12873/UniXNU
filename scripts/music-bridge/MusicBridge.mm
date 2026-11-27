@@ -1,0 +1,920 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Owner runtime bridge for stock macOS Music.app on boards without Apple SEP hardware.
+// Replaces FairPlay-encrypted catalog HLS assets on ITMPAVItem with local DRM-free silent
+// PCM assets of matching duration so native lyrics, queue, and Now Playing clocks run
+// natively while actual audio playback is synchronized with unixnu-music-sidecar (Widevine L3).
+
+#import <AVFoundation/AVFoundation.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netinet/in.h>
+#include <os/lock.h>
+#include <spawn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+extern char **environ;
+
+namespace {
+
+const void *kBridgedAdamIDKey = &kBridgedAdamIDKey;
+const void *kBridgedDurationKey = &kBridgedDurationKey;
+
+thread_local __unsafe_unretained NSURL *tl_silentAssetOverrideURL = nil;
+thread_local bool tl_forceUnbridged = false;
+thread_local int tl_internalSeekDepth = 0;
+
+struct ScopedSilentOverride {
+    NSURL *held;
+    __unsafe_unretained NSURL *prev;
+    explicit ScopedSilentOverride(NSURL *url) : held(url), prev(tl_silentAssetOverrideURL) {
+        tl_silentAssetOverrideURL = held;
+        tl_forceUnbridged = false;
+    }
+    ~ScopedSilentOverride() {
+        tl_silentAssetOverrideURL = prev;
+    }
+};
+
+struct ScopedInternalSeek {
+    ScopedInternalSeek() { ++tl_internalSeekDepth; }
+    ~ScopedInternalSeek() { --tl_internalSeekDepth; }
+};
+
+struct UnfairLockGuard {
+    os_unfair_lock *lk;
+    explicit UnfairLockGuard(os_unfair_lock &l) : lk(&l) { os_unfair_lock_lock(lk); }
+    ~UnfairLockGuard() { os_unfair_lock_unlock(lk); }
+};
+
+os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
+int64_t g_activeAdamID = 0;
+float g_desiredVolume = 1.0f;
+bool g_lastSentPlaying = false;
+bool g_hasSentPlayState = false;
+double g_seekGraceUntilMono = 0.0;
+double g_lastSidecarSpawnMono = 0.0;
+__unsafe_unretained dispatch_queue_t g_ipcQueue = nil;
+__unsafe_unretained dispatch_source_t g_pollTimer = nil;
+
+struct WeakState {
+    __weak AVPlayerItem *activePlayerItem = nil;
+    __weak AVPlayer *observedPlayer = nil;
+};
+
+WeakState &weakStateLocked() {
+    static WeakState *s = new WeakState();
+    return *s;
+}
+
+double monotonicSeconds() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
+
+NSString *sidecarStateDir() {
+    const char *env = getenv("UNIXNU_MUSIC_SIDECAR_DIR");
+    if (env && env[0] != '\0') {
+        return [NSString stringWithUTF8String:env];
+    }
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/UniXNUMusicSidecar"];
+}
+
+bool readTrimmedFile(NSString *path, std::string &out) {
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data || data.length == 0 || data.length > 4096) {
+        return false;
+    }
+    std::string s(static_cast<const char *>(data.bytes), data.length);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
+        s.pop_back();
+    }
+    if (s.empty()) {
+        return false;
+    }
+    out = std::move(s);
+    return true;
+}
+
+void maybeSpawnSidecar() {
+    double now = monotonicSeconds();
+    {
+        UnfairLockGuard guard(g_lock);
+        if (now - g_lastSidecarSpawnMono < 5.0) {
+            return;
+        }
+        g_lastSidecarSpawnMono = now;
+    }
+    const char *script = getenv("UNIXNU_MUSIC_SIDECAR_SCRIPT");
+    if (!script || script[0] == '\0') {
+        script = "/private/var/ngpu/bin/unixnu-music-sidecar";
+    }
+    if (access(script, R_OK) != 0) {
+        return;
+    }
+    const char *python = "/usr/bin/python3";
+    if (access(python, X_OK) != 0) {
+        return;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+
+    char *argv[] = {const_cast<char *>(python), const_cast<char *>(script), nullptr};
+    pid_t pid = 0;
+    (void)posix_spawn(&pid, python, &actions, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+}
+
+bool sendHttpLoopback(const char *method, const char *path, const std::string &body, std::string &responseOut) {
+    NSString *dir = sidecarStateDir();
+    std::string token;
+    std::string portStr;
+    int port = 29741;
+    if (const char *envPort = getenv("UNIXNU_MUSIC_SIDECAR_PORT"); envPort && envPort[0] != '\0') {
+        int parsed = atoi(envPort);
+        if (parsed > 0 && parsed < 65536) {
+            port = parsed;
+        }
+    } else if (readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.port"], portStr)) {
+        int parsed = atoi(portStr.c_str());
+        if (parsed > 0 && parsed < 65536) {
+            port = parsed;
+        }
+    }
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token) && attempt == 0) {
+            maybeSpawnSidecar();
+            usleep(250000);
+            (void)readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token);
+        }
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return false;
+        }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        struct timeval tv {};
+        tv.tv_sec = 1;
+        tv.tv_usec = 500000;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+        if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+            int err = errno;
+            close(fd);
+            if (attempt == 0 && (err == ECONNREFUSED || err == ETIMEDOUT)) {
+                maybeSpawnSidecar();
+                usleep(300000);
+                continue;
+            }
+            return false;
+        }
+
+        std::string req = std::string(method) + " " + path + " HTTP/1.1\r\n"
+                        + "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
+                        + "Connection: close\r\n"
+                        + "X-UniXNU-Token: " + token + "\r\n";
+        if (!body.empty()) {
+            req += "Content-Type: application/json\r\n";
+            req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        }
+        req += "\r\n";
+        req += body;
+
+        size_t sent = 0;
+        bool writeOk = true;
+        while (sent < req.size()) {
+            ssize_t n = send(fd, req.data() + sent, req.size() - sent, 0);
+            if (n <= 0) {
+                writeOk = false;
+                break;
+            }
+            sent += static_cast<size_t>(n);
+        }
+        std::string raw;
+        if (writeOk) {
+            char buf[4096];
+            while (raw.size() < 65536) {
+                ssize_t n = recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    break;
+                }
+                raw.append(buf, static_cast<size_t>(n));
+            }
+        }
+        close(fd);
+        size_t sep = raw.find("\r\n\r\n");
+        if (sep == std::string::npos) {
+            return false;
+        }
+        std::string statusLine = raw.substr(0, raw.find("\r\n"));
+        if (statusLine.find(" 200 ") == std::string::npos) {
+            return false;
+        }
+        responseOut = raw.substr(sep + 4);
+        return true;
+    }
+    return false;
+}
+
+void postSidecarCommandAsync(NSDictionary *payload) {
+    if (!g_ipcQueue || !payload) {
+        return;
+    }
+    NSError *err = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
+    if (!json || err) {
+        return;
+    }
+    std::string body(static_cast<const char *>(json.bytes), json.length);
+    dispatch_async(g_ipcQueue, ^{
+        std::string ignored;
+        (void)sendHttpLoopback("POST", "/v1/command", body, ignored);
+    });
+}
+
+void pruneSilenceCacheDir(const std::string &dirPath) {
+    DIR *d = opendir(dirPath.c_str());
+    if (!d) {
+        return;
+    }
+    struct Entry {
+        std::string path;
+        time_t mtime;
+    };
+    std::vector<Entry> entries;
+    while (struct dirent *ent = readdir(d)) {
+        if (strncmp(ent->d_name, "silence_", 8) != 0) {
+            continue;
+        }
+        std::string full = dirPath + "/" + ent->d_name;
+        struct stat st {};
+        if (lstat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            entries.push_back({full, st.st_mtime});
+        }
+    }
+    closedir(d);
+    if (entries.size() <= 16) {
+        return;
+    }
+    std::sort(entries.begin(), entries.end(), [](const Entry &a, const Entry &b) {
+        return a.mtime < b.mtime;
+    });
+    for (size_t i = 0; i + 16 < entries.size(); ++i) {
+        unlink(entries[i].path.c_str());
+    }
+}
+
+NSURL *ensureSilentWavForDuration(double seconds) {
+    if (!isfinite(seconds) || seconds <= 0.5) {
+        seconds = 240.0;
+    } else if (seconds > 14400.0) {
+        seconds = 14400.0;
+    }
+    uint32_t tenths = static_cast<uint32_t>(llround(seconds * 10.0));
+    if (tenths < 5) {
+        tenths = 5;
+    }
+    constexpr uint32_t kSampleRate = 8000;
+    uint32_t dataBytes = tenths * (kSampleRate / 10);
+    uint32_t totalBytes = 44 + dataBytes;
+
+    std::string dirPath = std::string("/tmp/unixnu-music-silence-") + std::to_string(getuid());
+    mkdir(dirPath.c_str(), 0700);
+    struct stat dirSt {};
+    if (lstat(dirPath.c_str(), &dirSt) != 0 || !S_ISDIR(dirSt.st_mode) || dirSt.st_uid != getuid()) {
+        return nil;
+    }
+    chmod(dirPath.c_str(), 0700);
+
+    std::string wavPath = dirPath + "/silence_" + std::to_string(tenths) + ".wav";
+    struct stat fileSt {};
+    if (lstat(wavPath.c_str(), &fileSt) == 0 && S_ISREG(fileSt.st_mode) &&
+        static_cast<uint64_t>(fileSt.st_size) == totalBytes) {
+        return [NSURL fileURLWithPath:[NSString stringWithUTF8String:wavPath.c_str()]];
+    }
+
+    std::string tmpTpl = dirPath + "/.tmp_XXXXXX";
+    std::vector<char> tplBuf(tmpTpl.begin(), tmpTpl.end());
+    tplBuf.push_back('\0');
+    int fd = mkstemp(tplBuf.data());
+    if (fd < 0) {
+        return nil;
+    }
+    fchmod(fd, 0600);
+
+    uint8_t header[44];
+    uint32_t riffChunkSize = 36 + dataBytes;
+    uint32_t fmtSize = 16;
+    uint16_t audioFmt = 1; // PCM
+    uint16_t numChannels = 1;
+    uint32_t byteRate = kSampleRate;
+    uint16_t blockAlign = 1;
+    uint16_t bitsPerSample = 8;
+    memcpy(header + 0, "RIFF", 4);
+    memcpy(header + 4, &riffChunkSize, 4);
+    memcpy(header + 8, "WAVEfmt ", 8);
+    memcpy(header + 16, &fmtSize, 4);
+    memcpy(header + 20, &audioFmt, 2);
+    memcpy(header + 22, &numChannels, 2);
+    memcpy(header + 24, &kSampleRate, 4);
+    memcpy(header + 28, &byteRate, 4);
+    memcpy(header + 32, &blockAlign, 2);
+    memcpy(header + 34, &bitsPerSample, 2);
+    memcpy(header + 36, "data", 4);
+    memcpy(header + 40, &dataBytes, 4);
+
+    bool ok = (write(fd, header, sizeof(header)) == sizeof(header));
+    std::vector<uint8_t> chunk(std::min<uint32_t>(dataBytes, 65536u), 0x80u);
+    uint32_t remaining = dataBytes;
+    while (ok && remaining > 0) {
+        uint32_t piece = std::min<uint32_t>(remaining, static_cast<uint32_t>(chunk.size()));
+        ssize_t w = write(fd, chunk.data(), piece);
+        if (w != static_cast<ssize_t>(piece)) {
+            ok = false;
+            break;
+        }
+        remaining -= piece;
+    }
+    close(fd);
+    if (!ok || rename(tplBuf.data(), wavPath.c_str()) != 0) {
+        unlink(tplBuf.data());
+        return nil;
+    }
+    pruneSilenceCacheDir(dirPath);
+    return [NSURL fileURLWithPath:[NSString stringWithUTF8String:wavPath.c_str()]];
+}
+
+int64_t invokeInt64Selector(id obj, SEL sel) {
+    if (!obj || ![obj respondsToSelector:sel]) {
+        return 0;
+    }
+    using Fn = int64_t (*)(id, SEL);
+    return reinterpret_cast<Fn>(objc_msgSend)(obj, sel);
+}
+
+double invokeDoubleSelector(id obj, SEL sel) {
+    if (!obj || ![obj respondsToSelector:sel]) {
+        return 0.0;
+    }
+    using Fn = double (*)(id, SEL);
+    return reinterpret_cast<Fn>(objc_msgSend)(obj, sel);
+}
+
+BOOL invokeBoolSelector(id obj, SEL sel) {
+    if (!obj || ![obj respondsToSelector:sel]) {
+        return NO;
+    }
+    using Fn = BOOL (*)(id, SEL);
+    return reinterpret_cast<Fn>(objc_msgSend)(obj, sel);
+}
+
+id invokeObjSelector(id obj, SEL sel) {
+    if (!obj || ![obj respondsToSelector:sel]) {
+        return nil;
+    }
+    using Fn = id (*)(id, SEL);
+    return reinterpret_cast<Fn>(objc_msgSend)(obj, sel);
+}
+
+bool isUnencryptedLocalURL(NSURL *url, BOOL isHLS) {
+    if (!url || !url.isFileURL || isHLS) {
+        return false;
+    }
+    NSString *ext = url.pathExtension.lowercaseString ?: @"";
+    if ([ext isEqualToString:@"movpkg"] || [ext isEqualToString:@"m3u8"]) {
+        return false;
+    }
+    return true;
+}
+
+int64_t resolveBridgedAdamID(id item) {
+    if (!item) {
+        return 0;
+    }
+    NSNumber *cached = objc_getAssociatedObject(item, kBridgedAdamIDKey);
+    if (cached != nil) {
+        return cached.longLongValue;
+    }
+    int64_t subID = invokeInt64Selector(item, sel_registerName("storeSubscriptionAdamID"));
+    int64_t storeID = invokeInt64Selector(item, sel_registerName("storeItemInt64ID"));
+    int64_t adamID = (subID > 0) ? subID : storeID;
+    if (adamID <= 0) {
+        objc_setAssociatedObject(item, kBridgedAdamIDKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return 0;
+    }
+    BOOL isHLS = invokeBoolSelector(item, sel_registerName("isHLSAsset"));
+    id itavAsset = invokeObjSelector(item, sel_registerName("itavAsset"));
+    NSURL *assetURL = invokeObjSelector(itavAsset, sel_registerName("assetURL"));
+    if (isUnencryptedLocalURL(assetURL, isHLS)) {
+        objc_setAssociatedObject(item, kBridgedAdamIDKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return 0;
+    }
+    objc_setAssociatedObject(item, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return adamID;
+}
+
+// Original IMPs
+using IMP_Void = void (*)(id, SEL);
+using IMP_HLS = void (*)(id, SEL, id, id, BOOL);
+using IMP_Seek = void (*)(id, SEL, CMTime, CMTime, CMTime, void (^)(BOOL));
+using IMP_Float = void (*)(id, SEL, float);
+
+IMP_Void g_orig_ITMP_createAVAsset = nullptr;
+IMP_Void g_orig_ITMP_createAVPlayerItem = nullptr;
+IMP_HLS g_orig_ITMP_setupForHLS = nullptr;
+IMP_Void g_orig_ITMP_prepareProtected = nullptr;
+IMP_Void g_orig_ITMP_didBecomeActive = nullptr;
+IMP_Void g_orig_ITMP_didResignActive = nullptr;
+IMP_Void g_orig_ITAVAsset_loadAVAsset = nullptr;
+IMP_Seek g_orig_AVPlayerItem_seek = nullptr;
+IMP_Float g_orig_AVPlayer_setRate = nullptr;
+IMP_Void g_orig_AVPlayer_play = nullptr;
+IMP_Void g_orig_AVPlayer_pause = nullptr;
+IMP_Float g_orig_AVPlayer_setVolume = nullptr;
+IMP_Float g_orig_ITMPC_setRelVol = nullptr;
+IMP_Float g_orig_MPC_setRelVol = nullptr;
+
+void swz_ITMP_setupForHLS(id self, SEL _cmd, id asset, id keyStore, BOOL offline) {
+    if (resolveBridgedAdamID(self) > 0) {
+        return;
+    }
+    g_orig_ITMP_setupForHLS(self, _cmd, asset, keyStore, offline);
+}
+
+void swz_ITMP_prepareProtected(id self, SEL _cmd) {
+    if (resolveBridgedAdamID(self) > 0) {
+        return;
+    }
+    g_orig_ITMP_prepareProtected(self, _cmd);
+}
+
+void swz_ITAVAsset_loadAVAsset(id self, SEL _cmd) {
+    if (tl_silentAssetOverrideURL != nil) {
+        NSURL *origURL = invokeObjSelector(self, sel_registerName("assetURL"));
+        if (origURL != nil && origURL.isFileURL) {
+            NSString *ext = origURL.pathExtension.lowercaseString ?: @"";
+            if (![ext isEqualToString:@"movpkg"] && ![ext isEqualToString:@"m3u8"]) {
+                tl_forceUnbridged = true;
+                g_orig_ITAVAsset_loadAVAsset(self, _cmd);
+                return;
+            }
+        }
+        AVURLAsset *silentAsset = [AVURLAsset URLAssetWithURL:tl_silentAssetOverrideURL options:nil];
+        if (silentAsset != nil && [self respondsToSelector:sel_registerName("setAvAsset:")]) {
+            using SetFn = void (*)(id, SEL, id);
+            reinterpret_cast<SetFn>(objc_msgSend)(self, sel_registerName("setAvAsset:"), silentAsset);
+            return;
+        }
+    }
+    g_orig_ITAVAsset_loadAVAsset(self, _cmd);
+}
+
+void swz_ITMP_createAVAsset(id self, SEL _cmd) {
+    int64_t adamID = resolveBridgedAdamID(self);
+    if (adamID <= 0) {
+        g_orig_ITMP_createAVAsset(self, _cmd);
+        return;
+    }
+    double dur = invokeDoubleSelector(self, sel_registerName("durationFromExternalMetadata"));
+    if (dur <= 0.5) {
+        dur = 240.0;
+    }
+    objc_setAssociatedObject(self, kBridgedDurationKey, @(dur), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSURL *silentURL = ensureSilentWavForDuration(dur);
+    if (!silentURL) {
+        g_orig_ITMP_createAVAsset(self, _cmd);
+        return;
+    }
+    ScopedSilentOverride scope(silentURL);
+    g_orig_ITMP_createAVAsset(self, _cmd);
+    if (tl_forceUnbridged) {
+        objc_setAssociatedObject(self, kBridgedAdamIDKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+void swz_ITMP_createAVPlayerItem(id self, SEL _cmd) {
+    g_orig_ITMP_createAVPlayerItem(self, _cmd);
+    int64_t adamID = resolveBridgedAdamID(self);
+    if (adamID <= 0) {
+        return;
+    }
+    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
+    if (!pi) {
+        id itavPI = invokeObjSelector(self, sel_registerName("itavPlayerItem"));
+        pi = invokeObjSelector(itavPI, sel_registerName("avPlayerItem"));
+    }
+    if (pi) {
+        objc_setAssociatedObject(pi, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSNumber *dur = objc_getAssociatedObject(self, kBridgedDurationKey);
+        if (dur) {
+            objc_setAssociatedObject(pi, kBridgedDurationKey, dur, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+}
+
+void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay) {
+    if (!pi || adamID <= 0) {
+        return;
+    }
+    double startSec = CMTimeGetSeconds(pi.currentTime);
+    if (!isfinite(startSec) || startSec < 0.0) {
+        startSec = 0.0;
+    }
+    float vol = 1.0f;
+    {
+        UnfairLockGuard guard(g_lock);
+        g_activeAdamID = adamID;
+        weakStateLocked().activePlayerItem = pi;
+        g_lastSentPlaying = wantPlay;
+        g_hasSentPlayState = true;
+        g_seekGraceUntilMono = monotonicSeconds() + 0.9;
+        vol = g_desiredVolume;
+    }
+    postSidecarCommandAsync(@{
+        @"cmd": @"load_play",
+        @"adam_id": [NSString stringWithFormat:@"%lld", static_cast<long long>(adamID)],
+        @"start_time": @(startSec),
+        @"play": @(wantPlay ? YES : NO),
+        @"volume": @(vol),
+    });
+}
+
+void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
+    g_orig_ITMP_didBecomeActive(self, _cmd);
+    int64_t adamID = resolveBridgedAdamID(self);
+    if (adamID <= 0) {
+        bool shouldStop = false;
+        {
+            UnfairLockGuard guard(g_lock);
+            if (g_activeAdamID != 0) {
+                g_activeAdamID = 0;
+                weakStateLocked().activePlayerItem = nil;
+                g_hasSentPlayState = false;
+                shouldStop = true;
+            }
+        }
+        if (shouldStop) {
+            postSidecarCommandAsync(@{@"cmd": @"stop"});
+        }
+        return;
+    }
+    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
+    if (!pi) {
+        id itavPI = invokeObjSelector(self, sel_registerName("itavPlayerItem"));
+        pi = invokeObjSelector(itavPI, sel_registerName("avPlayerItem"));
+    }
+    if (pi) {
+        objc_setAssociatedObject(pi, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        AVPlayer *obs = nil;
+        {
+            UnfairLockGuard guard(g_lock);
+            obs = weakStateLocked().observedPlayer;
+        }
+        bool wantPlay = (obs == nil) ? true : (obs.rate > 0.01f);
+        activateBridgedPlayerItem(pi, adamID, wantPlay);
+    }
+}
+
+void swz_ITMP_didResignActive(id self, SEL _cmd) {
+    g_orig_ITMP_didResignActive(self, _cmd);
+    AVPlayerItem *pi = invokeObjSelector(self, sel_registerName("playerItem"));
+    UnfairLockGuard guard(g_lock);
+    if (pi && pi == weakStateLocked().activePlayerItem) {
+        weakStateLocked().activePlayerItem = nil;
+    }
+}
+
+void notifyPlayerRate(AVPlayer *player, float newRate) {
+    if (!player) {
+        return;
+    }
+    AVPlayerItem *cur = player.currentItem;
+    NSNumber *itemAdam = cur ? objc_getAssociatedObject(cur, kBridgedAdamIDKey) : nil;
+    int64_t adamID = itemAdam ? itemAdam.longLongValue : 0;
+    if (adamID <= 0) {
+        return;
+    }
+    bool playing = (newRate > 0.01f);
+    bool needLoad = false;
+    bool needToggle = false;
+    {
+        UnfairLockGuard guard(g_lock);
+        weakStateLocked().observedPlayer = player;
+        if (g_activeAdamID != adamID || weakStateLocked().activePlayerItem != cur) {
+            needLoad = true;
+        } else if (!g_hasSentPlayState || g_lastSentPlaying != playing) {
+            g_hasSentPlayState = true;
+            g_lastSentPlaying = playing;
+            needToggle = true;
+        }
+    }
+    if (needLoad) {
+        activateBridgedPlayerItem(cur, adamID, playing);
+    } else if (needToggle) {
+        postSidecarCommandAsync(@{@"cmd": (playing ? @"play" : @"pause")});
+    }
+}
+
+void swz_AVPlayer_setRate(id self, SEL _cmd, float rate) {
+    g_orig_AVPlayer_setRate(self, _cmd, rate);
+    notifyPlayerRate(static_cast<AVPlayer *>(self), rate);
+}
+
+void swz_AVPlayer_play(id self, SEL _cmd) {
+    g_orig_AVPlayer_play(self, _cmd);
+    notifyPlayerRate(static_cast<AVPlayer *>(self), 1.0f);
+}
+
+void swz_AVPlayer_pause(id self, SEL _cmd) {
+    g_orig_AVPlayer_pause(self, _cmd);
+    notifyPlayerRate(static_cast<AVPlayer *>(self), 0.0f);
+}
+
+void forwardVolume(float vol) {
+    if (!isfinite(vol)) {
+        return;
+    }
+    float clamped = std::max(0.0f, std::min(1.0f, vol));
+    {
+        UnfairLockGuard guard(g_lock);
+        if (fabsf(g_desiredVolume - clamped) < 0.002f) {
+            return;
+        }
+        g_desiredVolume = clamped;
+        if (g_activeAdamID <= 0) {
+            return;
+        }
+    }
+    postSidecarCommandAsync(@{@"cmd": @"volume", @"volume": @(clamped)});
+}
+
+void swz_AVPlayer_setVolume(id self, SEL _cmd, float vol) {
+    g_orig_AVPlayer_setVolume(self, _cmd, vol);
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *cur = player.currentItem;
+    if (cur && objc_getAssociatedObject(cur, kBridgedAdamIDKey) != nil) {
+        forwardVolume(vol);
+    }
+}
+
+void swz_ITMPC_setRelVol(id self, SEL _cmd, float vol) {
+    g_orig_ITMPC_setRelVol(self, _cmd, vol);
+    forwardVolume(vol);
+}
+
+void swz_MPC_setRelVol(id self, SEL _cmd, float vol) {
+    g_orig_MPC_setRelVol(self, _cmd, vol);
+    forwardVolume(vol);
+}
+
+void swz_AVPlayerItem_seek(id self, SEL _cmd, CMTime time, CMTime before, CMTime after, void (^comp)(BOOL)) {
+    g_orig_AVPlayerItem_seek(self, _cmd, time, before, after, comp);
+    if (tl_internalSeekDepth > 0) {
+        return;
+    }
+    AVPlayerItem *pi = static_cast<AVPlayerItem *>(self);
+    NSNumber *adamObj = objc_getAssociatedObject(pi, kBridgedAdamIDKey);
+    if (!adamObj || adamObj.longLongValue <= 0) {
+        return;
+    }
+    double sec = CMTimeGetSeconds(time);
+    if (!isfinite(sec) || sec < 0.0) {
+        return;
+    }
+    bool isActive = false;
+    {
+        UnfairLockGuard guard(g_lock);
+        if (pi == weakStateLocked().activePlayerItem && g_activeAdamID == adamObj.longLongValue) {
+            isActive = true;
+            g_seekGraceUntilMono = monotonicSeconds() + 0.85;
+        }
+    }
+    if (isActive) {
+        postSidecarCommandAsync(@{@"cmd": @"seek", @"time": @(sec)});
+    }
+}
+
+void pollSidecarAndSyncClock() {
+    int64_t activeAdam = 0;
+    {
+        UnfairLockGuard guard(g_lock);
+        activeAdam = g_activeAdamID;
+    }
+    if (activeAdam <= 0) {
+        return;
+    }
+    std::string raw;
+    if (!sendHttpLoopback("GET", "/v1/state", "", raw)) {
+        return;
+    }
+    NSData *data = [NSData dataWithBytes:raw.data() length:raw.size()];
+    NSDictionary *st = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![st isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSString *nowPlayingID = [st[@"now_playing_id"] isKindOfClass:[NSString class]] ? st[@"now_playing_id"] : @"";
+    NSString *playState = [st[@"playback_state"] isKindOfClass:[NSString class]] ? st[@"playback_state"] : @"none";
+    double chromeTime = [st[@"current_time"] respondsToSelector:@selector(doubleValue)] ? [st[@"current_time"] doubleValue] : 0.0;
+    std::string expectedID = std::to_string(activeAdam);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AVPlayerItem *pi = nil;
+        double graceUntil = 0.0;
+        {
+            UnfairLockGuard guard(g_lock);
+            if (g_activeAdamID != activeAdam) {
+                return;
+            }
+            pi = weakStateLocked().activePlayerItem;
+            graceUntil = g_seekGraceUntilMono;
+        }
+        if (!pi || monotonicSeconds() < graceUntil) {
+            return;
+        }
+        double localTime = CMTimeGetSeconds(pi.currentTime);
+        if (!isfinite(localTime)) {
+            return;
+        }
+        // Hold lyric clock at 0:00 while Chrome is buffering or waiting for initial sign-in.
+        bool buffering = ([playState isEqualToString:@"loading"] ||
+                          [playState isEqualToString:@"seeking"] ||
+                          [playState isEqualToString:@"waiting"] ||
+                          [playState isEqualToString:@"stalled"] ||
+                          ![nowPlayingID isEqualToString:[NSString stringWithUTF8String:expectedID.c_str()]]);
+        if (buffering && chromeTime < 0.15 && localTime > 0.35) {
+            ScopedInternalSeek guard;
+            [pi seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:nil];
+            return;
+        }
+        if ([playState isEqualToString:@"playing"] &&
+            [nowPlayingID isEqualToString:[NSString stringWithUTF8String:expectedID.c_str()]] &&
+            isfinite(chromeTime) && chromeTime >= 0.0 &&
+            fabs(localTime - chromeTime) > 0.22) {
+            ScopedInternalSeek guard;
+            CMTime target = CMTimeMakeWithSeconds(chromeTime, 1000);
+            [pi seekToTime:target toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:nil];
+            return;
+        }
+        if (([playState isEqualToString:@"ended"] || [playState isEqualToString:@"completed"]) &&
+            [nowPlayingID isEqualToString:[NSString stringWithUTF8String:expectedID.c_str()]]) {
+            CMTime dur = pi.duration;
+            double durSec = CMTimeGetSeconds(dur);
+            if (isfinite(durSec) && durSec > 1.0 && (durSec - localTime) > 0.25 && (durSec - localTime) < 3.0) {
+                ScopedInternalSeek guard;
+                [pi seekToTime:dur toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:nil];
+            }
+        }
+    });
+}
+
+template <typename FnPtr>
+bool hookMethod(Class cls, SEL sel, FnPtr replacement, FnPtr *origOut) {
+    if (!cls) {
+        return false;
+    }
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) {
+        return false;
+    }
+    *origOut = reinterpret_cast<FnPtr>(method_setImplementation(m, reinterpret_cast<IMP>(replacement)));
+    return (*origOut != nullptr);
+}
+
+void installMusicBridgeHooks() {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        static dispatch_queue_t sQueue;
+        static dispatch_source_t sTimer;
+        sQueue = dispatch_queue_create("org.unixnu.music-bridge.ipc", DISPATCH_QUEUE_SERIAL);
+        g_ipcQueue = sQueue;
+
+        Class itmpCls = objc_getClass("ITMPAVItem");
+        Class itavAssetCls = objc_getClass("ITAVAsset");
+        hookMethod(itmpCls, sel_registerName("setupForHLSStreaming:contentKeyStore:isOfflineHLS:"),
+                   swz_ITMP_setupForHLS, &g_orig_ITMP_setupForHLS);
+        hookMethod(itmpCls, sel_registerName("prepareProtectedContent"),
+                   swz_ITMP_prepareProtected, &g_orig_ITMP_prepareProtected);
+        hookMethod(itmpCls, sel_registerName("createAVAsset"),
+                   swz_ITMP_createAVAsset, &g_orig_ITMP_createAVAsset);
+        hookMethod(itmpCls, sel_registerName("createAVPlayerItem"),
+                   swz_ITMP_createAVPlayerItem, &g_orig_ITMP_createAVPlayerItem);
+        hookMethod(itmpCls, sel_registerName("_didBecomeActivePlayerItem"),
+                   swz_ITMP_didBecomeActive, &g_orig_ITMP_didBecomeActive);
+        hookMethod(itmpCls, sel_registerName("_didResignActivePlayerItem"),
+                   swz_ITMP_didResignActive, &g_orig_ITMP_didResignActive);
+        hookMethod(itavAssetCls, sel_registerName("loadAVAsset"),
+                   swz_ITAVAsset_loadAVAsset, &g_orig_ITAVAsset_loadAVAsset);
+
+        hookMethod([AVPlayerItem class],
+                   @selector(seekToTime:toleranceBefore:toleranceAfter:completionHandler:),
+                   swz_AVPlayerItem_seek, &g_orig_AVPlayerItem_seek);
+        hookMethod([AVPlayer class], @selector(setRate:), swz_AVPlayer_setRate, &g_orig_AVPlayer_setRate);
+        hookMethod([AVPlayer class], @selector(play), swz_AVPlayer_play, &g_orig_AVPlayer_play);
+        hookMethod([AVPlayer class], @selector(pause), swz_AVPlayer_pause, &g_orig_AVPlayer_pause);
+        hookMethod([AVPlayer class], @selector(setVolume:), swz_AVPlayer_setVolume, &g_orig_AVPlayer_setVolume);
+
+        hookMethod(objc_getClass("ITMPCPlaybackEngine"), sel_registerName("setRelativeVolume:"),
+                   swz_ITMPC_setRelVol, &g_orig_ITMPC_setRelVol);
+        hookMethod(objc_getClass("MPCPlaybackEngine"), sel_registerName("setRelativeVolume:"),
+                   swz_MPC_setRelVol, &g_orig_MPC_setRelVol);
+
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVPlayerRateDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+                        if ([note.object isKindOfClass:[AVPlayer class]]) {
+                            AVPlayer *p = static_cast<AVPlayer *>(note.object);
+                            notifyPlayerRate(p, p.rate);
+                        }
+                    }];
+
+        sTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_ipcQueue);
+        g_pollTimer = sTimer;
+        dispatch_source_set_timer(g_pollTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+                                  250 * NSEC_PER_MSEC,
+                                  40 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(g_pollTimer, ^{
+            pollSidecarAndSyncClock();
+        });
+        dispatch_resume(g_pollTimer);
+
+        // Pre-warm headless Chrome MusicKit instance in the background when Music.app opens.
+        postSidecarCommandAsync(@{@"cmd": @"warmup"});
+    });
+}
+
+} // namespace
+
+extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_install_for_testing(void) {
+    installMusicBridgeHooks();
+}
+
+static void unixnu_music_bridge_entry(void) {
+    const char *keepEnv = getenv("UNIXNU_MUSIC_BRIDGE_KEEP_ENV");
+    if (!keepEnv || strcmp(keepEnv, "1") != 0) {
+        unsetenv("DYLD_INSERT_LIBRARIES");
+    }
+    const char *disabled = getenv("UNIXNU_MUSIC_BRIDGE_DISABLE");
+    if (disabled && strcmp(disabled, "1") == 0) {
+        return;
+    }
+    const char *force = getenv("UNIXNU_MUSIC_BRIDGE_FORCE");
+    bool isMusic = (force && strcmp(force, "1") == 0);
+    if (!isMusic) {
+        CFBundleRef mainBundle = CFBundleGetMainBundle();
+        CFStringRef bundleID = mainBundle ? CFBundleGetIdentifier(mainBundle) : nullptr;
+        if (bundleID && CFEqual(bundleID, CFSTR("com.apple.Music"))) {
+            isMusic = true;
+        }
+    }
+    if (!isMusic) {
+        return;
+    }
+    installMusicBridgeHooks();
+}
+
+@interface UniXNUMusicBridgeBootstrap : NSObject
+@end
+
+@implementation UniXNUMusicBridgeBootstrap
++ (void)load {
+    unixnu_music_bridge_entry();
+}
+@end

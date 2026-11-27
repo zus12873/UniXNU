@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Local Widevine L3 playback sidecar for stock macOS Music.app.
+
+Listens on 127.0.0.1 with a 0600 random token, drives Google Chrome (--headless=new)
+via DevTools Protocol WebSocket against MusicKit JS on beta.music.apple.com, and
+falls back once to a visible login window when the profile is not yet authorized.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+DEFAULT_PORT = 29741
+DEFAULT_URL = "https://beta.music.apple.com/"
+CHROME_BIN_DEFAULT = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+IDLE_REAP_SECONDS = 1200.0
+MAX_BODY_BYTES = 16384
+
+
+def _atomic_write_secret(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp), str(path))
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def seed_profile_from_webapp(sidecar_profile: Path, webapp_profile: Path) -> bool:
+    """Seed sidecar Chrome profile once from existing AppleMusicWebApp profile if available."""
+    marker = sidecar_profile / ".seeded_from_webapp"
+    if marker.exists() or not (webapp_profile / "Default").is_dir():
+        return False
+    sidecar_profile.mkdir(parents=True, exist_ok=True)
+    os.chmod(sidecar_profile, 0o700)
+    (sidecar_profile / "Default").mkdir(parents=True, exist_ok=True)
+
+    local_state = webapp_profile / "Local State"
+    if local_state.is_file():
+        shutil.copy2(local_state, sidecar_profile / "Local State")
+
+    for rel in ("Cookies", "Cookies-journal", "Preferences", "Local Storage", "IndexedDB", "Session Storage"):
+        src = webapp_profile / "Default" / rel
+        dst = sidecar_profile / "Default" / rel
+        if src.is_file():
+            shutil.copy2(src, dst)
+        elif src.is_dir():
+            if dst.exists():
+                shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(
+                src,
+                dst,
+                ignore=shutil.ignore_patterns("LOCK", "*.lock", "Singleton*"),
+                dirs_exist_ok=True,
+            )
+    marker.write_text("1\n", encoding="utf-8")
+    return True
+
+
+class CDPWebSocket:
+    """Minimal RFC 6455 WebSocket client over loopback for Chrome DevTools Protocol."""
+
+    def __init__(self, ws_url: str, timeout: float = 5.0):
+        if not ws_url.startswith("ws://"):
+            raise ValueError(f"Unsupported WebSocket URL: {ws_url}")
+        rest = ws_url[len("ws://") :]
+        host_port, _, path = rest.partition("/")
+        host, _, port_s = host_port.partition(":")
+        port = int(port_s) if port_s else 80
+        if host not in ("127.0.0.1", "localhost"):
+            raise ValueError(f"Refusing non-loopback CDP endpoint: {host}")
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._lock = threading.Lock()
+        self._next_id = 1
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET /{path} HTTP/1.1\r\n"
+            f"Host: {host_port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(req.encode("ascii"))
+        header = b""
+        while b"\r\n\r\n" not in header:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                self.close()
+                raise ConnectionError("CDP handshake closed prematurely")
+            header += chunk
+            if len(header) > 32768:
+                self.close()
+                raise ConnectionError("CDP handshake header overflow")
+        status_line = header.split(b"\r\n", 1)[0]
+        if b" 101 " not in status_line:
+            self.close()
+            raise ConnectionError(f"CDP WebSocket upgrade failed: {status_line.decode('latin1', 'replace')}")
+        self._rx_buf = header.split(b"\r\n\r\n", 1)[1]
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _read_exact(self, length: int) -> bytes:
+        while len(self._rx_buf) < length:
+            chunk = self._sock.recv(max(4096, length - len(self._rx_buf)))
+            if not chunk:
+                raise ConnectionError("CDP WebSocket EOF")
+            self._rx_buf += chunk
+        out = self._rx_buf[:length]
+        self._rx_buf = self._rx_buf[length:]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def _recv_message(self) -> str:
+        fragments: list[bytes] = []
+        while True:
+            b0, b1 = self._read_exact(2)
+            fin = bool(b0 & 0x80)
+            opcode = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            length = b1 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            if length > (16 << 20):
+                raise ConnectionError("CDP frame too large")
+            mask = self._read_exact(4) if masked else b""
+            data = self._read_exact(length)
+            if masked:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if opcode == 0x8:  # Close
+                raise ConnectionError("CDP WebSocket closed by peer")
+            if opcode == 0x9:  # Ping -> reply Pong
+                self._send_frame(0xA, data)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode in (0x0, 0x1, 0x2):
+                fragments.append(data)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", errors="replace")
+
+    def call(self, method: str, params: dict | None = None, timeout: float = 8.0) -> dict:
+        with self._lock:
+            self._sock.settimeout(timeout)
+            msg_id = self._next_id
+            self._next_id += 1
+            req = {"id": msg_id, "method": method, "params": params or {}}
+            self._send_frame(0x1, json.dumps(req).encode("utf-8"))
+            deadline = time.monotonic() + timeout
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"CDP call timed out: {method}")
+                raw = self._recv_message()
+                msg = json.loads(raw)
+                if msg.get("id") == msg_id:
+                    if "error" in msg:
+                        raise RuntimeError(f"CDP error in {method}: {msg['error']}")
+                    return msg.get("result", {})
+
+    def evaluate(self, expression: str, timeout: float = 8.0):
+        res = self.call(
+            "Runtime.evaluate",
+            {"expression": expression, "awaitPromise": True, "returnByValue": True},
+            timeout=timeout,
+        )
+        if "exceptionDetails" in res:
+            text = res["exceptionDetails"].get("text", "JS exception")
+            exc = res["exceptionDetails"].get("exception", {}).get("description", "")
+            raise RuntimeError(f"{text}: {exc}")
+        return res.get("result", {}).get("value")
+
+
+MUSICKIT_POLL_JS = r"""(() => {
+  if (typeof window === 'undefined' || !window.MusicKit) {
+    return { ready: false };
+  }
+  let mk = null;
+  try { mk = window.MusicKit.getInstance(); } catch (e) { return { ready: false }; }
+  if (!mk) return { ready: false };
+  const stateMap = {
+    0: 'none', 1: 'loading', 2: 'playing', 3: 'paused', 4: 'stopped',
+    5: 'ended', 6: 'seeking', 8: 'waiting', 9: 'stalled', 10: 'completed'
+  };
+  const rawState = mk.playbackState;
+  const state = (typeof rawState === 'number' ? stateMap[rawState] : String(rawState || 'none')) || 'none';
+  let itemId = '';
+  const item = mk.nowPlayingItem;
+  if (item) {
+    itemId = String(
+      (item.attributes && item.attributes.playParams && item.attributes.playParams.id) ||
+      item.id || ''
+    );
+  }
+  return {
+    ready: true,
+    authorized: Boolean(mk.isAuthorized),
+    playback_state: state,
+    current_time: Number(mk.currentPlaybackTime || 0),
+    duration: Number(mk.currentPlaybackDuration || 0),
+    volume: typeof mk.volume === 'number' ? Number(mk.volume) : 1.0,
+    now_playing_id: itemId
+  };
+})()"""
+
+
+class SidecarController:
+    """Manages the hidden/login Chrome process and MusicKit playback state machine."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        chrome_bin: str = CHROME_BIN_DEFAULT,
+        app_url: str = DEFAULT_URL,
+        webapp_dir: Path | None = None,
+        external_cdp_http: str | None = None,
+    ):
+        self.state_dir = state_dir
+        self.profile_dir = state_dir / "chrome-profile"
+        self.webapp_dir = webapp_dir or (Path.home() / "Library/Application Support/AppleMusicWebApp")
+        self.chrome_bin = chrome_bin
+        self.app_url = app_url
+        self.external_cdp_http = external_cdp_http
+
+        self._state_lock = threading.Lock()
+        self._cmd_cv = threading.Condition()
+        self._cmd_queue: list[dict] = []
+        self._stop_event = threading.Event()
+
+        self._proc: subprocess.Popen | None = None
+        self._cdp_http: str | None = external_cdp_http
+        self._ws: CDPWebSocket | None = None
+        self._login_mode = False
+        self._last_activity = time.monotonic()
+
+        self._desired_adam_id = ""
+        self._desired_play = False
+        self._desired_volume = 1.0
+        self._pending_start_time = 0.0
+
+        self._snapshot = {
+            "ok": True,
+            "chrome_ready": False,
+            "authorized": False,
+            "login_window_open": False,
+            "adam_id": "",
+            "now_playing_id": "",
+            "playback_state": "none",
+            "current_time": 0.0,
+            "duration": 0.0,
+            "volume": 1.0,
+            "updated_at": time.time(),
+            "error": None,
+        }
+        self._worker = threading.Thread(target=self._run_loop, name="music-sidecar-worker", daemon=True)
+        self._worker.start()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        with self._cmd_cv:
+            self._cmd_cv.notify_all()
+        self._worker.join(timeout=3.0)
+        self._teardown_chrome()
+
+    def get_state(self) -> dict:
+        with self._state_lock:
+            return dict(self._snapshot)
+
+    def submit_command(self, cmd: dict) -> dict:
+        op = str(cmd.get("cmd", "")).strip()
+        if op not in ("warmup", "load_play", "play", "pause", "seek", "volume", "stop", "ping"):
+            raise ValueError(f"Unknown command: {op}")
+        if op == "load_play":
+            adam_id = str(cmd.get("adam_id", "")).strip()
+            if not adam_id or not adam_id.isdigit():
+                raise ValueError(f"Invalid adam_id: {adam_id}")
+        elif op == "seek":
+            t = float(cmd.get("time", -1.0))
+            if not (0.0 <= t <= 86400.0):
+                raise ValueError(f"Invalid seek time: {t}")
+        elif op == "volume":
+            v = float(cmd.get("volume", -1.0))
+            if not (0.0 <= v <= 1.0):
+                raise ValueError(f"Invalid volume: {v}")
+        if op == "ping":
+            return self.get_state()
+        with self._cmd_cv:
+            if op in ("seek", "volume"):
+                self._cmd_queue = [c for c in self._cmd_queue if c.get("cmd") != op]
+            elif op == "load_play":
+                self._cmd_queue = [c for c in self._cmd_queue if c.get("cmd") not in ("load_play", "seek", "play", "pause")]
+            self._cmd_queue.append(dict(cmd))
+            self._cmd_cv.notify()
+        return {"ok": True, "queued": op}
+
+    def _update_snapshot(self, **kwargs) -> None:
+        with self._state_lock:
+            self._snapshot.update(kwargs)
+            self._snapshot["updated_at"] = time.time()
+
+    def _teardown_chrome(self) -> None:
+        if self._ws is not None:
+            self._ws.close()
+            self._ws = None
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=4.0)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+        if not self.external_cdp_http:
+            self._cdp_http = None
+        self._login_mode = False
+        self._update_snapshot(chrome_ready=False, login_window_open=False)
+
+    def _pick_free_port(self) -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    def _ensure_chrome(self, login_window: bool = False) -> bool:
+        if self._ws is not None and (self.external_cdp_http or (self._proc and self._proc.poll() is None)):
+            if self._login_mode == login_window or self.external_cdp_http:
+                return True
+        self._teardown_chrome()
+
+        if not self.external_cdp_http:
+            if not Path(self.chrome_bin).is_file():
+                self._update_snapshot(error=f"Chrome not installed at {self.chrome_bin}")
+                return False
+            seed_profile_from_webapp(self.profile_dir, self.webapp_dir)
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.profile_dir, 0o700)
+            for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+                lock_path = self.profile_dir / lock_name
+                if lock_path.is_symlink() or lock_path.exists():
+                    try:
+                        lock_path.unlink()
+                    except OSError:
+                        pass
+            port = self._pick_free_port()
+            args = [
+                self.chrome_bin,
+                f"--user-data-dir={self.profile_dir}",
+                f"--remote-debugging-port={port}",
+                "--remote-allow-origins=http://127.0.0.1",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--autoplay-policy=no-user-gesture-required",
+                "--disable-features=HardwareMediaKeyHandling,MediaSessionService",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+            ]
+            if login_window:
+                args.extend([
+                    f"--app={self.app_url}",
+                    "--ignore-gpu-blocklist",
+                    "--use-angle=metal",
+                    "--window-size=1120,760",
+                ])
+            else:
+                args.extend(["--headless=new", self.app_url])
+            self._proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._cdp_http = f"http://127.0.0.1:{port}"
+            self._login_mode = login_window
+
+        ws_url = None
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            try:
+                with urllib.request.urlopen(f"{self._cdp_http}/json", timeout=1.0) as resp:
+                    targets = json.loads(resp.read().decode("utf-8"))
+                pages = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                if pages:
+                    chosen = next((p for p in pages if "music.apple.com" in p.get("url", "")), pages[0])
+                    ws_url = chosen["webSocketDebuggerUrl"]
+                    break
+            except Exception:
+                time.sleep(0.2)
+        if not ws_url:
+            self._update_snapshot(error="Failed to attach to Chrome CDP target")
+            self._teardown_chrome()
+            return False
+
+        try:
+            self._ws = CDPWebSocket(ws_url, timeout=6.0)
+            cur_url = self._ws.evaluate("String(location.href)", timeout=4.0) or ""
+            if "music.apple.com" not in cur_url and not self.external_cdp_http:
+                self._ws.call("Page.navigate", {"url": self.app_url}, timeout=6.0)
+            mk_deadline = time.monotonic() + 20.0
+            while time.monotonic() < mk_deadline and not self._stop_event.is_set():
+                st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=4.0)
+                if isinstance(st, dict) and st.get("ready"):
+                    self._update_snapshot(
+                        chrome_ready=True,
+                        authorized=bool(st.get("authorized")),
+                        login_window_open=self._login_mode,
+                        error=None,
+                    )
+                    return True
+                time.sleep(0.35)
+            self._update_snapshot(error="Timed out waiting for MusicKit JS instance")
+        except Exception as exc:
+            self._update_snapshot(error=str(exc))
+        self._teardown_chrome()
+        return False
+
+    def _exec_load_play(self, adam_id: str, start_time: float, play: bool, volume: float) -> None:
+        if not self._ws:
+            return
+        js = f"""(async () => {{
+          const mk = window.MusicKit.getInstance();
+          if (!mk.isAuthorized) return {{ authorized: false }};
+          mk.volume = Math.max(0, Math.min(1, {float(volume):.4f}));
+          const songId = {json.dumps(str(adam_id))};
+          const wantPlay = { 'true' if play else 'false' };
+          const startAt = {float(max(0.0, start_time)):.3f};
+          await mk.setQueue({{ song: songId, startPlaying: wantPlay }});
+          if (wantPlay && mk.playbackState !== 2 && mk.playbackState !== 'playing') {{
+            try {{ await mk.play(); }} catch (e) {{}}
+          }}
+          if (startAt > 0.35) {{
+            try {{ await mk.seekToTime(startAt); }} catch (e) {{}}
+          }}
+          return {{ authorized: true, ok: true }};
+        }})()"""
+        res = self._ws.evaluate(js, timeout=15.0)
+        if isinstance(res, dict) and res.get("authorized") is False:
+            # Switch once to visible login window so user can authenticate Apple Music Web.
+            if not self._login_mode and not self.external_cdp_http:
+                self._ensure_chrome(login_window=True)
+
+    def _handle_command(self, cmd: dict) -> None:
+        self._last_activity = time.monotonic()
+        op = cmd.get("cmd")
+        if op == "warmup":
+            self._ensure_chrome(login_window=False)
+            return
+        if op == "stop":
+            self._desired_play = False
+            self._desired_adam_id = ""
+            if self._ws:
+                try:
+                    self._ws.evaluate("(async()=>{try{await MusicKit.getInstance().stop();}catch(e){}})()", timeout=4.0)
+                except Exception:
+                    pass
+            self._update_snapshot(adam_id="", playback_state="stopped", current_time=0.0)
+            return
+
+        if not self._ensure_chrome(login_window=self._login_mode):
+            return
+
+        if op == "load_play":
+            adam_id = str(cmd.get("adam_id", "")).strip()
+            if not adam_id or not adam_id.isdigit():
+                self._update_snapshot(error=f"Invalid adam_id: {adam_id}")
+                return
+            self._desired_adam_id = adam_id
+            self._desired_play = bool(cmd.get("play", True))
+            if "volume" in cmd:
+                self._desired_volume = max(0.0, min(1.0, float(cmd["volume"])))
+            self._pending_start_time = max(0.0, float(cmd.get("start_time", 0.0)))
+            self._update_snapshot(
+                adam_id=adam_id,
+                playback_state="loading",
+                current_time=self._pending_start_time,
+                error=None,
+            )
+            self._exec_load_play(adam_id, self._pending_start_time, self._desired_play, self._desired_volume)
+        elif op == "play":
+            self._desired_play = True
+            if self._ws:
+                self._ws.evaluate("(async () => { await MusicKit.getInstance().play(); return true; })()", timeout=6.0)
+        elif op == "pause":
+            self._desired_play = False
+            if self._ws:
+                self._ws.evaluate("(async () => { await MusicKit.getInstance().pause(); return true; })()", timeout=6.0)
+        elif op == "seek":
+            target = max(0.0, float(cmd.get("time", 0.0)))
+            if self._ws:
+                self._ws.evaluate(
+                    f"(async () => {{ await MusicKit.getInstance().seekToTime({target:.3f}); return true; }})()",
+                    timeout=6.0,
+                )
+        elif op == "volume":
+            vol = max(0.0, min(1.0, float(cmd.get("volume", 1.0))))
+            self._desired_volume = vol
+            if self._ws:
+                self._ws.evaluate(
+                    f"(() => {{ MusicKit.getInstance().volume = {vol:.4f}; return true; }})()",
+                    timeout=4.0,
+                )
+
+    def _poll_once(self) -> None:
+        if self._ws is None:
+            return
+        if self._proc is not None and self._proc.poll() is not None:
+            self._teardown_chrome()
+            return
+        try:
+            st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=3.0)
+        except Exception as exc:
+            self._update_snapshot(error=str(exc))
+            self._teardown_chrome()
+            return
+        if not isinstance(st, dict) or not st.get("ready"):
+            return
+
+        authorized = bool(st.get("authorized"))
+        playback_state = str(st.get("playback_state", "none"))
+        if playback_state == "playing":
+            self._last_activity = time.monotonic()
+
+        self._update_snapshot(
+            chrome_ready=True,
+            authorized=authorized,
+            login_window_open=self._login_mode,
+            now_playing_id=str(st.get("now_playing_id", "")),
+            playback_state=playback_state,
+            current_time=float(st.get("current_time", 0.0)),
+            duration=float(st.get("duration", 0.0)),
+            volume=float(st.get("volume", self._desired_volume)),
+            error=None,
+        )
+
+        # Once user completes sign-in in the visible login window, switch back to hidden headless Chrome!
+        if self._login_mode and authorized and not self.external_cdp_http:
+            time.sleep(1.2)
+            if self._ensure_chrome(login_window=False) and self._desired_adam_id:
+                self._exec_load_play(
+                    self._desired_adam_id,
+                    self._pending_start_time,
+                    self._desired_play,
+                    self._desired_volume,
+                )
+            return
+
+        # Reap idle headless Chrome after 20 minutes of inactivity to save RAM on 12 GiB hardware.
+        if (
+            not self._login_mode
+            and not self.external_cdp_http
+            and playback_state in ("none", "paused", "stopped", "ended", "completed")
+            and (time.monotonic() - self._last_activity) > IDLE_REAP_SECONDS
+        ):
+            self._teardown_chrome()
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            batch: list[dict] = []
+            with self._cmd_cv:
+                if not self._cmd_queue:
+                    timeout = 0.20 if self._ws is not None else 1.0
+                    self._cmd_cv.wait(timeout=timeout)
+                if self._cmd_queue:
+                    batch = list(self._cmd_queue)
+                    self._cmd_queue.clear()
+            for item in batch:
+                if self._stop_event.is_set():
+                    return
+                try:
+                    self._handle_command(item)
+                except Exception as exc:
+                    self._update_snapshot(error=str(exc))
+            if not self._stop_event.is_set():
+                self._poll_once()
+
+
+def make_http_handler(controller: SidecarController, token: str):
+    class SidecarHTTPHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+            return
+
+        def _send_json(self, code: int, payload: dict) -> None:
+            body = (json.dumps(payload) + "\n").encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authorize(self) -> bool:
+            if self.headers.get("Origin"):
+                self._send_json(403, {"ok": False, "error": "origin_forbidden"})
+                return False
+            got = self.headers.get("X-UniXNU-Token", "")
+            if not got or not hmac.compare_digest(got, token):
+                self._send_json(403, {"ok": False, "error": "unauthorized"})
+                return False
+            return True
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not self._authorize():
+                return
+            if self.path != "/v1/state":
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            self._send_json(200, controller.get_state())
+
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._authorize():
+                return
+            if self.path != "/v1/command":
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "bad_length"})
+                return
+            if length <= 0 or length > MAX_BODY_BYTES:
+                self._send_json(400, {"ok": False, "error": "invalid_body_size"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON object required")
+                result = controller.submit_command(payload)
+                self._send_json(200, result)
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+
+    return SidecarHTTPHandler
+
+
+def create_server(
+    state_dir: Path,
+    port: int = DEFAULT_PORT,
+    chrome_bin: str = CHROME_BIN_DEFAULT,
+    app_url: str = DEFAULT_URL,
+    webapp_dir: Path | None = None,
+    external_cdp_http: str | None = None,
+) -> tuple[ThreadingHTTPServer, SidecarController, str]:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    token = secrets.token_hex(32)
+    _atomic_write_secret(state_dir / "ipc.token", token + "\n")
+    controller = SidecarController(
+        state_dir=state_dir,
+        chrome_bin=chrome_bin,
+        app_url=app_url,
+        webapp_dir=webapp_dir,
+        external_cdp_http=external_cdp_http,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), make_http_handler(controller, token))
+    actual_port = int(httpd.server_address[1])
+    _atomic_write_secret(state_dir / "ipc.port", f"{actual_port}\n")
+    return httpd, controller, token
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path(os.environ.get("UNIXNU_MUSIC_SIDECAR_DIR", Path.home() / "Library/Application Support/UniXNUMusicSidecar")),
+    )
+    parser.add_argument("--port", type=int, default=int(os.environ.get("UNIXNU_MUSIC_SIDECAR_PORT", DEFAULT_PORT)))
+    parser.add_argument("--chrome-bin", default=os.environ.get("UNIXNU_MUSIC_CHROME_BIN", CHROME_BIN_DEFAULT))
+    parser.add_argument("--app-url", default=os.environ.get("APPLE_MUSIC_WEB_URL", DEFAULT_URL))
+    args = parser.parse_args(argv)
+
+    try:
+        httpd, controller, _ = create_server(
+            state_dir=args.state_dir,
+            port=args.port,
+            chrome_bin=args.chrome_bin,
+            app_url=args.app_url,
+            external_cdp_http=os.environ.get("UNIXNU_MUSIC_SIDECAR_CDP_URL"),
+        )
+    except OSError:
+        # Another instance is already bound on 127.0.0.1:port.
+        return 0
+
+    def _stop(_signum, _frame):
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    try:
+        httpd.serve_forever(poll_interval=0.25)
+    finally:
+        httpd.server_close()
+        controller.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

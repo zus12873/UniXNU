@@ -462,6 +462,16 @@ def main():
             addon = out / 'absent-addon.bin'
             candidate.replace(addon)
             (out / 'absent-service.json').write_bytes((absent / 'report.json').read_bytes())
+            # macOS: owner Music.app playback bridge (/usr/lib/libunixnu_music_bridge.dylib) and Aqua Widevine sidecar
+            # (/private/var/ngpu/bin/unixnu-music-sidecar), for catalog streaming on boards without Apple SEP hardware.
+            music = work / 'music-bridge'
+            script('music-bridge/build.py', music, 'macos27')
+            candidate = work / 'music-addon.bin'
+            script('addon-add-dir.py', addon, candidate, 'lib', music / 'lib', 'bin', music / 'bin',
+                   'Library/LaunchAgents', music / 'agents')
+            addon = out / 'music-addon.bin'
+            candidate.replace(addon)
+            (out / 'music-bridge.json').write_bytes((music / 'report.json').read_bytes())
             # macOS: .skipbuddy in the Data volume's user template (/Library/User Template/Non_localized, which createhomedir copies
             # into every new home). A new account's first login otherwise runs Setup Assistant's MiniBuddy (MiniLauncherPlugin sets
             # MiniBuddyLaunch unless the home holds .skipbuddy), which keeps loginwindow from starting the Dock and Finder; this
