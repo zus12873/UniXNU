@@ -89,7 +89,7 @@ diff --git a/bsd/kern/sys_pipe.c b/bsd/kern/sys_pipe.c
 index bd682ab..312a1b7 100644
 --- a/bsd/kern/sys_pipe.c
 +++ b/bsd/kern/sys_pipe.c
-@@ -388,13 +388,59 @@ expand_pipespace(struct pipe *p, int target_size)
+@@ -388,13 +388,61 @@ expand_pipespace(struct pipe *p, int target_size)
   */
  
  /* ARGSUSED */
@@ -151,7 +151,7 @@ index bd682ab..312a1b7 100644
  	error = pipepair_alloc(&rpipe, &wpipe);
  	if (error) {
  		return error;
-@@ -409,7 +455,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+@@ -409,7 +457,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
  	if (error) {
  		goto freepipes;
  	}
@@ -161,7 +161,7 @@ index bd682ab..312a1b7 100644
  	rf->f_ops = &pipeops;
  	fp_set_data(rf, rpipe);
  
-@@ -418,7 +465,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+@@ -418,7 +467,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
  		fp_free(p, retval[0], rf);
  		goto freepipes;
  	}
