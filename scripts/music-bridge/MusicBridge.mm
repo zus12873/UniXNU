@@ -19,6 +19,7 @@
 #include <math.h>
 #include <netinet/in.h>
 #include <os/lock.h>
+#include <os/log.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -77,6 +78,9 @@ bool g_hasSentPlayState = false;
 double g_targetStartSec = 0.0;
 double g_seekGraceUntilMono = 0.0;
 double g_lastLoadSentMono = 0.0;
+// Guarded by g_lock: play-state reconciliation (see playStateAction).
+double g_playMismatchSinceMono = 0.0;
+double g_lastPlayStateResendMono = 0.0;
 double g_lastSidecarSpawnMono = 0.0;
 pid_t g_spawnedSidecarPid = 0;
 // Set once AppKit posts NSApplicationDidFinishLaunchingNotification, i.e. after Music checked in with
@@ -97,17 +101,39 @@ WeakState &weakStateLocked() {
 }
 
 // Lyric clock alignment. The sidecar reports the media element clock and the wall-clock time it was sampled
-// (time_sampled_at); MusicKit's own currentPlaybackTime is whole seconds, and the snapshot is up to ~0.3 s old
-// when read, so a tolerance tighter than that kept re-seeking the silent player and bounced the lyrics back.
-constexpr double kClockResyncThreshold = 0.6;
-constexpr double kClockResyncGrace = 1.0;
+// (time_sampled_at), so its playhead is extrapolated by the sample's age. Realigning means seeking Music's silent
+// player, and on hardware that seek stalls the player for ~0.55 s (rate 0 until SeekDidComplete, then the rate is
+// restored) and makes the lyrics view jump. With a tolerance near that stall every realignment caused the next
+// one, about every 1.25 s, so the lyrics kept bouncing between lines. Realign only beyond kClockResyncThreshold,
+// let the seek settle for kClockResyncGrace, and seek ahead by a lead learned from how far the last seek fell short.
+constexpr double kClockResyncThreshold = 1.0;
+constexpr double kClockResyncGrace = 2.0;
 constexpr double kMaxSampleAge = 1.5;
+constexpr double kSeekLeadInitial = 0.5;
+constexpr double kSeekLeadMax = 1.2;
+// After a realignment, one follow-up seek with the freshly learned lead is allowed when the first look still finds
+// the clocks this far apart (e.g. a 1.2 s stall under load against the initial 0.5 s lead). Never more than one,
+// so a wrong lead cannot restart the loop.
+constexpr double kClockFollowUpThreshold = 0.3;
 // A load the sidecar lost (relaunched Chrome, failed setQueue) is requested again at most this often.
 constexpr double kLoadResendInterval = 10.0;
+// Music plays but the sidecar's page is paused on the same track (or the reverse) for this long: a play or pause
+// was lost on the way (e.g. it arrived while a load settled). Resend it, at most every kPlayStateResendInterval.
+constexpr double kPlayStateMismatchSeconds = 3.0;
+constexpr double kPlayStateResendInterval = 5.0;
 
-bool clockSyncTarget(double localTime, double chromeTime, double sampleAgeSec, bool chromePlaying, bool idMatch,
-                     double nowMono, double graceUntilMono, double *target) {
-    if (!chromePlaying || !idMatch || nowMono < graceUntilMono) {
+struct ClockSyncState {
+    double lead = kSeekLeadInitial;
+    bool leadCheckPending = false;
+    bool followUpAllowed = false;
+    double graceUntil = 0.0;
+};
+
+// One look at the clocks. Returns true with *target when the silent player should be sought there; updates the
+// grace period and, on the first look after a realignment, the learned seek lead.
+bool clockSyncStep(ClockSyncState &st, double localTime, double chromeTime, double sampleAgeSec, bool chromePlaying,
+                   bool idMatch, double nowMono, double *target) {
+    if (!chromePlaying || !idMatch || nowMono < st.graceUntil) {
         return false;
     }
     if (!isfinite(localTime) || !isfinite(chromeTime) || chromeTime < 0.0 || !isfinite(sampleAgeSec) ||
@@ -115,11 +141,53 @@ bool clockSyncTarget(double localTime, double chromeTime, double sampleAgeSec, b
         return false;
     }
     double expected = chromeTime + sampleAgeSec;
-    if (fabs(localTime - expected) <= kClockResyncThreshold) {
+    double residual = localTime - expected;
+    bool followUp = false;
+    if (st.leadCheckPending) {
+        st.lead = std::min(kSeekLeadMax, std::max(0.0, st.lead - residual));
+        st.leadCheckPending = false;
+        followUp = st.followUpAllowed && fabs(residual) > kClockFollowUpThreshold;
+        st.followUpAllowed = false;
+    }
+    if (!followUp && fabs(residual) <= kClockResyncThreshold) {
         return false;
     }
-    *target = expected;
+    if (!followUp) {
+        st.followUpAllowed = true;  // a fresh realignment may be refined once
+    }
+    *target = expected + st.lead;
+    st.graceUntil = nowMono + kClockResyncGrace;
+    st.leadCheckPending = true;
     return true;
+}
+
+enum class PlayStateAction { None = 0, Play = 1, Pause = 2 };
+enum class SidecarPlayState { Other = 0, Playing = 1, Paused = 2 };
+
+PlayStateAction playStateAction(bool wantPlaying, bool idMatch, bool sidecarLoading, SidecarPlayState state,
+                                double mismatchSeconds, double secondsSinceLastResend) {
+    if (!idMatch || sidecarLoading || mismatchSeconds < kPlayStateMismatchSeconds ||
+        secondsSinceLastResend < kPlayStateResendInterval) {
+        return PlayStateAction::None;
+    }
+    if (wantPlaying && state == SidecarPlayState::Paused) {
+        return PlayStateAction::Play;
+    }
+    if (!wantPlaying && state == SidecarPlayState::Playing) {
+        return PlayStateAction::Pause;
+    }
+    return PlayStateAction::None;
+}
+
+// Guarded by g_lock.
+ClockSyncState &clockSyncLocked() {
+    static ClockSyncState *s = new ClockSyncState();
+    return *s;
+}
+
+os_log_t bridgeLog() {
+    static os_log_t log = os_log_create("org.unixnu.music-bridge", "sync");
+    return log;
 }
 
 // Seconds since the sidecar sampled its clock; an older sidecar without time_sampled_at counts as fresh.
@@ -775,6 +843,7 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay) 
         g_targetStartSec = startSec;
         g_seekGraceUntilMono = monotonicSeconds() + 0.9;
         g_lastLoadSentMono = monotonicSeconds();
+        clockSyncLocked().leadCheckPending = false;  // a new start position, not a realignment to learn from
         vol = g_desiredVolume;
     }
     postSidecarCommandAsync(@{
@@ -963,6 +1032,7 @@ void swz_AVPlayerItem_seek(id self, SEL _cmd, CMTime time, CMTime before, CMTime
             isActive = true;
             g_targetStartSec = sec;
             g_seekGraceUntilMono = monotonicSeconds() + 0.85;
+            clockSyncLocked().leadCheckPending = false;
         }
     }
     if (isActive) {
@@ -1023,6 +1093,7 @@ void pollSidecarAndSyncClock() {
                     pi = weakStateLocked().activePlayerItem;
                 }
                 if (pi) {
+                    os_log(bridgeLog(), "resend load_play for %lld: sidecar reports another track", (long long)activeAdam);
                     activateBridgedPlayerItem(pi, activeAdam, true);
                 }
             });
@@ -1031,6 +1102,43 @@ void pollSidecarAndSyncClock() {
     }
     if (!chromeReady || !authorized) {
         return;
+    }
+
+    // Music and the page disagree on play/pause for the same track: a play or pause was lost on the way.
+    {
+        SidecarPlayState sps = SidecarPlayState::Other;
+        if ([playState isEqualToString:@"playing"]) {
+            sps = SidecarPlayState::Playing;
+        } else if ([playState isEqualToString:@"paused"] || [playState isEqualToString:@"stopped"]) {
+            sps = SidecarPlayState::Paused;
+        }
+        double now = monotonicSeconds();
+        PlayStateAction act = PlayStateAction::None;
+        {
+            UnfairLockGuard guard(g_lock);
+            bool wantPlaying = g_lastSentPlaying;
+            bool mismatch = g_hasSentPlayState && idMatch && !sidecarLoading &&
+                            ((wantPlaying && sps == SidecarPlayState::Paused) ||
+                             (!wantPlaying && sps == SidecarPlayState::Playing));
+            if (!mismatch) {
+                g_playMismatchSinceMono = 0.0;
+            } else if (g_playMismatchSinceMono == 0.0) {
+                g_playMismatchSinceMono = now;
+            }
+            double mismatchFor = mismatch ? now - g_playMismatchSinceMono : 0.0;
+            act = playStateAction(wantPlaying, idMatch, sidecarLoading, sps, mismatchFor, now - g_lastPlayStateResendMono);
+            if (act != PlayStateAction::None) {
+                g_lastPlayStateResendMono = now;
+                g_playMismatchSinceMono = 0.0;
+            }
+        }
+        if (act == PlayStateAction::Play) {
+            os_log(bridgeLog(), "resend play for %lld: Music plays but the sidecar page is paused", (long long)activeAdam);
+            postSidecarCommandAsync(@{@"cmd": @"play"});
+        } else if (act == PlayStateAction::Pause) {
+            os_log(bridgeLog(), "resend pause for %lld: Music is paused but the sidecar page plays", (long long)activeAdam);
+            postSidecarCommandAsync(@{@"cmd": @"pause"});
+        }
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1071,12 +1179,20 @@ void pollSidecarAndSyncClock() {
         }
         double sampleAge = sampleAgeSeconds(sampledAt, [[NSDate date] timeIntervalSince1970]);
         double target = 0.0;
-        if (clockSyncTarget(localTime, chromeTime, sampleAge, [playState isEqualToString:@"playing"], idMatch, now,
-                            graceUntil, &target)) {
-            {
-                UnfairLockGuard guard(g_lock);
-                g_seekGraceUntilMono = now + kClockResyncGrace;
-            }
+        double lead = 0.0;
+        bool realign = false;
+        {
+            UnfairLockGuard guard(g_lock);
+            ClockSyncState &cs = clockSyncLocked();
+            cs.graceUntil = std::max(cs.graceUntil, g_seekGraceUntilMono);
+            realign = clockSyncStep(cs, localTime, chromeTime, sampleAge, [playState isEqualToString:@"playing"], idMatch,
+                                    now, &target);
+            g_seekGraceUntilMono = std::max(g_seekGraceUntilMono, cs.graceUntil);
+            lead = cs.lead;
+        }
+        if (realign) {
+            os_log(bridgeLog(), "realign lyric clock %.3f -> %.3f (sidecar %.3f, age %.3f, lead %.3f)", localTime, target,
+                   chromeTime, sampleAge, lead);
             ScopedInternalSeek guard;
             CMTime at = CMTimeMakeWithSeconds(target, 1000);
             [pi seekToTime:at toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
@@ -1196,13 +1312,32 @@ extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_insta
     installMusicBridgeHooks();
 }
 
-extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_clock_sync_target_for_testing(
-    double localTime, double chromeTime, double sampleAgeSec, int chromePlaying, int idMatch, double nowMono,
-    double graceUntilMono, double *target) {
-    return clockSyncTarget(localTime, chromeTime, sampleAgeSec, chromePlaying != 0, idMatch != 0, nowMono,
-                           graceUntilMono, target)
-               ? 1
-               : 0;
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_clock_sync_step_for_testing(
+    double *lead, int *leadCheckPending, double *graceUntil, double localTime, double chromeTime, double sampleAgeSec,
+    int chromePlaying, int idMatch, double nowMono, double *target) {
+    // *flags: bit 0 = a lead check is pending, bit 1 = one follow-up realignment is still allowed.
+    ClockSyncState st;
+    st.lead = *lead;
+    st.leadCheckPending = (*leadCheckPending & 1) != 0;
+    st.followUpAllowed = (*leadCheckPending & 2) != 0;
+    st.graceUntil = *graceUntil;
+    bool realign = clockSyncStep(st, localTime, chromeTime, sampleAgeSec, chromePlaying != 0, idMatch != 0, nowMono, target);
+    *lead = st.lead;
+    *leadCheckPending = (st.leadCheckPending ? 1 : 0) | (st.followUpAllowed ? 2 : 0);
+    *graceUntil = st.graceUntil;
+    return realign ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) double unixnu_music_bridge_initial_seek_lead_for_testing(void) {
+    return kSeekLeadInitial;
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_play_state_action_for_testing(
+    int wantPlaying, int idMatch, int sidecarLoading, int chromeState, double mismatchSeconds,
+    double secondsSinceLastResend) {
+    return static_cast<int>(playStateAction(wantPlaying != 0, idMatch != 0, sidecarLoading != 0,
+                                            static_cast<SidecarPlayState>(chromeState), mismatchSeconds,
+                                            secondsSinceLastResend));
 }
 
 extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_should_resend_load_for_testing(

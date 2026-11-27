@@ -230,25 +230,41 @@ CLOCK_HARNESS_MM = r"""
 #include <math.h>
 #include <stdio.h>
 
-extern "C" int unixnu_music_bridge_clock_sync_target_for_testing(double localTime, double chromeTime, double sampleAgeSec,
-                                                                  int chromePlaying, int idMatch, double nowMono,
-                                                                  double graceUntilMono, double *target);
+extern "C" int unixnu_music_bridge_clock_sync_step_for_testing(double *lead, int *leadCheckPending, double *graceUntil,
+                                                                double localTime, double chromeTime, double sampleAgeSec,
+                                                                int chromePlaying, int idMatch, double nowMono,
+                                                                double *target);
+extern "C" double unixnu_music_bridge_initial_seek_lead_for_testing(void);
+extern "C" int unixnu_music_bridge_play_state_action_for_testing(int wantPlaying, int idMatch, int sidecarLoading,
+                                                                 int chromeState, double mismatchSeconds,
+                                                                 double secondsSinceLastResend);
 extern "C" int unixnu_music_bridge_should_resend_load_for_testing(int authorized, int idMatch, int sidecarLoading,
                                                                   int wantPlaying, double secondsSinceLastLoad);
 extern "C" double unixnu_music_bridge_sample_age_for_testing(double sampledAt, double nowWall);
 
+struct SimResult {
+    int seeks;
+    double finalOffset;
+};
+
 // 60 s of the bridge's 250 ms poll against sidecar samples taken every 0.20-0.28 s (as measured on hardware).
 // quantize: the sample is MusicKit's whole-second currentPlaybackTime instead of the media element clock.
-static int simulateSeeks(bool quantize) {
-    double truth = 0.0, local = 0.0, snapVal = 0.0, snapAt = 0.0, nextSnap = 0.0, nextPoll = 0.25, grace = 0.0;
+// stall: after each realignment seek the silent player holds still this long (about 0.55 s on hardware: the
+// seek drops the player rate to 0 until SeekDidComplete and the rate is restored).
+static SimResult simulate(double initialOffset, double stall, bool quantize) {
+    double lead = unixnu_music_bridge_initial_seek_lead_for_testing();
+    int pending = 0;
+    double grace = 0.0, local = initialOffset, stallUntil = -1.0;
+    double snapVal = 0.0, snapAt = 0.0, nextSnap = 0.0, nextPoll = 0.25;
     unsigned seed = 1;
     int seeks = 0;
     for (int i = 1; i <= 6000; ++i) {
         double t = i * 0.01;
-        truth = t;
-        local += 0.01;
+        if (t >= stallUntil) {
+            local += 0.01;
+        }
         if (t >= nextSnap) {
-            snapVal = quantize ? round(truth) : truth;
+            snapVal = quantize ? round(t) : t;
             snapAt = t;
             seed = seed * 1103515245u + 12345u;
             nextSnap = t + 0.20 + (double)((seed >> 8) % 80) / 1000.0;
@@ -256,36 +272,79 @@ static int simulateSeeks(bool quantize) {
         if (t >= nextPoll) {
             nextPoll = t + 0.25;
             double target = 0.0;
-            if (unixnu_music_bridge_clock_sync_target_for_testing(local, snapVal, t - snapAt, 1, 1, t, grace, &target)) {
+            if (unixnu_music_bridge_clock_sync_step_for_testing(&lead, &pending, &grace, local, snapVal, t - snapAt, 1, 1,
+                                                               t, &target)) {
                 ++seeks;
                 local = target;
-                grace = t + 1.0;
+                stallUntil = t + stall;
             }
         }
     }
-    return seeks;
+    return SimResult{seeks, local - 60.0};
 }
 
 int main(void) {
     @autoreleasepool {
-        int q = simulateSeeks(true), f = simulateSeeks(false);
-        printf("seeks quantized=%d fractional=%d\n", q, f);
-        assert(q == 0);
-        assert(f == 0);
+        SimResult q = simulate(0.0, 0.0, true), f = simulate(0.0, 0.0, false);
+        // On hardware a realignment left the silent player ~0.6-0.7 s behind (the seek stall plus the restart), so the
+        // old 0.6 s tolerance re-seeked about every 1.25 s, forever. Under load the lag can be longer.
+        SimResult ahead = simulate(2.0, 0.7, false), behind = simulate(-2.0, 0.7, false);
+        SimResult heavy = simulate(2.0, 1.2, false), qahead = simulate(2.0, 0.7, true);
+        printf("seeks quantized=%d fractional=%d ahead=%d(%.2f) behind=%d(%.2f) heavy=%d(%.2f) qahead=%d(%.2f)\n", q.seeks,
+               f.seeks, ahead.seeks, ahead.finalOffset, behind.seeks, behind.finalOffset, heavy.seeks, heavy.finalOffset,
+               qahead.seeks, qahead.finalOffset);
+        assert(q.seeks == 0);
+        assert(f.seeks == 0);
+        // A realignment must not cause the next one, and must end close to the sidecar clock.
+        assert(ahead.seeks <= 2 && fabs(ahead.finalOffset) < 0.3);
+        assert(behind.seeks <= 2 && fabs(behind.finalOffset) < 0.3);
+        assert(heavy.seeks <= 2 && fabs(heavy.finalOffset) < 0.3);
+        assert(qahead.seeks <= 3 && fabs(qahead.finalOffset) < 0.7);
 
-        double target = -1.0;
-        // Local clock 2 s ahead: realign to the sample extrapolated by its age.
-        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 0.1, 1, 1, 100.0, 0.0, &target) == 1);
-        assert(fabs(target - 40.1) < 1e-9);
+        double lead = unixnu_music_bridge_initial_seek_lead_for_testing(), grace = 0.0, target = -1.0;
+        int pending = 0;
+        // Local clock 2 s ahead: realign to the sample extrapolated by its age, plus the seek lead.
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&lead, &pending, &grace, 42.0, 40.0, 0.1, 1, 1, 100.0,
+                                                              &target) == 1);
+        assert(fabs(target - (40.1 + lead)) < 1e-9);
+        assert(pending == 3 && grace > 100.0);  // lead check pending, one follow-up allowed
         // Within the grace period after a realignment, during which the local seek settles.
-        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 0.1, 1, 1, 100.0, 100.5, &target) == 0);
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&lead, &pending, &grace, 42.0, 40.0, 0.1, 1, 1, 100.5,
+                                                              &target) == 0);
+        // The first look after the grace learns the lead from how far the seek fell short (here 0.25 s behind, within
+        // the follow-up threshold, so no second seek).
+        double before = lead;
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&lead, &pending, &grace, 49.85, 50.0, 0.1, 1, 1, 103.0,
+                                                              &target) == 0);
+        assert(pending == 0 && fabs(lead - (before + 0.25)) < 1e-9);
+
+        // Still 0.7 s short at the first look (a long stall): one follow-up seek with the learned lead, then no more.
+        double hl = unixnu_music_bridge_initial_seek_lead_for_testing(), hg = 0.0;
+        int hp = 0;
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&hl, &hp, &hg, 42.0, 40.0, 0.1, 1, 1, 200.0, &target) == 1);
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&hl, &hp, &hg, 41.9, 42.5, 0.1, 1, 1, 202.5, &target) == 1);
+        assert(fabs(hl - 1.2) < 1e-9 && fabs(target - (42.6 + 1.2)) < 1e-9);
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&hl, &hp, &hg, 44.6, 45.0, 0.1, 1, 1, 205.0, &target) == 0);
         // Stale or future-dated samples, paused playback and another track never move the lyric clock.
-        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 2.0, 1, 1, 100.0, 0.0, &target) == 0);
-        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, -0.1, 1, 1, 100.0, 0.0, &target) == 0);
-        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 0.1, 0, 1, 100.0, 0.0, &target) == 0);
-        assert(unixnu_music_bridge_clock_sync_target_for_testing(42.0, 40.0, 0.1, 1, 0, 100.0, 0.0, &target) == 0);
+        double g0 = 0.0;
+        int p0 = 0;
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&lead, &p0, &g0, 42.0, 40.0, 2.0, 1, 1, 200.0, &target) == 0);
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&lead, &p0, &g0, 42.0, 40.0, -0.1, 1, 1, 200.0, &target) == 0);
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&lead, &p0, &g0, 42.0, 40.0, 0.1, 0, 1, 200.0, &target) == 0);
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&lead, &p0, &g0, 42.0, 40.0, 0.1, 1, 0, 200.0, &target) == 0);
         // Whole-second rounding alone (40.65 s read as 41) stays inside the tolerance.
-        assert(unixnu_music_bridge_clock_sync_target_for_testing(40.65, 41.0, 0.0, 1, 1, 100.0, 0.0, &target) == 0);
+        assert(unixnu_music_bridge_clock_sync_step_for_testing(&lead, &p0, &g0, 40.65, 41.0, 0.0, 1, 1, 200.0, &target) == 0);
+
+        // Play state: Music plays but the hidden page sits paused on the same track (a lost play) -> resend play
+        // after 3 s, at most every 5 s; the reverse resends pause. chromeState: 1 playing, 2 paused/stopped.
+        assert(unixnu_music_bridge_play_state_action_for_testing(1, 1, 0, 2, 3.5, 10.0) == 1);
+        assert(unixnu_music_bridge_play_state_action_for_testing(1, 1, 0, 2, 2.0, 10.0) == 0);
+        assert(unixnu_music_bridge_play_state_action_for_testing(1, 1, 0, 2, 3.5, 4.0) == 0);
+        assert(unixnu_music_bridge_play_state_action_for_testing(0, 1, 0, 1, 3.5, 10.0) == 2);
+        assert(unixnu_music_bridge_play_state_action_for_testing(1, 1, 0, 1, 9.0, 10.0) == 0);
+        assert(unixnu_music_bridge_play_state_action_for_testing(1, 0, 0, 2, 9.0, 10.0) == 0);
+        assert(unixnu_music_bridge_play_state_action_for_testing(1, 1, 1, 2, 9.0, 10.0) == 0);
+        assert(unixnu_music_bridge_play_state_action_for_testing(0, 1, 0, 2, 9.0, 10.0) == 0);
 
         // Resend load_play when the sidecar holds another track and is not loading, at most every 10 s.
         assert(unixnu_music_bridge_should_resend_load_for_testing(1, 0, 0, 1, 10.5) == 1);
@@ -412,7 +471,7 @@ class MusicBridgeTests(unittest.TestCase):
             harness_src.write_text(CLOCK_HARNESS_MM, encoding="utf-8")
             _compile_harness(harness_src, harness_bin)
             out = subprocess.run([str(harness_bin)], check=True, timeout=30.0, capture_output=True, text=True)
-            self.assertIn("seeks quantized=0 fractional=0", out.stdout)
+            self.assertIn("seeks quantized=0 fractional=0", out.stdout, out.stdout)
 
     def test_sidecar_starts_outside_music_job_with_scrubbed_env(self):
         with tempfile.TemporaryDirectory() as td:
