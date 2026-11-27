@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import struct
 import tempfile
@@ -243,8 +244,8 @@ class MockCDPServer:
                     "preview_only": self.preview_only,
                 }
             if "const stateMap =" in expr:
-                state_map = {0: "none", 1: "loading", 2: "playing", 3: "paused", 4: "stopped", 5: "ended"}
-                return {
+                state_map = {0: "none", 1: "loading", 2: "playing", 3: "paused", 4: "stopped", 5: "ended", 8: "waiting"}
+                state = {
                     "ready": True,
                     "authorized": self.authorized,
                     "preview_only": self.preview_only,
@@ -254,8 +255,13 @@ class MockCDPServer:
                     "duration": self.duration,
                     "volume": self.volume,
                     "now_playing_id": self.now_playing_id,
-                    "load": dict(self.load) if self.load else None,
                 }
+                # Only what the expression asks the page for (a mock that volunteers fields hides real gaps).
+                if re.search(r"__unixnuLoad\b", expr):  # not __unixnuLoadedSongId
+                    state["load"] = dict(self.load) if self.load else None
+                if "Date.now()" in expr:
+                    state["sampled_at"] = time.time()
+                return state
             if "mk.setQueue" in expr:
                 if not self.authorized:
                     return {"authorized": False}
@@ -280,6 +286,16 @@ class MockCDPServer:
                 self.commands.append(f"load:{self.now_playing_id}@{self.current_time:.1f}:{mode}")
                 self.load = {"token": token, "id": self.now_playing_id, "status": self.load_status, "error": self.load_error}
                 return {"authorized": True, "started": True, "token": token}
+            if "__unixnuWant" in expr and self.load and self.load.get("status") == "pending":
+                # The page applies play/pause/seek itself once the pending queue load settles.
+                if ".seekToTime(" in expr:
+                    op = "seek:" + f"{float(expr.split('seekToTime(', 1)[1].split(')', 1)[0]):.1f}"
+                elif ".pause()" in expr:
+                    op = "pause"
+                else:
+                    op = "play"
+                self.commands.append(f"deferred:{op}")
+                return "deferred"
             if ".pause()" in expr:
                 self.playback_state = 3
                 self.commands.append("pause")
@@ -716,6 +732,8 @@ class MusicSidecarTests(unittest.TestCase):
 
     def test_paused_estimate_does_not_advance(self):
         cdp = MockCDPServer()
+        # Keep the page loading so the poll does not re-anchor the estimate to the mock's frozen clock.
+        cdp.load_status = "pending"
         controller, _ = self._controller("sidecar-estimate", cdp)
         self.assertTrue(controller._ensure_chrome(login_window=False))
         controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 5.0, "play": True})
@@ -728,6 +746,130 @@ class MusicSidecarTests(unittest.TestCase):
         controller._handle_command({"cmd": "play"})
         time.sleep(0.3)
         self.assertGreater(controller._estimate_desired_pos(), paused_at + 0.2)
+
+    def test_pending_load_reports_loading_and_ignores_a_duplicate_load(self):
+        cdp = MockCDPServer()
+        cdp.load_status = "pending"
+        controller, _ = self._controller("sidecar-pending", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
+        with cdp.lock:
+            cdp.playback_state = 8  # MusicKit "waiting" while the Widevine license is fetched
+            cdp.now_playing_id = "1440857781"  # still the previous track until setQueue resolves
+        # The bridge resends load_play when the track differs and the sidecar is not "loading".
+        self.assertTrue(_wait_until(lambda: controller.get_state()["playback_state"] == "loading", 2.0),
+                        controller.get_state())
+        time.sleep(0.4)
+        self.assertEqual(controller.get_state()["playback_state"], "loading")
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 3.0, "play": True})
+        with cdp.lock:
+            loads = [c for c in cdp.commands if c.startswith("load:")]
+        self.assertEqual(len(loads), 1, cdp.commands)
+
+    def test_pause_and_seek_during_a_pending_load_are_handed_to_the_page(self):
+        cdp = MockCDPServer()
+        cdp.load_status = "pending"
+        controller, _ = self._controller("sidecar-deferred", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
+        controller._handle_command({"cmd": "pause"})
+        controller._handle_command({"cmd": "seek", "time": 42.0})
+        controller._handle_command({"cmd": "play"})
+        with cdp.lock:
+            cmds = list(cdp.commands)
+        self.assertEqual(cmds[-3:], ["deferred:pause", "deferred:seek:42.0", "deferred:play"], cmds)
+        # The kick-off script reads the latest wish when setQueue settles instead of its own snapshot.
+        with cdp.lock:
+            kick = [c for c in cmds if c.startswith("load:")]
+        self.assertEqual(len(kick), 1)
+
+    def test_desired_state_is_kept_when_chrome_is_unavailable(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        state_dir = Path(td.name) / "sidecar-no-chrome"
+        httpd, controller, _ = SIDECAR.create_server(
+            state_dir=state_dir, port=0, external_cdp_http="http://127.0.0.1:9"  # nothing listens there
+        )
+        self.addCleanup(controller.shutdown)
+        self.addCleanup(httpd.server_close)
+        controller.ATTACH_TIMEOUT = 0.3
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 20.0, "play": True})
+        controller._handle_command({"cmd": "pause"})
+        self.assertEqual(controller._desired_adam_id, "1536128950")
+        self.assertFalse(controller._desired_play)
+        self.assertGreaterEqual(controller._estimate_desired_pos(), 20.0)
+        # Failed launches back off instead of relaunching Chrome on every command or bridge resend.
+        t0 = time.monotonic()
+        self.assertFalse(controller._ensure_chrome(login_window=False))
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertIn("backing off", _log_text(state_dir))
+
+    def test_poll_reanchors_the_wanted_position_to_chrome(self):
+        cdp = MockCDPServer()
+        controller, _ = self._controller("sidecar-anchor", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 5.0, "play": True})
+        with cdp.lock:
+            cdp.current_time = 100.0  # e.g. Chrome sat buffering while the wall clock ran on
+            cdp.playback_state = 2
+        self.assertTrue(_wait_until(lambda: abs(controller._estimate_desired_pos() - 100.0) < 0.5, 2.0),
+                        controller._estimate_desired_pos())
+
+    def test_sample_time_comes_from_the_page(self):
+        cdp = MockCDPServer()
+        controller, _ = self._controller("sidecar-sample-time", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        time.sleep(0.3)
+        t0 = time.time()
+        with cdp.lock:
+            cdp.hang_seconds = 1.5
+            cdp.hang_evals = 1
+        # The first poll to finish after t0 + 1 s is the delayed one (the worker is blocked on it). Its sample
+        # is when the page read the clock, after the delay, not the round trip's midpoint (about t0 + 0.75).
+        self.assertTrue(_wait_until(lambda: controller.get_state()["updated_at"] > t0 + 1.0, 4.0))
+        sampled = controller.get_state()["time_sampled_at"]
+        self.assertGreater(sampled - t0, 1.3)
+
+    def test_teardown_clears_the_reported_track(self):
+        cdp = MockCDPServer()
+        controller, _ = self._controller("sidecar-teardown-state", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": False})
+        self.assertTrue(_wait_until(lambda: controller.get_state()["now_playing_id"] == "1536128950", 2.0))
+        controller._teardown_chrome("test")
+        # With the old track still reported, the bridge would see a match and never resend the load.
+        state = controller.get_state()
+        self.assertEqual(state["now_playing_id"], "")
+        self.assertEqual(state["playback_state"], "none")
+
+    def test_worker_recovers_the_wanted_track_after_a_teardown(self):
+        cdp = MockCDPServer()
+        controller, state_dir = self._controller("sidecar-recover", cdp)
+        controller.POLL_EVAL_TIMEOUT = 0.3
+        controller.MAX_POLL_FAILURES = 2
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 10.0, "play": True})
+        self.assertTrue(_wait_until(lambda: controller.get_state()["now_playing_id"] == "1536128950", 2.0))
+        with cdp.lock:
+            cdp.hang_seconds = 0.6
+            cdp.hang_evals = 2
+        self.assertTrue(_wait_until(lambda: "teardown" in _log_text(state_dir), 5.0), _log_text(state_dir))
+        # The worker brings Chrome back and loads the wanted track again without waiting for a command.
+        self.assertTrue(_wait_until(lambda: "recovering" in _log_text(state_dir), 5.0), _log_text(state_dir))
+        self.assertTrue(_wait_until(
+            lambda: sum(c.startswith("load:1536128950") for c in list(cdp.commands)) >= 2, 5.0), cdp.commands)
+
+    def test_worker_survives_an_exception_in_the_poll(self):
+        cdp = MockCDPServer()
+        controller, _ = self._controller("sidecar-worker", cdp)
+
+        def boom():
+            raise RuntimeError("poll exploded")
+
+        controller._poll_once = boom
+        self.assertTrue(_wait_until(lambda: "poll exploded" in str(controller.get_state().get("last_error")), 3.0))
+        time.sleep(0.3)
+        self.assertTrue(controller._worker.is_alive())
 
     def test_storefront_alignment_waits_for_authorization(self):
         cdp = MockCDPServer()

@@ -424,7 +424,10 @@ MUSICKIT_POLL_JS = r"""(() => {
     media_time: mediaTime,
     duration: Number(mk.currentPlaybackDuration || 0),
     volume: typeof mk.volume === 'number' ? Number(mk.volume) : 1.0,
-    now_playing_id: itemId
+    now_playing_id: itemId,
+    load: window.__unixnuLoad || null,
+    // When the page read the clocks; the DevTools round trip can take seconds on a loaded tablet.
+    sampled_at: Date.now() / 1000
   };
 })()"""
 
@@ -452,6 +455,12 @@ class SidecarController:
     MAX_POLL_FAILURES = 5
     MUSICKIT_WAIT_SECONDS = 45.0
     DOC_COMMIT_WAIT_SECONDS = 15.0
+    ATTACH_TIMEOUT = 15.0
+    # A Chrome launch that failed is retried after 5 s, doubling up to 60 s, whoever asks for it.
+    LAUNCH_BACKOFF_MIN = 5.0
+    LAUNCH_BACKOFF_MAX = 60.0
+    # A queue load still pending after this long is treated as lost (a later load_play may start it again).
+    LOAD_PENDING_LIMIT = 60.0
 
     def __init__(
         self,
@@ -487,6 +496,8 @@ class SidecarController:
         # window.__unixnuLoad token of the last queue load started in the page, and its reported outcome.
         self._load_token = 0
         self._load_reported = ""
+        self._launch_backoff = 0.0
+        self._relaunch_after = 0.0
 
         self._desired_adam_id = ""
         self._desired_play = False
@@ -582,6 +593,20 @@ class SidecarController:
         self._desired_pos = max(0.0, pos)
         self._desired_pos_mono = time.monotonic()
         self._desired_play = play
+
+    def _load_pending(self) -> bool:
+        """A queue load was started in this page and has not reported ok or error yet."""
+        return (
+            self._load_token > 0
+            and bool(self._last_load_adam_id)
+            and self._load_reported == ""
+            and (time.monotonic() - self._last_load_mono) < self.LOAD_PENDING_LIMIT
+        )
+
+    def _note_launch_failure(self) -> None:
+        self._launch_backoff = min(self.LAUNCH_BACKOFF_MAX, max(self.LAUNCH_BACKOFF_MIN, self._launch_backoff * 2))
+        self._relaunch_after = time.monotonic() + self._launch_backoff
+        self._log(f"chrome launch failed; next attempt in {self._launch_backoff:.0f}s")
 
     def _needs_replay(self) -> bool:
         return bool(self._desired_adam_id) and self._last_load_adam_id != self._desired_adam_id
@@ -701,7 +726,9 @@ class SidecarController:
         self._storefront_checked = False
         self._last_load_adam_id = ""
         self._last_load_mono = 0.0
-        self._update_snapshot(chrome_ready=False, login_window_open=False)
+        # The page and whatever it held are gone. Reporting the old track would make the bridge believe the
+        # sidecar still plays it and never resend the load.
+        self._update_snapshot(chrome_ready=False, login_window_open=False, now_playing_id="", playback_state="none")
 
     def _pick_free_port(self) -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -862,6 +889,11 @@ class SidecarController:
         elif self._session_open:
             reason = "chrome exited"
         self._teardown_chrome(reason)
+        if time.monotonic() < self._relaunch_after:
+            msg = f"chrome launch backing off for {self._relaunch_after - time.monotonic():.0f}s after a failure"
+            self._log(msg)
+            self._update_snapshot(error=msg)
+            return False
 
         if not self.external_cdp_http:
             if not Path(self.chrome_bin).is_file():
@@ -908,9 +940,10 @@ class SidecarController:
             self._update_snapshot(chrome_launches=launches)
             self._log(f"launched chrome pid {self._proc.pid} ({'login window' if login_window else 'headless'})")
 
-        if not self._attach_ws(15.0):
+        if not self._attach_ws(self.ATTACH_TIMEOUT):
             self._set_error("Failed to attach to Chrome CDP target")
             self._teardown_chrome("no devtools target")
+            self._note_launch_failure()
             return False
         self._session_open = True
         self._poll_failures = 0
@@ -926,12 +959,15 @@ class SidecarController:
                     login_window_open=self._login_mode,
                     error=None,
                 )
+                self._launch_backoff = 0.0
+                self._relaunch_after = 0.0
                 self._align_storefront()
                 return True
             self._set_error("Timed out waiting for MusicKit JS instance")
         except Exception as exc:
             self._set_error(str(exc) or exc.__class__.__name__)
         self._teardown_chrome("MusicKit never became ready")
+        self._note_launch_failure()
         return False
 
     def _exec_load_play(self, adam_id: str, start_time: float, play: bool, volume: float) -> None:
@@ -964,6 +1000,9 @@ class SidecarController:
           // Start the load and return at once: setQueue of a full Widevine track (certificate, license,
           // CDM start) takes 10+ s here, and the state poll reports how it ended via window.__unixnuLoad.
           window.__unixnuLoad = {{ token: loadToken, id: songId, status: 'pending', error: '' }};
+          // play/pause/seek arriving while the load is pending update this instead of MusicKit, and the
+          // load applies the latest wish once setQueue settles.
+          window.__unixnuWant = {{ token: loadToken, play: wantPlay, pos: startAt }};
           const finish = (status, error) => {{
             if (window.__unixnuLoad && window.__unixnuLoad.token === loadToken) {{
               window.__unixnuLoad = {{ token: loadToken, id: songId, status: status, error: String(error || '').slice(0, 200) }};
@@ -972,11 +1011,17 @@ class SidecarController:
           (async () => {{
             await mk.setQueue({{ song: songId, startPlaying: wantPlay }});
             window.__unixnuLoadedSongId = songId;
-            if (wantPlay && mk.playbackState !== 2 && mk.playbackState !== 'playing') {{
-              try {{ await mk.play(); }} catch (e) {{}}
+            const w = (window.__unixnuWant && window.__unixnuWant.token === loadToken)
+              ? window.__unixnuWant : {{ play: wantPlay, pos: startAt }};
+            if (w.play) {{
+              if (mk.playbackState !== 2 && mk.playbackState !== 'playing') {{
+                try {{ await mk.play(); }} catch (e) {{}}
+              }}
+            }} else {{
+              try {{ await mk.pause(); }} catch (e) {{}}
             }}
-            if (startAt > 0.35) {{
-              try {{ await mk.seekToTime(startAt); }} catch (e) {{}}
+            if (w.pos > 0.35) {{
+              try {{ await mk.seekToTime(w.pos); }} catch (e) {{}}
             }}
           }})().then(() => finish('ok', ''), (e) => finish('error', (e && (e.errorCode || e.name || e.message)) || e));
           return {{ authorized: true, started: true, token: loadToken }};
@@ -1035,32 +1080,48 @@ class SidecarController:
             self._update_snapshot(adam_id="", playback_state="stopped", current_time=0.0)
             return
 
+        # Record what Music.app wants before touching Chrome: when Chrome is unavailable now, a later
+        # relaunch, recovery or replay must still follow the latest command.
+        if op == "load_play":
+            adam_id = str(cmd.get("adam_id", "")).strip()
+            if not adam_id or not adam_id.isdigit():
+                self._update_snapshot(error=f"Invalid adam_id: {adam_id}")
+                return
+            same_pending = adam_id == self._last_load_adam_id and self._load_pending()
+            self._desired_adam_id = adam_id
+            if "volume" in cmd:
+                self._desired_volume = max(0.0, min(1.0, float(cmd["volume"])))
+            want_play = bool(cmd.get("play", True))
+            if same_pending:
+                self._set_desired_pos(self._estimate_desired_pos(), want_play)
+            else:
+                self._pending_start_time = max(0.0, float(cmd.get("start_time", 0.0)))
+                self._set_desired_pos(self._pending_start_time, want_play)
+        elif op == "play":
+            self._set_desired_pos(self._estimate_desired_pos(), True)
+        elif op == "pause":
+            self._set_desired_pos(self._estimate_desired_pos(), False)
+        elif op == "seek":
+            self._set_desired_pos(max(0.0, float(cmd.get("time", 0.0))), self._desired_play)
+        elif op == "volume":
+            self._desired_volume = max(0.0, min(1.0, float(cmd.get("volume", 1.0))))
+
         if not self._ensure_chrome(login_window=self._login_mode):
             return
 
         try:
             if op == "load_play":
-                adam_id = str(cmd.get("adam_id", "")).strip()
-                if not adam_id or not adam_id.isdigit():
-                    self._update_snapshot(error=f"Invalid adam_id: {adam_id}")
-                    return
-                self._desired_adam_id = adam_id
-                if "volume" in cmd:
-                    self._desired_volume = max(0.0, min(1.0, float(cmd["volume"])))
-                self._pending_start_time = max(0.0, float(cmd.get("start_time", 0.0)))
-                self._set_desired_pos(self._pending_start_time, bool(cmd.get("play", True)))
-                if (
-                    adam_id == self._last_load_adam_id
-                    and (time.monotonic() - self._last_load_mono) < 1.5
-                    and abs(self._pending_start_time - self._last_load_start) < 1.0
-                    and self._ws is not None
-                ):
-                    act = "play" if self._desired_play else "pause"
-                    self._ws.evaluate(
-                        f"(async () => {{ const mk = MusicKit.getInstance(); "
-                        f"mk.volume = {self._desired_volume:.4f}; await mk.{act}(); return true; }})()",
-                        timeout=6.0,
+                adam_id = self._desired_adam_id
+                if adam_id == self._last_load_adam_id and (
+                    self._load_pending()
+                    or (
+                        (time.monotonic() - self._last_load_mono) < 1.5
+                        and abs(self._pending_start_time - self._last_load_start) < 1.0
                     )
+                ):
+                    # The same track is still loading (a bridge resend, a repeated click) or was just
+                    # loaded: do not start setQueue over again, only follow play/pause.
+                    self._page_transport("play" if self._desired_play else "pause")
                     return
                 self._update_snapshot(
                     adam_id=adam_id,
@@ -1069,34 +1130,21 @@ class SidecarController:
                     error=None,
                 )
                 self._exec_load_play(adam_id, self._pending_start_time, self._desired_play, self._desired_volume)
-            elif op == "play":
-                self._set_desired_pos(self._estimate_desired_pos(), True)
+            elif op in ("play", "seek"):
                 if self._needs_replay():
-                    # The page lost the track (relaunched Chrome, failed load); the bridge only sends `play`
-                    # for a track it already loaded, so load it again here.
-                    self._replay_desired("play without the track loaded")
-                elif self._ws:
-                    self._ws.evaluate("(async () => { await MusicKit.getInstance().play(); return true; })()", timeout=6.0)
+                    # The page lost the track (relaunched Chrome, failed load); the bridge only sends play
+                    # and seek for a track it already loaded, so load it again here.
+                    self._replay_desired(f"{op} without the track loaded")
+                elif op == "play":
+                    self._page_transport("play")
+                else:
+                    self._page_transport("seek", self._desired_pos)
             elif op == "pause":
-                self._set_desired_pos(self._estimate_desired_pos(), False)
-                if self._ws:
-                    self._ws.evaluate("(async () => { await MusicKit.getInstance().pause(); return true; })()", timeout=6.0)
-            elif op == "seek":
-                target = max(0.0, float(cmd.get("time", 0.0)))
-                self._set_desired_pos(target, self._desired_play)
-                if self._needs_replay():
-                    self._replay_desired("seek without the track loaded")
-                elif self._ws:
-                    self._ws.evaluate(
-                        f"(async () => {{ await MusicKit.getInstance().seekToTime({target:.3f}); return true; }})()",
-                        timeout=6.0,
-                    )
+                self._page_transport("pause")
             elif op == "volume":
-                vol = max(0.0, min(1.0, float(cmd.get("volume", 1.0))))
-                self._desired_volume = vol
                 if self._ws:
                     self._ws.evaluate(
-                        f"(() => {{ MusicKit.getInstance().volume = {vol:.4f}; return true; }})()",
+                        f"(() => {{ MusicKit.getInstance().volume = {self._desired_volume:.4f}; return true; }})()",
                         timeout=4.0,
                     )
         except Exception as exc:
@@ -1104,6 +1152,34 @@ class SidecarController:
             # or command reattaches; Chrome is relaunched only after MAX_POLL_FAILURES failed polls.
             self._drop_ws(f"{op} failed: {exc!r}")
             raise
+
+    def _page_transport(self, action: str, pos: float = 0.0) -> None:
+        """play/pause/seek in the page. While a queue load is pending the page applies it when the load
+        settles (window.__unixnuWant), so a pause or seek during a 10+ s load is not overridden by it."""
+        if self._ws is None:
+            return
+        if action == "seek":
+            want, act = f"W.pos = {pos:.3f};", f"await mk.seekToTime({pos:.3f});"
+        elif action == "pause":
+            want, act = "W.play = false;", "await mk.pause();"
+        else:
+            want, act = "W.play = true;", "await mk.play();"
+        self._ws.evaluate(
+            "(async () => { const L = window.__unixnuLoad, W = window.__unixnuWant; "
+            f"if (L && L.status === 'pending' && W && W.token === L.token) {{ {want} return 'deferred'; }} "
+            f"const mk = MusicKit.getInstance(); {act} return true; }})()",
+            timeout=6.0,
+        )
+
+    def _maybe_recover(self) -> None:
+        """Bring Chrome back for a track Music.app still plays after Chrome was torn down."""
+        if self._session_open or self._login_mode or not self._desired_adam_id or not self._desired_play:
+            return
+        if time.monotonic() < self._relaunch_after:
+            return
+        self._log(f"recovering: starting chrome again for {self._desired_adam_id}")
+        if self._ensure_chrome(login_window=False) and self._needs_replay():
+            self._replay_desired("recovering after chrome was torn down")
 
     def _note_poll_failure(self, why: str) -> None:
         self._poll_failures += 1
@@ -1125,7 +1201,7 @@ class SidecarController:
         try:
             t_before = time.time()
             st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=self.POLL_EVAL_TIMEOUT)
-            sampled_at = (t_before + time.time()) / 2.0
+            t_after = time.time()
         except Exception as exc:
             self._drop_ws(f"poll: {exc!r}")
             self._note_poll_failure(f"poll: {exc!r}")
@@ -1133,26 +1209,48 @@ class SidecarController:
         self._poll_failures = 0
         if not isinstance(st, dict) or not st.get("ready"):
             return
+        page_at = st.get("sampled_at")
+        if isinstance(page_at, (int, float)) and t_before - 1.0 <= page_at <= t_after + 1.0:
+            sampled_at = float(page_at)
+        else:
+            sampled_at = (t_before + t_after) / 2.0
 
         authorized = bool(st.get("authorized"))
         playback_state = str(st.get("playback_state", "none"))
         if playback_state == "playing":
             self._last_activity = time.monotonic()
+        now_playing_id = str(st.get("now_playing_id", ""))
+        current_time = pick_playback_time(st.get("mk_time"), st.get("media_time"))
+        load = st.get("load")
+        reported_state = playback_state
+        if (
+            self._load_pending()
+            and isinstance(load, dict)
+            and load.get("token") == self._load_token
+            and load.get("status") == "pending"
+        ):
+            # MusicKit passes through "waiting"/"playing" during a long load while now_playing_id still names
+            # the previous track; report "loading" so the bridge does not resend the load meanwhile.
+            reported_state = "loading"
+        elif playback_state == "playing" and now_playing_id and now_playing_id == self._desired_adam_id:
+            # Re-anchor the wanted position to what Chrome really plays (it may have buffered or stalled).
+            self._desired_pos = current_time
+            self._desired_pos_mono = time.monotonic() - max(0.0, time.time() - sampled_at)
 
         self._update_snapshot(
             chrome_ready=True,
             authorized=authorized,
             preview_only=bool(st.get("preview_only")),
             login_window_open=self._login_mode,
-            now_playing_id=str(st.get("now_playing_id", "")),
-            playback_state=playback_state,
-            current_time=pick_playback_time(st.get("mk_time"), st.get("media_time")),
+            now_playing_id=now_playing_id,
+            playback_state=reported_state,
+            current_time=current_time,
             time_sampled_at=sampled_at,
             duration=float(st.get("duration", 0.0)),
             volume=float(st.get("volume", self._desired_volume)),
             error=None,
         )
-        self._handle_load_status(st.get("load"))
+        self._handle_load_status(load)
 
         # Once user completes sign-in in the visible login window, switch back to hidden headless Chrome!
         if self._login_mode and authorized and not self.external_cdp_http:
@@ -1193,7 +1291,12 @@ class SidecarController:
                 except Exception as exc:
                     self._set_error(f"{item.get('cmd')}: {exc!r}")
             if not self._stop_event.is_set():
-                self._poll_once()
+                try:
+                    self._poll_once()
+                    self._maybe_recover()
+                except Exception as exc:
+                    # Never let the worker thread die: it is the only thing driving Chrome.
+                    self._set_error(f"worker: {exc!r}")
 
 
 def make_http_handler(controller_ref: list[SidecarController | None], token: str):
