@@ -180,6 +180,65 @@ int main(void) {
 """
 
 
+SPAWN_HARNESS_MM = r"""
+#import <Foundation/Foundation.h>
+#import <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+extern "C" void unixnu_music_bridge_install_for_testing(void);
+extern "C" void unixnu_music_bridge_spawn_sidecar_for_testing(void);
+
+static bool waitForFile(const char *path, double seconds) {
+    for (int i = 0; i < (int)(seconds * 20); ++i) {
+        if (access(path, R_OK) == 0) {
+            return true;
+        }
+        usleep(50000);
+    }
+    return false;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        assert(argc == 3);
+        const char *mode = argv[1];
+        const char *record = argv[2];
+        unixnu_music_bridge_install_for_testing();
+        if (strcmp(mode, "kickstart") == 0) {
+            unixnu_music_bridge_spawn_sidecar_for_testing();
+            assert(access(record, R_OK) == 0);  // launchctl kickstart is waited for
+            return 0;
+        }
+        // Direct-spawn fallback (no LaunchAgent): nothing may start before Music finished launching.
+        unixnu_music_bridge_spawn_sidecar_for_testing();
+        usleep(400000);
+        assert(access(record, R_OK) != 0);
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationDidFinishLaunchingNotification" object:nil];
+        unixnu_music_bridge_spawn_sidecar_for_testing();
+        assert(waitForFile(record, 5.0));
+    }
+    return 0;
+}
+"""
+
+
+def _compile_harness(source: Path, binary: Path) -> None:
+    sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+    subprocess.run(
+        [
+            "xcrun", "--sdk", "macosx", "clang++", "-std=c++17", "-isysroot", sdk, "-O1", "-g",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fobjc-arc",
+            "-Wall", "-Wextra", "-Werror",
+            "-framework", "Foundation", "-framework", "CoreFoundation",
+            "-framework", "AVFoundation", "-framework", "CoreMedia",
+            str(ROOT / "scripts/music-bridge/MusicBridge.mm"), str(source), "-o", str(binary),
+        ],
+        check=True,
+    )
+
+
 class MusicBridgeTests(unittest.TestCase):
     def test_arm64e_packaging_and_4k_signature(self):
         with tempfile.TemporaryDirectory() as td:
@@ -264,6 +323,66 @@ class MusicBridgeTests(unittest.TestCase):
             controller.shutdown()
             cdp.close()
             td.cleanup()
+
+    def test_sidecar_starts_outside_music_job_with_scrubbed_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            harness_src = base / "spawn_harness.mm"
+            harness_bin = base / "spawn_harness"
+            harness_src.write_text(SPAWN_HARNESS_MM, encoding="utf-8")
+            _compile_harness(harness_src, harness_bin)
+
+            def recorder(name: str, record: Path) -> Path:
+                script = base / name
+                script.write_text(
+                    f'#!/bin/sh\n{{ echo "ARGS $*"; /usr/bin/env; }} > "{record}.tmp" && /bin/mv "{record}.tmp" "{record}"\n',
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                return script
+
+            def parse(record: Path) -> tuple[str, set[str]]:
+                lines = record.read_text(encoding="utf-8").splitlines()
+                args = lines[0][len("ARGS "):]
+                names = {line.split("=", 1)[0] for line in lines[1:] if "=" in line}
+                return args, names
+
+            music_env = dict(os.environ)
+            music_env.update({
+                "UNIXNU_MUSIC_SIDECAR_DIR": str(base / "state"),
+                "__CFBundleIdentifier": "com.apple.Music",
+                "XPC_SERVICE_NAME": "application.com.apple.Music.1152921500311889689",
+            })
+
+            # 1. With the LaunchAgent installed, the sidecar is started by launchd (its own job).
+            plist = base / "org.unixnu.music-sidecar.plist"
+            plist.write_text("<plist/>", encoding="utf-8")
+            ks_record = base / "kickstart.txt"
+            env = dict(music_env)
+            env["UNIXNU_MUSIC_LAUNCHCTL"] = str(recorder("launchctl", ks_record))
+            env["UNIXNU_MUSIC_SIDECAR_AGENT_PLIST"] = str(plist)
+            subprocess.run([str(harness_bin), "kickstart", str(ks_record)], env=env, check=True, timeout=30.0)
+            args, names = parse(ks_record)
+            self.assertEqual(args, f"kickstart gui/{os.getuid()}/org.unixnu.music-sidecar")
+            self.assertNotIn("__CFBundleIdentifier", names)
+            self.assertNotIn("XPC_SERVICE_NAME", names)
+            self.assertIn("HOME", names)
+            self.assertIn("UNIXNU_MUSIC_SIDECAR_DIR", names)
+
+            # 2. Without it, the direct child waits for didFinishLaunching and gets the scrubbed env.
+            py_record = base / "python.txt"
+            script = base / "sidecar.py"
+            script.write_text("# sidecar\n", encoding="utf-8")
+            env = dict(music_env)
+            env["UNIXNU_MUSIC_SIDECAR_AGENT_PLIST"] = str(base / "missing.plist")
+            env["UNIXNU_MUSIC_PYTHON3"] = str(recorder("python3", py_record))
+            env["UNIXNU_MUSIC_SIDECAR_SCRIPT"] = str(script)
+            subprocess.run([str(harness_bin), "direct", str(py_record)], env=env, check=True, timeout=30.0)
+            args, names = parse(py_record)
+            self.assertEqual(args, str(script))
+            self.assertNotIn("__CFBundleIdentifier", names)
+            self.assertNotIn("XPC_SERVICE_NAME", names)
+            self.assertIn("HOME", names)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,9 @@ double g_targetStartSec = 0.0;
 double g_seekGraceUntilMono = 0.0;
 double g_lastSidecarSpawnMono = 0.0;
 pid_t g_spawnedSidecarPid = 0;
+// Set once AppKit posts NSApplicationDidFinishLaunchingNotification, i.e. after Music checked in with
+// LaunchServices and claimed the application serial number (ASN) talagentd reserved for it.
+std::atomic<bool> g_appFinishedLaunching{false};
 __unsafe_unretained dispatch_queue_t g_ipcQueue = nil;
 __unsafe_unretained dispatch_queue_t g_pollQueue = nil;
 __unsafe_unretained dispatch_source_t g_pollTimer = nil;
@@ -121,6 +125,97 @@ bool readTrimmedFile(NSString *path, std::string &out) {
     return true;
 }
 
+const char *envOrDefault(const char *name, const char *fallback) {
+    const char *v = getenv(name);
+    return (v && v[0] != '\0') ? v : fallback;
+}
+
+// Minimal environment for helper processes. Music's own environment carries LaunchServices / XPC
+// identity (__CFBundleIdentifier=com.apple.Music, XPC_SERVICE_NAME=application.com.apple.Music.*)
+// that must not leak into the sidecar or the Chrome it starts.
+struct ScrubbedEnv {
+    std::vector<std::string> storage;
+    std::vector<char *> ptrs;
+
+    ScrubbedEnv() {
+        static const char *const kKeep[] = {
+            "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR",
+            "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "__CF_USER_TEXT_ENCODING",
+            "APPLE_MUSIC_WEB_URL",
+        };
+        bool hasPath = false;
+        for (char **e = environ; e && *e; ++e) {
+            const char *entry = *e;
+            const char *eq = strchr(entry, '=');
+            if (!eq) {
+                continue;
+            }
+            size_t klen = static_cast<size_t>(eq - entry);
+            bool keep = (klen > 13 && strncmp(entry, "UNIXNU_MUSIC_", 13) == 0);
+            for (const char *k : kKeep) {
+                if (strlen(k) == klen && strncmp(entry, k, klen) == 0) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (!keep) {
+                continue;
+            }
+            if (klen == 4 && strncmp(entry, "PATH", 4) == 0) {
+                hasPath = true;
+            }
+            storage.emplace_back(entry);
+        }
+        if (!hasPath) {
+            storage.emplace_back("PATH=/usr/bin:/bin:/usr/sbin:/sbin");
+        }
+        for (std::string &s : storage) {
+            ptrs.push_back(s.data());
+        }
+        ptrs.push_back(nullptr);
+    }
+};
+
+pid_t spawnQuiet(const char *path, char *const argv[], char *const envp[]) {
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, path, &actions, &attr, argv, envp);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    return (rc == 0 && pid > 0) ? pid : -1;
+}
+
+// Ask launchd to start the sidecar LaunchAgent. The sidecar (and the Chrome it launches) then run in
+// their own launchd job instead of Music's, so LaunchServices can never match their check-in to the
+// application serial number reserved for Music during login window restoration (talagentd).
+bool kickstartSidecarAgent(const ScrubbedEnv &env) {
+    const char *launchctl = envOrDefault("UNIXNU_MUSIC_LAUNCHCTL", "/bin/launchctl");
+    const char *plist = envOrDefault("UNIXNU_MUSIC_SIDECAR_AGENT_PLIST", "/Library/LaunchAgents/org.unixnu.music-sidecar.plist");
+    if (access(launchctl, X_OK) != 0 || access(plist, R_OK) != 0) {
+        return false;
+    }
+    char target[64];
+    snprintf(target, sizeof(target), "gui/%u/org.unixnu.music-sidecar", static_cast<unsigned>(getuid()));
+    char *argv[] = {const_cast<char *>(launchctl), const_cast<char *>("kickstart"), target, nullptr};
+    pid_t pid = spawnQuiet(launchctl, argv, env.ptrs.data());
+    if (pid <= 0) {
+        return false;
+    }
+    int status = 0;
+    pid_t w = 0;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    return w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 void maybeSpawnSidecar() {
     double now = monotonicSeconds();
     pid_t prevPid = 0;
@@ -130,7 +225,6 @@ void maybeSpawnSidecar() {
         if (now - g_lastSidecarSpawnMono < 5.0) {
             return;
         }
-        g_lastSidecarSpawnMono = now;
     }
     if (prevPid > 0) {
         int status = 0;
@@ -140,6 +234,22 @@ void maybeSpawnSidecar() {
                 g_spawnedSidecarPid = 0;
             }
         }
+    }
+    ScrubbedEnv env;
+    if (kickstartSidecarAgent(env)) {
+        UnfairLockGuard guard(g_lock);
+        g_lastSidecarSpawnMono = now;
+        return;
+    }
+    // A direct child stays in Music's launchd job: only start one after Music has checked in with
+    // LaunchServices, otherwise the child's Chrome can claim Music's pending ASN and talagentd leaves
+    // the restored window placeholder on screen.
+    if (!g_appFinishedLaunching.load(std::memory_order_acquire)) {
+        return;
+    }
+    {
+        UnfairLockGuard guard(g_lock);
+        g_lastSidecarSpawnMono = now;
     }
     const char *script = getenv("UNIXNU_MUSIC_SIDECAR_SCRIPT");
     if (!script || script[0] == '\0') {
@@ -166,54 +276,48 @@ void maybeSpawnSidecar() {
     if (!python) {
         return;
     }
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
-
     char *argv[] = {const_cast<char *>(python), const_cast<char *>(script), nullptr};
-    pid_t pid = 0;
-    if (posix_spawn(&pid, python, &actions, &attr, argv, environ) == 0 && pid > 0) {
+    pid_t pid = spawnQuiet(python, argv, env.ptrs.data());
+    if (pid > 0) {
         UnfairLockGuard guard(g_lock);
         g_spawnedSidecarPid = pid;
     }
-    posix_spawnattr_destroy(&attr);
-    posix_spawn_file_actions_destroy(&actions);
 }
 
 bool sendHttpLoopback(const char *method, const char *path, const std::string &body, std::string &responseOut,
                       bool isPoll = false) {
     NSString *dir = sidecarStateDir();
     std::string token;
-    std::string portStr;
-    int port = 29741;
-    if (const char *envPort = getenv("UNIXNU_MUSIC_SIDECAR_PORT"); envPort && envPort[0] != '\0') {
-        int parsed = atoi(envPort);
-        if (parsed > 0 && parsed < 65536) {
-            port = parsed;
-        }
-    } else if (readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.port"], portStr)) {
-        int parsed = atoi(portStr.c_str());
-        if (parsed > 0 && parsed < 65536) {
-            port = parsed;
-        }
-    }
-
-    const int maxAttempts = isPoll ? 1 : 2;
+    // A freshly (kick)started sidecar needs a moment to bind and publish ipc.port / ipc.token, so a
+    // command retries for up to ~2 s after one start request; the state poll never waits or starts.
+    const int maxAttempts = isPoll ? 1 : 8;
+    bool startRequested = false;
     for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-        if (!readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token)) {
-            if (isPoll || attempt > 0) {
-                return false;
-            }
-            maybeSpawnSidecar();
+        if (attempt > 0) {
             usleep(250000);
-            if (!readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token)) {
+        }
+        int port = 29741;
+        std::string portStr;
+        if (const char *envPort = getenv("UNIXNU_MUSIC_SIDECAR_PORT"); envPort && envPort[0] != '\0') {
+            int parsed = atoi(envPort);
+            if (parsed > 0 && parsed < 65536) {
+                port = parsed;
+            }
+        } else if (readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.port"], portStr)) {
+            int parsed = atoi(portStr.c_str());
+            if (parsed > 0 && parsed < 65536) {
+                port = parsed;
+            }
+        }
+        if (!readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token)) {
+            if (isPoll) {
                 return false;
             }
+            if (!startRequested) {
+                startRequested = true;
+                maybeSpawnSidecar();
+            }
+            continue;
         }
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) {
@@ -235,9 +339,11 @@ bool sendHttpLoopback(const char *method, const char *path, const std::string &b
         if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
             int err = errno;
             close(fd);
-            if (!isPoll && attempt == 0 && (err == ECONNREFUSED || err == ETIMEDOUT)) {
-                maybeSpawnSidecar();
-                usleep(300000);
+            if (!isPoll && (err == ECONNREFUSED || err == ETIMEDOUT)) {
+                if (!startRequested) {
+                    startRequested = true;
+                    maybeSpawnSidecar();
+                }
                 continue;
             }
             return false;
@@ -987,8 +1093,24 @@ void installMusicBridgeHooks() {
         });
         dispatch_resume(g_pollTimer);
 
-        // Pre-warm headless Chrome MusicKit instance in the background when Music.app opens.
-        postSidecarCommandAsync(@{@"cmd": @"warmup"});
+        // Pre-warm the headless Chrome MusicKit instance only after Music finished launching: during
+        // login window restoration talagentd waits for Music to check in and take over its restored
+        // window placeholder, and nothing Music starts may compete for that check-in.
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:@"NSApplicationDidFinishLaunchingNotification"
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        bool expected = false;
+                        if (!g_appFinishedLaunching.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                            return;
+                        }
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(1500) * NSEC_PER_MSEC),
+                                       dispatch_get_main_queue(), ^{
+                                           postSidecarCommandAsync(@{@"cmd": @"warmup"});
+                                       });
+                    }];
     });
 }
 
@@ -996,6 +1118,14 @@ void installMusicBridgeHooks() {
 
 extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_install_for_testing(void) {
     installMusicBridgeHooks();
+}
+
+extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_spawn_sidecar_for_testing(void) {
+    {
+        UnfairLockGuard guard(g_lock);
+        g_lastSidecarSpawnMono = 0.0;
+    }
+    maybeSpawnSidecar();
 }
 
 static void unixnu_music_bridge_entry(void) {
