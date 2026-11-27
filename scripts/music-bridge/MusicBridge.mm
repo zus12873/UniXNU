@@ -122,6 +122,11 @@ bool clockSyncTarget(double localTime, double chromeTime, double sampleAgeSec, b
     return true;
 }
 
+// Seconds since the sidecar sampled its clock; an older sidecar without time_sampled_at counts as fresh.
+double sampleAgeSeconds(double sampledAt, double nowWall) {
+    return sampledAt > 0.0 ? nowWall - sampledAt : 0.0;
+}
+
 bool shouldResendLoad(bool authorized, bool idMatch, bool sidecarLoading, bool wantPlaying, double secondsSinceLastLoad) {
     return authorized && !idMatch && !sidecarLoading && wantPlaying && secondsSinceLastLoad >= kLoadResendInterval;
 }
@@ -1008,8 +1013,11 @@ void pollSidecarAndSyncClock() {
             dispatch_async(dispatch_get_main_queue(), ^{
                 AVPlayerItem *pi = nil;
                 {
+                    // Re-check on the main queue: the user may have paused, or an earlier queued block
+                    // already resent, since the poll looked.
                     UnfairLockGuard guard(g_lock);
-                    if (g_activeAdamID != activeAdam) {
+                    if (g_activeAdamID != activeAdam || !g_lastSentPlaying ||
+                        monotonicSeconds() - g_lastLoadSentMono < kLoadResendInterval) {
                         return;
                     }
                     pi = weakStateLocked().activePlayerItem;
@@ -1061,7 +1069,7 @@ void pollSidecarAndSyncClock() {
             [pi seekToTime:holdAt toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
             return;
         }
-        double sampleAge = sampledAt > 0.0 ? [[NSDate date] timeIntervalSince1970] - sampledAt : -1.0;
+        double sampleAge = sampleAgeSeconds(sampledAt, [[NSDate date] timeIntervalSince1970]);
         double target = 0.0;
         if (clockSyncTarget(localTime, chromeTime, sampleAge, [playState isEqualToString:@"playing"], idMatch, now,
                             graceUntil, &target)) {
@@ -1201,6 +1209,11 @@ extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_should
     int authorized, int idMatch, int sidecarLoading, int wantPlaying, double secondsSinceLastLoad) {
     return shouldResendLoad(authorized != 0, idMatch != 0, sidecarLoading != 0, wantPlaying != 0, secondsSinceLastLoad) ? 1
                                                                                                                        : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) double unixnu_music_bridge_sample_age_for_testing(double sampledAt,
+                                                                                                 double nowWall) {
+    return sampleAgeSeconds(sampledAt, nowWall);
 }
 
 extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_spawn_sidecar_for_testing(void) {

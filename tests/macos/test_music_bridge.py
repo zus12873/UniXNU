@@ -235,6 +235,7 @@ extern "C" int unixnu_music_bridge_clock_sync_target_for_testing(double localTim
                                                                   double graceUntilMono, double *target);
 extern "C" int unixnu_music_bridge_should_resend_load_for_testing(int authorized, int idMatch, int sidecarLoading,
                                                                   int wantPlaying, double secondsSinceLastLoad);
+extern "C" double unixnu_music_bridge_sample_age_for_testing(double sampledAt, double nowWall);
 
 // 60 s of the bridge's 250 ms poll against sidecar samples taken every 0.20-0.28 s (as measured on hardware).
 // quantize: the sample is MusicKit's whole-second currentPlaybackTime instead of the media element clock.
@@ -293,6 +294,10 @@ int main(void) {
         assert(unixnu_music_bridge_should_resend_load_for_testing(1, 0, 0, 0, 30.0) == 0);
         assert(unixnu_music_bridge_should_resend_load_for_testing(0, 0, 0, 1, 30.0) == 0);
         assert(unixnu_music_bridge_should_resend_load_for_testing(1, 0, 0, 1, 9.9) == 0);
+
+        // A sidecar without time_sampled_at is treated as a fresh sample rather than disabling the resync.
+        assert(unixnu_music_bridge_sample_age_for_testing(0.0, 1795790000.0) == 0.0);
+        assert(fabs(unixnu_music_bridge_sample_age_for_testing(1795789999.5, 1795790000.0) - 0.5) < 1e-9);
     }
     return 0;
 }
