@@ -40,6 +40,15 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     # Track heap placements touched before makeAliasable/automatic-heap reuse creates an overlapping alias later in the same
     # command buffer so MPSImageGaussianBlur multi-pass pyramids emit in-place UNDEFINED layout transitions (CCU flushes).
     'runtime-lazy-heap-alias-marks.patch',
+    # Backport steelbrain/metal2vulkan e42fc0cc53 and 3668435cfb: wake the submit thread only when completion reaches the
+    # earliest in-flight submission that can free queue room, and notify command-buffer waiters only when one is waiting.
+    'runtime-trim-submit-and-command-wakes.patch',
+    # Backport steelbrain/metal2vulkan a473ab8c92: transition whole-image over-buffer copies into the optimal image from
+    # UNDEFINED layout to discard stale contents without loading GMEM.
+    'runtime-discard-whole-over-copy.patch',
+    # Carry per-command-buffer scoped host-import alias pointers and modes onto the runtime's submit thread and bracket
+    # eligible vkQueueSubmit2 calls so Turnip submits scoped maintenance lists on runtime-v2.
+    'runtime-scoped-host-submit.patch',
 ]]
 
 

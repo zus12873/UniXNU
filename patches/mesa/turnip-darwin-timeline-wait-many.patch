@@ -2,13 +2,14 @@ diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl
 index 081f003..be9c50e 100644
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -128,6 +128,18 @@ struct darwin_retire_state {
+@@ -128,6 +128,19 @@ struct darwin_retire_state {
     uint64_t cache_bytes, cache_stamp, cache_cleaned_s;
     uint32_t pressure_seen;
     struct darwin_bo_cache_stats cache_stats;
 +   /* Timeline WAIT_ANY support (protected by dev->submit_mutex): avoids Mesa's busy-spin fallback
 +    * when waiting on GPU timeline fences alongside host-signaled wake semaphores. */
 +   uint64_t timeline_seq;
++   uint64_t retired_fence_atomic; /* bit32 valid, low32 highest fence confirmed retired on this device */
 +   bool fence_watcher_started;
 +   bool fence_watcher_stop;
 +   bool fence_watcher_has_done;
@@ -21,10 +22,76 @@ index 081f003..be9c50e 100644
  };
  static struct darwin_retire_state *darwin_stats_state;   /* for tu_darwin_bo_cache_stats */
  
-@@ -1365,6 +1377,297 @@ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wa
+@@ -1344,11 +1357,37 @@ darwin_sync_wait(struct tu_device *device, struct vk_darwin_sync *s, uint64_t ab
+       pthread_mutex_unlock(&device->submit_mutex);
+    }
+ 
+-   switch (s->state) {
++   struct darwin_retire_state *retire = (struct darwin_retire_state *)device->darwin_retire;
++   enum darwin_sync_state st = (enum darwin_sync_state)p_atomic_read(&s->state);
++   switch (st) {
+    case DARWIN_SYNC_SIGNALED:
+       return VK_SUCCESS;
+-   case DARWIN_SYNC_FENCE:
+-      return dw_wait_fence_locked_free(device, s->fence, abs_timeout_ns);
++   case DARWIN_SYNC_FENCE: {
++      const uint32_t fence = s->fence;
++      if (retire && fence && !vk_device_is_lost(&device->vk)) {
++         const uint64_t seen = __atomic_load_n(&retire->retired_fence_atomic, __ATOMIC_ACQUIRE);
++         if ((seen >> 32) != 0 && (int32_t)((uint32_t)seen - fence) >= 0) {
++            p_atomic_set(&s->state, DARWIN_SYNC_SIGNALED);
++            return VK_SUCCESS;
++         }
++      }
++      VkResult res = dw_wait_fence_locked_free(device, fence, abs_timeout_ns);
++      if (res == VK_SUCCESS) {
++         if (retire && fence) {
++            uint64_t cur = __atomic_load_n(&retire->retired_fence_atomic, __ATOMIC_RELAXED);
++            for (;;) {
++               if ((cur >> 32) != 0 && (int32_t)((uint32_t)cur - fence) >= 0)
++                  break;
++               if (__atomic_compare_exchange_n(&retire->retired_fence_atomic, &cur,
++                                               (1ull << 32) | (uint64_t)fence, true,
++                                               __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++                  break;
++            }
++         }
++         p_atomic_set(&s->state, DARWIN_SYNC_SIGNALED);
++      }
++      return res;
++   }
+    default:
+       return VK_TIMEOUT;
+    }
+@@ -1365,6 +1416,329 @@ vk_darwin_sync_wait(struct vk_device *_device, struct vk_sync *sync, uint64_t wa
     return darwin_sync_wait(device, s, abs_timeout_ns);
  }
  
++static inline void
++darwin_note_retired_fence(struct darwin_retire_state *retire, uint32_t fence)
++{
++   if (!retire || !fence)
++      return;
++   uint64_t cur = __atomic_load_n(&retire->retired_fence_atomic, __ATOMIC_RELAXED);
++   for (;;) {
++      if ((cur >> 32) != 0 && (int32_t)((uint32_t)cur - fence) >= 0)
++         return;
++      if (__atomic_compare_exchange_n(&retire->retired_fence_atomic, &cur,
++                                      (1ull << 32) | (uint64_t)fence, true,
++                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++         return;
++   }
++}
++
++static inline bool
++darwin_fence_already_retired(struct tu_device *dev, struct darwin_retire_state *retire, uint32_t fence)
++{
++   if (!retire || !fence || vk_device_is_lost(&dev->vk))
++      return false;
++   const uint64_t seen = __atomic_load_n(&retire->retired_fence_atomic, __ATOMIC_ACQUIRE);
++   return (seen >> 32) != 0 && (int32_t)((uint32_t)seen - fence) >= 0;
++}
++
 +static inline int
 +darwin_cond_timedwait_mono(pthread_cond_t *cond, pthread_mutex_t *mutex, uint64_t abs_timeout_ns)
 +{
@@ -67,6 +134,8 @@ index 081f003..be9c50e 100644
 +      /* Sleep in kernel on GPU fence interrupt with a 50 ms slice so device teardown joins promptly. */
 +      uint64_t slice_deadline = os_time_get_nano() + 50000000ull;
 +      VkResult res = dw_wait_fence_locked_free(dev, target, slice_deadline);
++      if (res == VK_SUCCESS)
++         darwin_note_retired_fence(retire, target);
 +      pthread_mutex_lock(&dev->submit_mutex);
 +      if (res == VK_SUCCESS) {
 +         if (!retire->fence_watcher_has_done ||
@@ -238,8 +307,11 @@ index 081f003..be9c50e 100644
 +         return VK_TIMEOUT;
 +
 +      if (has_fence && !has_unsubmitted) {
-+         VkResult r = dw_wait_fence_locked_free(device, min_fence, abs_timeout_ns);
++         VkResult r = darwin_fence_already_retired(device, retire, min_fence)
++                         ? VK_SUCCESS
++                         : dw_wait_fence_locked_free(device, min_fence, abs_timeout_ns);
 +         if (r == VK_SUCCESS) {
++            darwin_note_retired_fence(retire, min_fence);
 +            pthread_mutex_lock(&device->submit_mutex);
 +            if (!retire->fence_watcher_has_done ||
 +                (int32_t)(min_fence - retire->fence_watcher_done) > 0) {
@@ -290,6 +362,8 @@ index 081f003..be9c50e 100644
 +            if (abs_timeout_ns < slice)
 +               slice = abs_timeout_ns;
 +            VkResult r = dw_wait_fence_locked_free(device, min_fence, slice);
++            if (r == VK_SUCCESS)
++               darwin_note_retired_fence(retire, min_fence);
 +            if (r != VK_SUCCESS && r != VK_TIMEOUT)
 +               return r;
 +            continue;
@@ -319,13 +393,14 @@ index 081f003..be9c50e 100644
  static VkResult
  vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
                           const struct vk_sync_wait *waits,
-@@ -1375,17 +1678,31 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
+@@ -1375,17 +1735,42 @@ vk_darwin_sync_wait_many(struct vk_device *_device, uint32_t wait_count,
     if (wait_flags & VK_SYNC_WAIT_PENDING)
        return VK_SUCCESS;
  
 -   if (wait_flags & VK_SYNC_WAIT_ANY) {
 -      /* Poll every sync in turn until one is done or the deadline passes. */
 +   if ((wait_flags & VK_SYNC_WAIT_ANY) && wait_count > 1) {
++      struct darwin_retire_state *retire = (struct darwin_retire_state *)device->darwin_retire;
        for (;;) {
 +         bool all_fences = true;
 +         uint32_t min_fence = 0;
@@ -339,6 +414,10 @@ index 081f003..be9c50e 100644
 +            if (st == DARWIN_SYNC_SIGNALED)
                 return VK_SUCCESS;
 +            if (st == DARWIN_SYNC_FENCE) {
++               if (darwin_fence_already_retired(device, retire, s->fence)) {
++                  p_atomic_set(&s->state, DARWIN_SYNC_SIGNALED);
++                  return VK_SUCCESS;
++               }
 +               if (!have_min || (int32_t)(s->fence - min_fence) < 0) {
 +                  min_fence = s->fence;
 +                  have_min = true;
@@ -348,10 +427,16 @@ index 081f003..be9c50e 100644
 +            }
           }
 -         if (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns)
-+         if (all_fences && have_min)
-+            return dw_wait_fence_locked_free(device, min_fence, abs_timeout_ns);
-+         if (have_min && dw_wait_fence_locked_free(device, min_fence, 0) == VK_SUCCESS)
++         if (all_fences && have_min) {
++            VkResult r = dw_wait_fence_locked_free(device, min_fence, abs_timeout_ns);
++            if (r == VK_SUCCESS)
++               darwin_note_retired_fence(retire, min_fence);
++            return r;
++         }
++         if (have_min && dw_wait_fence_locked_free(device, min_fence, 0) == VK_SUCCESS) {
++            darwin_note_retired_fence(retire, min_fence);
 +            return VK_SUCCESS;
++         }
 +         if (abs_timeout_ns == 0 ||
 +             (abs_timeout_ns != UINT64_MAX && os_time_get_nano() >= abs_timeout_ns))
              return VK_TIMEOUT;
