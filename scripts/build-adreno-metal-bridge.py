@@ -37,6 +37,9 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     # Size client pools, staging/parameter rings and set-1 descriptor arrays for memory-constrained clients, and expose a
     # handler-independent GPU wait for cross-process presentsWithTransaction synchronization.
     'runtime-compact-client-pools-and-gpu-wait.patch',
+    # Track heap placements touched before makeAliasable/automatic-heap reuse creates an overlapping alias later in the same
+    # command buffer so MPSImageGaussianBlur multi-pass pyramids emit in-place UNDEFINED layout transitions (CCU flushes).
+    'runtime-lazy-heap-alias-marks.patch',
 ]]
 
 
