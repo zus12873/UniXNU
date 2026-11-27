@@ -67,3 +67,4 @@ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
 ../xnu-12377/iokit-dt-property-miss-report.patch
 ../xnu-12377/iokit-fairplay-uc-call-report.patch
 ../xnu-12377/macos-music-bridge-inject.patch
+../xnu-12377/macos-jetsam-swap-policy.patch

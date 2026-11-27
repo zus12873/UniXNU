@@ -1,0 +1,227 @@
+Allow macOS on CONFIG_JETSAM to swap compressed segments instead of preemptive jetsam kills.
+
+This kernel runs macOS (XNU_TARGET_OS_OSX) on the embedded bcm2837 configuration (CONFIG_JETSAM,
+small kernel VA without ARM_LARGE_MEMORY). Three interactions between CONFIG_JETSAM and the macOS
+swapper prevented compressed segments from reaching /System/Volumes/VM/swapfile* under real desktop
+workloads:
+- VM_CHECK_MEMORYSTATUS reported only external + free pages (E + F) instead of Apple's macOS
+  AVAILABLE_NON_COMPRESSED_MEMORY (I + E + F), so jetsam killed processes as soon as file cache
+  shrank while GiBs of compressible anonymous memory remained.
+- compressor_needs_to_swap() cleared should_swap = false and woke jetsam whenever
+  vm_compressor_low_on_space() became true, and c_compress_page() / memstat_evaluate_health_conditions()
+  treated the 98% in-core nearing-limit threshold as a fatal compressor space shortage even while
+  general swap was active with backing space available.
+- On the small kernel VA layout where vm_compression_limit caps the in-core compressor pool below
+  60% of AVAILABLE_MEMORY, vm_compressor_swapout_conditions_met() (re-checked by
+  c_do_major_compactions() on arm64) never passed, so major compaction placed segments on
+  C_ON_MAJORCOMPACT_Q instead of calling c_seg_swapout_enqueue().
+
+On XNU_TARGET_OS_OSX: align VM_CHECK_MEMORYSTATUS to AVAILABLE_NON_COMPRESSED_MEMORY; trigger
+swapout once the in-core compressor pool reaches 85% of its configured page/segment cap (or
+vm_compressor_low_on_space()); keep should_swap = true while general swap is active and not low;
+and retain full jetsam kills for critical page shortage, 100% compressor exhaustion, swap
+exhaustion, and zone map / pageout starvation. iPadOS (!XNU_TARGET_OS_OSX) is unchanged.
+diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_policy.c
+index 2811a74..393a445 100644
+--- a/bsd/kern/kern_memorystatus_policy.c
++++ b/bsd/kern/kern_memorystatus_policy.c
+@@ -38,6 +38,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/kdebug.h>
+ #include <sys/kern_memorystatus.h>
++#include <vm/vm_pageout.h>
+ #include <vm/vm_protos.h>
+ #include <vm/vm_compressor_xnu.h>
+ 
+@@ -77,8 +78,19 @@ static void
+ memstat_evaluate_health_conditions(memorystatus_system_health_t status)
+ {
+ 	memset(status, 0, sizeof(memorystatus_system_health_t));
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++	/*
++	 * On macOS with general swap active, nearing the in-core compressor cap
++	 * drives swapout rather than an immediate jetsam kill unless swap itself
++	 * is unavailable or low. Compressor exhaustion (100%) still kills.
++	 */
++	status->msh_compressor_low_on_space =
++	    (vm_compressor_low_on_space() && (!VM_CONFIG_SWAP_IS_ACTIVE || vm_swap_low_on_space())) ||
++	    os_atomic_load(&memorystatus_compressor_space_shortage, relaxed);
++#else /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 	status->msh_compressor_low_on_space = vm_compressor_low_on_space() ||
+ 	    os_atomic_load(&memorystatus_compressor_space_shortage, relaxed);
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 	status->msh_compressor_exhausted = vm_compressor_out_of_space();
+ 	status->msh_swap_low_on_space = vm_swap_low_on_space();
+ 	status->msh_swap_exhausted = vm_swap_out_of_space();
+@@ -128,6 +140,9 @@ memstat_is_system_healthy(const memorystatus_system_health_t status)
+ 	       status->msh_compressor_is_thrashing ||
+ 	       status->msh_compressor_exhausted ||
+ 	       status->msh_compressor_low_on_space ||
++#if XNU_TARGET_OS_OSX
++	       status->msh_swap_exhausted ||
++#endif /* XNU_TARGET_OS_OSX */
+ 	       status->msh_filecache_is_thrashing ||
+ 	       status->msh_zone_map_is_exhausted ||
+ 	       status->msh_pageout_starved);
+@@ -285,6 +300,10 @@ memorystatus_pick_kill_cause(const memorystatus_system_health_t status)
+ 		return kMemorystatusKilledVMPageShortage;
+ 	} else if (status->msh_compressor_exhausted) {
+ 		return kMemorystatusKilledVMCompressorSpaceShortage;
++#if XNU_TARGET_OS_OSX
++	} else if (status->msh_swap_exhausted) {
++		return kMemorystatusKilledLowSwap;
++#endif /* XNU_TARGET_OS_OSX */
+ 	} else if (status->msh_compressor_is_thrashing) {
+ 		return kMemorystatusKilledVMCompressorThrashing;
+ 	} else if (status->msh_filecache_is_thrashing) {
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 729ee54..dfc0491 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -2833,6 +2833,38 @@ vm_compressor_swapout_is_ripe()
+ 	return is_ripe;
+ }
+ 
++#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++static bool
++vm_compressor_incore_pool_high(void)
++{
++	uint64_t incore_segs;
++	uint32_t seg_limit;
++
++	if (c_segment_pages_compressed_limit > 0 &&
++	    vm_compressor_pages_compressed() >= ((uint64_t)c_segment_pages_compressed_limit * 85ULL) / 100ULL) {
++		return true;
++	}
++#if CONFIG_FREEZE
++	if (freezer_incore_cseg_acct) {
++		if (os_sub_overflow(c_segment_count, c_swappedout_count, &incore_segs)) {
++			incore_segs = 0;
++		}
++		if (os_sub_overflow(incore_segs, c_swappedout_sparse_count, &incore_segs)) {
++			incore_segs = 0;
++		}
++		seg_limit = c_segments_incore_limit;
++	} else {
++		incore_segs = os_atomic_load(&c_segment_count, relaxed);
++		seg_limit = c_segments_limit;
++	}
++#else /* CONFIG_FREEZE */
++	incore_segs = c_segment_count;
++	seg_limit = c_segments_limit;
++#endif /* CONFIG_FREEZE */
++	return seg_limit > 0 && incore_segs >= ((uint64_t)seg_limit * 85ULL) / 100ULL;
++}
++#endif /* XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++
+ bool
+ vm_compressor_swapout_conditions_met(void)
+ {
+@@ -2841,6 +2873,16 @@ vm_compressor_swapout_conditions_met(void)
+ 		should_swap = true;
+ 		vmcs_stats.compressor_swap_threshold_exceeded++;
+ 	}
++#if XNU_TARGET_OS_OSX
++	if (vm_compressor_low_on_space()
++#if defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++	    || vm_compressor_incore_pool_high()
++#endif /* defined(__arm64__) && !defined(ARM_LARGE_MEMORY) */
++	    ) {
++		should_swap = true;
++		vmcs_stats.compressor_swap_threshold_exceeded++;
++	}
++#endif /* XNU_TARGET_OS_OSX */
+ 	if (VM_PAGE_Q_THROTTLED(&vm_pageout_queue_external) && vm_page_anonymous_count < (vm_page_inactive_count / 20)) {
+ 		should_swap = true;
+ 		vmcs_stats.external_q_throttled++;
+@@ -2897,6 +2939,35 @@ compressor_needs_to_swap()
+ check_if_low_space:
+ 
+ #if CONFIG_JETSAM
++#if XNU_TARGET_OS_OSX
++	/*
++	 * macOS on the embedded jetsam configuration: when general swap is active
++	 * and has backing space, nearing the in-core compressor limit must swap
++	 * segments out rather than clearing should_swap and waking jetsam. Only
++	 * fall back to jetsam when swap is unavailable or running low on space.
++	 */
++	if (vm_compressor_low_on_space()) {
++		if (VM_CONFIG_SWAP_IS_ACTIVE && !vm_swap_low_on_space()) {
++			should_swap = true;
++		} else {
++			if (vm_compressor_thrashing_detected == FALSE) {
++				vm_compressor_thrashing_detected = TRUE;
++				compressor_thrashing_induced_jetsam++;
++				memorystatus_thread_wake();
++			}
++			should_swap = false;
++			if (vm_swap_low_on_space()) {
++				memorystatus_respond_to_swap_exhaustion();
++			}
++		}
++	} else if (should_swap && vm_swap_low_on_space()) {
++		memorystatus_respond_to_swap_exhaustion();
++		if (vm_swap_out_of_space()) {
++			should_swap = false;
++		}
++	}
++	(void)compressor_is_thrashing;
++#else /* XNU_TARGET_OS_OSX */
+ 	if (compressor_is_thrashing || vm_compressor_low_on_space()) {
+ 		if (vm_compressor_thrashing_detected == FALSE) {
+ 			vm_compressor_thrashing_detected = TRUE;
+@@ -2927,6 +2998,7 @@ check_if_low_space:
+ 			memorystatus_respond_to_swap_exhaustion();
+ 		}
+ 	}
++#endif /* XNU_TARGET_OS_OSX */
+ #else /* CONFIG_JETSAM */
+ 	if (should_swap && vm_swap_low_on_space()) {
+ 		memorystatus_respond_to_swap_exhaustion();
+@@ -5442,7 +5514,15 @@ sv_compression:
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+ 	if (nearing_limits) {
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++		if (VM_CONFIG_SWAP_IS_ACTIVE && !vm_swap_low_on_space()) {
++			vm_consider_waking_compactor_swapper();
++		} else {
++			memorystatus_respond_to_compressor_exhaustion();
++		}
++#else /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 		memorystatus_respond_to_compressor_exhaustion();
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
+ 	}
+ 
+ 	KERNEL_DEBUG(0xe0400000 | DBG_FUNC_END, *current_chead, c_size, c_segment_input_bytes, c_segment_compressed_bytes, 0);
+diff --git a/osfmk/vm/vm_page.h b/osfmk/vm/vm_page.h
+index 08f5e0c..6d4cacd 100644
+--- a/osfmk/vm/vm_page.h
++++ b/osfmk/vm/vm_page.h
+@@ -1705,7 +1705,7 @@ extern void vm_pressure_response(void);
+ #define AVAILABLE_NON_COMPRESSED_MEMORY         (vm_page_active_count + vm_page_inactive_count + vm_page_free_count + vm_page_speculative_count)
+ #define AVAILABLE_MEMORY                        (AVAILABLE_NON_COMPRESSED_MEMORY + VM_PAGE_COMPRESSOR_COUNT)
+ 
+-#if CONFIG_JETSAM
++#if CONFIG_JETSAM && !XNU_TARGET_OS_OSX
+ 
+ #define VM_CHECK_MEMORYSTATUS \
+ 	memorystatus_update_available_page_count( \
+@@ -1715,7 +1715,7 @@ extern void vm_pressure_response(void);
+ 	        (VM_DYNAMIC_PAGING_ENABLED() ? 0 : (uint32_t)counter_load(&vm_page_purgeable_count)) \
+ 	        )
+ 
+-#else /* CONFIG_JETSAM */
++#else /* CONFIG_JETSAM && !XNU_TARGET_OS_OSX */
+ 
+ #if !XNU_TARGET_OS_OSX
+ 
+@@ -1727,7 +1727,7 @@ extern void vm_pressure_response(void);
+ 
+ #endif /* !XNU_TARGET_OS_OSX */
+ 
+-#endif /* CONFIG_JETSAM */
++#endif /* CONFIG_JETSAM && !XNU_TARGET_OS_OSX */
+ 
+ #define vm_page_queue_lock (vm_page_locks.vm_page_queue_lock2)
+ #define vm_page_queue_free_lock (vm_page_locks.vm_page_queue_free_lock2)
