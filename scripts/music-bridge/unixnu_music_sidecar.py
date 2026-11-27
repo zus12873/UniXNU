@@ -1155,6 +1155,10 @@ class SidecarController:
     def _handle_command(self, cmd: dict) -> None:
         self._last_activity = time.monotonic()
         op = cmd.get("cmd")
+        if op in ("play", "pause", "stop"):
+            self._log(f"cmd {op}")
+        elif op == "seek":
+            self._log(f"cmd seek {float(cmd.get('time', 0.0)):.1f}")
         if op == "warmup":
             self._ensure_chrome(login_window=False)
             return

@@ -735,6 +735,9 @@ class MusicSidecarTests(unittest.TestCase):
         self.assertTrue(cmds and cmds[-1] == "load:1536128950@30.0:playing", cmds)
         self.assertNotIn("play", cmds)
         self.assertIn("replay", _log_text(state_dir))
+        # Every transport command is logged, so a lost play shows up in sidecar.log.
+        for line in ("cmd seek 30.0", "cmd play"):
+            self.assertIn(line, _log_text(state_dir))
 
     def test_paused_estimate_does_not_advance(self):
         cdp = MockCDPServer()
