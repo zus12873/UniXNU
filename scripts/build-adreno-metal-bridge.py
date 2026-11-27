@@ -34,6 +34,9 @@ if subprocess.check_output(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], text
 PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     # UniXNU/metal2vulkan#1: the argument-buffer index lookup the HDR argument encoder (UniXNU/AdrenoMetal#73) calls.
     'translator-argument-place-lookup.patch',
+    # Size client pools, staging/parameter rings and set-1 descriptor arrays for memory-constrained clients, and expose a
+    # handler-independent GPU wait for cross-process presentsWithTransaction synchronization.
+    'runtime-compact-client-pools-and-gpu-wait.patch',
 ]]
 
 
