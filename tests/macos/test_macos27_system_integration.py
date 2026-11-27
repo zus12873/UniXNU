@@ -116,6 +116,35 @@ class Macos27SystemIntegrationTest(unittest.TestCase):
         self.assertLess(clear, fence)
         self.assertLess(fence, publish)
 
+    def test_fairplay_user_client_call_report_patch(self):
+        series = [
+            line.strip()
+            for line in (PROFILE_DIR / 'patches/xnu/series').read_text().splitlines()
+            if line.strip() and not line.strip().startswith('#')
+        ]
+        entry = '../xnu-12377/iokit-fairplay-uc-call-report.patch'
+        self.assertIn(entry, series)
+        # After the common IOUserClient.cpp patches it was made against, before the device's.
+        self.assertGreater(series.index(entry), series.index('../xnu-12377/iokit-dt-property-miss-report.patch'))
+        text = (PROFILE_DIR / 'patches/xnu-12377/iokit-fairplay-uc-call-report.patch').read_text()
+        added = '\n'.join(line[1:] for line in text.splitlines() if line.startswith('+') and not line.startswith('+++'))
+        self.assertIn('+++ b/iokit/Kernel/IOUserClient.cpp', text)
+        # The arrays the board's kern.unixnu_fp_calls reads (FpCallExport.h has the same 40-byte layout).
+        for marker in ('struct unixnu_uc_call unixnu_uc_calls[64];', 'uint32_t unixnu_uc_seq;',
+                       'uint32_t unixnu_uc_other_selectors;', 'uint32_t unixnu_uc_sel_calls[64];',
+                       'uint32_t unixnu_uc_sel_failures[64];', 'int32_t unixnu_uc_sel_last_failure[64];',
+                       'static_assert(sizeof(struct unixnu_uc_call) == 40',
+                       'static const char prefix[] = "com_apple_driver_FairPlayIOKit";'):
+            self.assertIn(marker, added)
+        # Noted after the method returned and the IPC lock was left, for every path into callExternalMethod.
+        self.assertIn(' \tipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : '
+                      'kIPCLockNone);\n+\tunixnu_note_uc_call(this, selector, args, ret);\n \n \treturn ret;', text)
+        clear, fence, publish = (added.index('os_atomic_store(&slot->seq, 0u, relaxed);'),
+                                 added.index('os_atomic_thread_fence(release);'),
+                                 added.index('os_atomic_store(&slot->seq, seq, release);'))
+        self.assertLess(clear, fence)
+        self.assertLess(fence, publish)
+
     def test_apple_key_store_state_catalog_and_submodule_alignment(self):
         catalog = tomllib.loads((ROOT / 'components.toml').read_text())
         by_id = {c['id']: c for c in catalog['component']}
