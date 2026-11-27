@@ -20,6 +20,8 @@
 #include <netinet/in.h>
 #include <os/lock.h>
 #include <os/log.h>
+#include <pthread.h>
+#include <pwd.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -82,10 +84,14 @@ double g_lastLoadSentMono = 0.0;
 double g_playMismatchSinceMono = 0.0;
 double g_lastPlayStateResendMono = 0.0;
 double g_lastSidecarSpawnMono = 0.0;
+bool g_lastSidecarSpawnActive = false;
 pid_t g_spawnedSidecarPid = 0;
 // Set once AppKit posts NSApplicationDidFinishLaunchingNotification, i.e. after Music checked in with
 // LaunchServices and claimed the application serial number (ASN) talagentd reserved for it.
 std::atomic<bool> g_appFinishedLaunching{false};
+std::atomic<bool> g_everConnectedSidecar{false};
+std::atomic<bool> g_terminating{false};
+std::atomic<bool> g_terminationStopSent{false};
 __unsafe_unretained dispatch_queue_t g_ipcQueue = nil;
 __unsafe_unretained dispatch_queue_t g_pollQueue = nil;
 __unsafe_unretained dispatch_source_t g_pollTimer = nil;
@@ -104,10 +110,23 @@ WeakState &weakStateLocked() {
 // (time_sampled_at), so its playhead is extrapolated by the sample's age. Realigning means seeking Music's silent
 // player, and on hardware that seek stalls the player for ~0.55 s (rate 0 until SeekDidComplete, then the rate is
 // restored) and makes the lyrics view jump. With a tolerance near that stall every realignment caused the next
-// one, about every 1.25 s, so the lyrics kept bouncing between lines. Realign only beyond kClockResyncThreshold,
-// let the seek settle for kClockResyncGrace, and seek ahead by a lead learned from how far the last seek fell short.
-constexpr double kClockResyncThreshold = 1.0;
+// one, about every 1.25 s, so the lyrics kept bouncing between lines.
+//
+// Two mechanisms prevent both startup lag (~0.85 s while Chrome starts mk.play()) and bounce loops:
+//   1. One-shot post-play alignment (postPlaySyncPending): armed on play start, resume, seek, or Chrome
+//      entering playing on the active track. After kClockPostPlaySettle (0.8 s) of continuous playback, one
+//      alignment fires if |residual| > kClockPostPlayThreshold (0.18 s), then clears postPlaySyncPending.
+//   2. Steady-state alignment: tightened to kClockResyncThreshold (0.45 s; errors in 0.45..1.0 s must persist
+//      for kClockResyncPersistSeconds so +/-0.5 s whole-second rounding never triggers false seeks) with a
+//      kClockResyncCooldown (6.0 s) cooldown between fresh realignments while keeping kClockResyncGrace (2.0 s)
+//      for the single optional follow-up refinement after learning the device's seek lead.
+constexpr double kClockResyncThreshold = 0.45;
+constexpr double kClockResyncImmediateThreshold = 1.0;
+constexpr double kClockResyncPersistSeconds = 0.65;
 constexpr double kClockResyncGrace = 2.0;
+constexpr double kClockResyncCooldown = 6.0;
+constexpr double kClockPostPlayThreshold = 0.18;
+constexpr double kClockPostPlaySettle = 0.8;
 constexpr double kMaxSampleAge = 1.5;
 constexpr double kSeekLeadInitial = 0.5;
 constexpr double kSeekLeadMax = 1.2;
@@ -115,6 +134,13 @@ constexpr double kSeekLeadMax = 1.2;
 // the clocks this far apart (e.g. a 1.2 s stall under load against the initial 0.5 s lead). Never more than one,
 // so a wrong lead cannot restart the loop.
 constexpr double kClockFollowUpThreshold = 0.3;
+// Buffering / cold-start playhead pinning: keep the silent WAV near targetStart via seekToTime: (NEVER
+// [AVPlayer setRate:0], which trips MPCPlaybackEngine's FSM back to PausedState) until Chrome starts playing
+// this track, bounded by kBufferHoldMaxSeconds so UI never freezes forever on error.
+constexpr double kBufferHoldThreshold = 0.6;
+constexpr double kBufferHoldMinInterval = 0.8;
+constexpr double kBufferHoldSettleDelay = 0.5;
+constexpr double kBufferHoldMaxSeconds = 20.0;
 // A load the sidecar lost (relaunched Chrome, failed setQueue) is requested again at most this often.
 constexpr double kLoadResendInterval = 10.0;
 // Music plays but the sidecar's page is paused on the same track (or the reverse) for this long: a play or pause
@@ -126,14 +152,40 @@ struct ClockSyncState {
     double lead = kSeekLeadInitial;
     bool leadCheckPending = false;
     bool followUpAllowed = false;
+    bool postPlaySyncPending = false;
     double graceUntil = 0.0;
+    double cooldownUntil = 0.0;
+    double playingSince = -1.0;
+    double driftSince = -1.0;
+    int driftSign = 0;
+};
+
+struct BufferHoldState {
+    bool active = false;
+    double targetStart = 0.0;
+    double sinceMono = 0.0;
+    double lastPinMono = -1.0;
 };
 
 // One look at the clocks. Returns true with *target when the silent player should be sought there; updates the
-// grace period and, on the first look after a realignment, the learned seek lead.
+// grace period, steady-state cooldown, one-shot post-play sync state, and learned seek lead.
 bool clockSyncStep(ClockSyncState &st, double localTime, double chromeTime, double sampleAgeSec, bool chromePlaying,
                    bool idMatch, double nowMono, double *target) {
-    if (!chromePlaying || !idMatch || nowMono < st.graceUntil) {
+    if (!chromePlaying || !idMatch) {
+        st.postPlaySyncPending = true;
+        st.playingSince = -1.0;
+        st.leadCheckPending = false;
+        st.followUpAllowed = false;
+        st.driftSince = -1.0;
+        st.driftSign = 0;
+        return false;
+    }
+    if (st.playingSince < 0.0) {
+        st.playingSince = nowMono;
+    }
+    if (nowMono < st.graceUntil) {
+        st.driftSince = -1.0;
+        st.driftSign = 0;
         return false;
     }
     if (!isfinite(localTime) || !isfinite(chromeTime) || chromeTime < 0.0 || !isfinite(sampleAgeSec) ||
@@ -144,20 +196,99 @@ bool clockSyncStep(ClockSyncState &st, double localTime, double chromeTime, doub
     double residual = localTime - expected;
     bool followUp = false;
     if (st.leadCheckPending) {
+        double prevLead = st.lead;
         st.lead = std::min(kSeekLeadMax, std::max(0.0, st.lead - residual));
         st.leadCheckPending = false;
-        followUp = st.followUpAllowed && fabs(residual) > kClockFollowUpThreshold;
+        // Only refine when the freshly learned lead actually moved; if lead is already saturated at
+        // 0 or kSeekLeadMax, repeating a seek 2 s later with the same lead would only thrash.
+        followUp = st.followUpAllowed && fabs(residual) > kClockFollowUpThreshold &&
+                   fabs(st.lead - prevLead) > 0.05;
         st.followUpAllowed = false;
     }
-    if (!followUp && fabs(residual) <= kClockResyncThreshold) {
+    bool postPlaySync = false;
+    if (!followUp && st.postPlaySyncPending) {
+        if ((nowMono - st.playingSince) < kClockPostPlaySettle) {
+            st.driftSince = -1.0;
+            st.driftSign = 0;
+            return false;
+        }
+        st.postPlaySyncPending = false;
+        if (fabs(residual) > kClockPostPlayThreshold) {
+            postPlaySync = true;
+        }
+    }
+    bool steadySync = false;
+    if (!followUp && !postPlaySync) {
+        if (nowMono < st.cooldownUntil) {
+            st.driftSince = -1.0;
+            st.driftSign = 0;
+            return false;
+        }
+        double absRes = fabs(residual);
+        if (absRes <= kClockResyncThreshold) {
+            st.driftSince = -1.0;
+            st.driftSign = 0;
+            return false;
+        }
+        int sign = (residual > 0.0) ? 1 : -1;
+        if (absRes > kClockResyncImmediateThreshold) {
+            steadySync = true;
+        } else {
+            if (st.driftSign != sign || st.driftSince < 0.0) {
+                st.driftSign = sign;
+                st.driftSince = nowMono;
+                return false;
+            }
+            if ((nowMono - st.driftSince) < kClockResyncPersistSeconds) {
+                return false;
+            }
+            steadySync = true;
+        }
+    }
+    if (!followUp && !postPlaySync && !steadySync) {
         return false;
     }
+    st.postPlaySyncPending = false;
     if (!followUp) {
-        st.followUpAllowed = true;  // a fresh realignment may be refined once
+        st.followUpAllowed = true;  // a fresh realignment may be refined once after grace
+        st.cooldownUntil = nowMono + kClockResyncCooldown;
+    } else {
+        st.cooldownUntil = std::max(st.cooldownUntil, nowMono + kClockResyncCooldown);
     }
+    st.driftSince = -1.0;
+    st.driftSign = 0;
     *target = expected + st.lead;
     st.graceUntil = nowMono + kClockResyncGrace;
     st.leadCheckPending = true;
+    return true;
+}
+
+// Decide whether to pin the silent player back to targetStart while waiting for Chrome to start playing
+// the active bridged track (cold start, DRM/MusicKit loading, or track switch).
+bool bufferHoldStep(BufferHoldState &st, bool wantPlaying, bool chromePlayingThisTrack, bool trackEnded,
+                    double localTime, double nowMono, double *pinTarget) {
+    if (!st.active) {
+        return false;
+    }
+    if (!wantPlaying || chromePlayingThisTrack || trackEnded) {
+        st.active = false;
+        return false;
+    }
+    if ((nowMono - st.sinceMono) >= kBufferHoldMaxSeconds) {
+        st.active = false;
+        return false;
+    }
+    if ((nowMono - st.sinceMono) < kBufferHoldSettleDelay) {
+        return false;
+    }
+    if (st.lastPinMono >= 0.0 && (nowMono - st.lastPinMono) < kBufferHoldMinInterval) {
+        return false;
+    }
+    if (!isfinite(localTime) || localTime <= st.targetStart + kBufferHoldThreshold) {
+        return false;
+    }
+    st.lastPinMono = nowMono;
+    *pinTarget = st.targetStart;
     return true;
 }
 
@@ -185,6 +316,48 @@ ClockSyncState &clockSyncLocked() {
     return *s;
 }
 
+// Guarded by g_lock.
+BufferHoldState &bufferHoldLocked() {
+    static BufferHoldState *s = new BufferHoldState();
+    return *s;
+}
+
+void armPlaybackSyncLocked(ClockSyncState &cs, BufferHoldState &bh, double targetStart, double nowMono,
+                           bool wantPlay, bool resetHoldTimer) {
+    cs.leadCheckPending = false;
+    cs.followUpAllowed = false;
+    cs.playingSince = -1.0;
+    cs.driftSince = -1.0;
+    cs.driftSign = 0;
+    if (wantPlay) {
+        cs.postPlaySyncPending = true;
+        cs.cooldownUntil = 0.0;
+        if (resetHoldTimer) {
+            bh.active = true;
+            bh.targetStart = targetStart;
+            bh.sinceMono = nowMono;
+            bh.lastPinMono = -1.0;
+        }
+    } else {
+        cs.postPlaySyncPending = false;
+        bh.active = false;
+        bh.sinceMono = 0.0;
+        bh.lastPinMono = -1.0;
+    }
+}
+
+void clearPlaybackSyncLocked(ClockSyncState &cs, BufferHoldState &bh) {
+    cs.leadCheckPending = false;
+    cs.followUpAllowed = false;
+    cs.postPlaySyncPending = false;
+    cs.playingSince = -1.0;
+    cs.driftSince = -1.0;
+    cs.driftSign = 0;
+    bh.active = false;
+    bh.sinceMono = 0.0;
+    bh.lastPinMono = -1.0;
+}
+
 os_log_t bridgeLog() {
     static os_log_t log = os_log_create("org.unixnu.music-bridge", "sync");
     return log;
@@ -205,20 +378,52 @@ double monotonicSeconds() {
     return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
 
-NSString *sidecarStateDir() {
+std::string sidecarStateDirStd() {
     const char *env = getenv("UNIXNU_MUSIC_SIDECAR_DIR");
     if (env && env[0] != '\0') {
-        return [NSString stringWithUTF8String:env];
+        return std::string(env);
     }
-    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/UniXNUMusicSidecar"];
+    const char *home = getenv("HOME");
+    if (!home || home[0] == '\0') {
+        struct passwd *pw = getpwuid(getuid());
+        if (pw && pw->pw_dir && pw->pw_dir[0] != '\0') {
+            home = pw->pw_dir;
+        }
+    }
+    if (!home || home[0] == '\0') {
+        return "";
+    }
+    return std::string(home) + "/Library/Application Support/UniXNUMusicSidecar";
 }
 
-bool readTrimmedFile(NSString *path, std::string &out) {
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data || data.length == 0 || data.length > 4096) {
+bool readTrimmedFilePath(const std::string &path, std::string &out) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
         return false;
     }
-    std::string s(static_cast<const char *>(data.bytes), data.length);
+    char buf[4097];
+    ssize_t total = 0;
+    while (total < 4096) {
+        ssize_t n = read(fd, buf + total, static_cast<size_t>(4096 - total));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += n;
+    }
+    char extra = 0;
+    bool tooLarge = (total == 4096 && read(fd, &extra, 1) > 0);
+    close(fd);
+    if (total <= 0 || tooLarge) {
+        return false;
+    }
+    std::string s(buf, static_cast<size_t>(total));
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
         s.pop_back();
     }
@@ -320,14 +525,14 @@ bool kickstartSidecarAgent(const ScrubbedEnv &env) {
     return w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-void maybeSpawnSidecar() {
+bool maybeSpawnSidecar() {
     double now = monotonicSeconds();
     pid_t prevPid = 0;
     {
         UnfairLockGuard guard(g_lock);
         prevPid = g_spawnedSidecarPid;
-        if (now - g_lastSidecarSpawnMono < 5.0) {
-            return;
+        if (g_lastSidecarSpawnMono > 0.0 && (now - g_lastSidecarSpawnMono) < 5.0) {
+            return g_lastSidecarSpawnActive;
         }
     }
     if (prevPid > 0) {
@@ -343,24 +548,26 @@ void maybeSpawnSidecar() {
     if (kickstartSidecarAgent(env)) {
         UnfairLockGuard guard(g_lock);
         g_lastSidecarSpawnMono = now;
-        return;
+        g_lastSidecarSpawnActive = true;
+        return true;
     }
     // A direct child stays in Music's launchd job: only start one after Music has checked in with
     // LaunchServices, otherwise the child's Chrome can claim Music's pending ASN and talagentd leaves
     // the restored window placeholder on screen.
     if (!g_appFinishedLaunching.load(std::memory_order_acquire)) {
-        return;
+        return false;
     }
     {
         UnfairLockGuard guard(g_lock);
         g_lastSidecarSpawnMono = now;
+        g_lastSidecarSpawnActive = false;
     }
     const char *script = getenv("UNIXNU_MUSIC_SIDECAR_SCRIPT");
     if (!script || script[0] == '\0') {
         script = "/private/var/ngpu/bin/unixnu-music-sidecar";
     }
     if (access(script, R_OK) != 0) {
-        return;
+        return false;
     }
     // Never invoke /usr/bin/python3 (libxcselect stub), which pops up an interactive
     // Command Line Developer Tools prompt when CLT is absent.
@@ -378,27 +585,60 @@ void maybeSpawnSidecar() {
         }
     }
     if (!python) {
-        return;
+        return false;
     }
     char *argv[] = {const_cast<char *>(python), const_cast<char *>(script), nullptr};
     pid_t pid = spawnQuiet(python, argv, env.ptrs.data());
     if (pid > 0) {
         UnfairLockGuard guard(g_lock);
         g_spawnedSidecarPid = pid;
+        g_lastSidecarSpawnActive = true;
+        return true;
     }
+    return false;
 }
 
+constexpr int kCommandMaxAttempts = 8;
+constexpr int kColdStartMaxAttempts = 32;  // 32 * 250ms = 8.0s for Python cold-start under post-boot load
+constexpr useconds_t kRetrySleepUsec = 250000;
+constexpr int kPollTimeoutMs = 250;
+constexpr int kCommandTimeoutMs = 1500;
+constexpr int kTerminateStopTimeoutMs = 300;
+
+struct LoopbackOptions {
+    bool allowSpawn = true;
+    int maxAttempts = kCommandMaxAttempts;
+    int coldStartMaxAttempts = kColdStartMaxAttempts;
+    int timeoutMs = kCommandTimeoutMs;
+    bool abortOnTerminate = true;
+};
+
 bool sendHttpLoopback(const char *method, const char *path, const std::string &body, std::string &responseOut,
-                      bool isPoll = false) {
-    NSString *dir = sidecarStateDir();
+                      LoopbackOptions opts = {}) {
+    // Defense in depth: never sleep or spawn a helper on the UI main thread.
+    if (pthread_main_np() != 0) {
+        opts.allowSpawn = false;
+        opts.maxAttempts = 1;
+        opts.coldStartMaxAttempts = 1;
+        opts.timeoutMs = std::min(opts.timeoutMs, kTerminateStopTimeoutMs);
+    }
+    std::string dir = sidecarStateDirStd();
+    if (dir.empty()) {
+        return false;
+    }
     std::string token;
-    // A freshly (kick)started sidecar needs a moment to bind and publish ipc.port / ipc.token, so a
-    // command retries for up to ~2 s after one start request; the state poll never waits or starts.
-    const int maxAttempts = isPoll ? 1 : 8;
+    int attemptLimit = std::max(1, opts.maxAttempts);
     bool startRequested = false;
-    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+    int authRetries = 0;
+    for (int attempt = 0; attempt < attemptLimit; ++attempt) {
+        if (opts.abortOnTerminate && g_terminating.load(std::memory_order_acquire)) {
+            return false;
+        }
         if (attempt > 0) {
-            usleep(250000);
+            usleep(kRetrySleepUsec);
+            if (opts.abortOnTerminate && g_terminating.load(std::memory_order_acquire)) {
+                return false;
+            }
         }
         int port = 29741;
         std::string portStr;
@@ -407,19 +647,22 @@ bool sendHttpLoopback(const char *method, const char *path, const std::string &b
             if (parsed > 0 && parsed < 65536) {
                 port = parsed;
             }
-        } else if (readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.port"], portStr)) {
+        } else if (readTrimmedFilePath(dir + "/ipc.port", portStr)) {
             int parsed = atoi(portStr.c_str());
             if (parsed > 0 && parsed < 65536) {
                 port = parsed;
             }
         }
-        if (!readTrimmedFile([dir stringByAppendingPathComponent:@"ipc.token"], token)) {
-            if (isPoll) {
+        if (!readTrimmedFilePath(dir + "/ipc.token", token)) {
+            if (!opts.allowSpawn) {
                 return false;
             }
             if (!startRequested) {
                 startRequested = true;
-                maybeSpawnSidecar();
+                bool spawned = maybeSpawnSidecar();
+                if (spawned || !g_everConnectedSidecar.load(std::memory_order_acquire)) {
+                    attemptLimit = std::max(attemptLimit, opts.coldStartMaxAttempts);
+                }
             }
             continue;
         }
@@ -430,8 +673,8 @@ bool sendHttpLoopback(const char *method, const char *path, const std::string &b
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
         struct timeval tv {};
-        tv.tv_sec = isPoll ? 0 : 1;
-        tv.tv_usec = isPoll ? 250000 : 500000;
+        tv.tv_sec = opts.timeoutMs / 1000;
+        tv.tv_usec = (opts.timeoutMs % 1000) * 1000;
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
@@ -443,10 +686,13 @@ bool sendHttpLoopback(const char *method, const char *path, const std::string &b
         if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
             int err = errno;
             close(fd);
-            if (!isPoll && (err == ECONNREFUSED || err == ETIMEDOUT)) {
+            if (opts.allowSpawn && (err == ECONNREFUSED || err == ETIMEDOUT)) {
                 if (!startRequested) {
                     startRequested = true;
-                    maybeSpawnSidecar();
+                    bool spawned = maybeSpawnSidecar();
+                    if (spawned || !g_everConnectedSidecar.load(std::memory_order_acquire)) {
+                        attemptLimit = std::max(attemptLimit, opts.coldStartMaxAttempts);
+                    }
                 }
                 continue;
             }
@@ -491,9 +737,18 @@ bool sendHttpLoopback(const char *method, const char *path, const std::string &b
             return false;
         }
         std::string statusLine = raw.substr(0, raw.find("\r\n"));
+        if (statusLine.find(" 503 ") != std::string::npos && opts.allowSpawn) {
+            continue;
+        }
+        if (statusLine.find(" 403 ") != std::string::npos && opts.allowSpawn && authRetries < 2) {
+            // Sidecar may have just bound the port before publishing its fresh ipc.token.
+            ++authRetries;
+            continue;
+        }
         if (statusLine.find(" 200 ") == std::string::npos) {
             return false;
         }
+        g_everConnectedSidecar.store(true, std::memory_order_release);
         responseOut = raw.substr(sep + 4);
         return true;
     }
@@ -501,19 +756,58 @@ bool sendHttpLoopback(const char *method, const char *path, const std::string &b
 }
 
 void postSidecarCommandAsync(NSDictionary *payload) {
-    if (!g_ipcQueue || !payload) {
+    if (!g_ipcQueue || !payload || g_terminating.load(std::memory_order_acquire)) {
         return;
     }
+    NSMutableDictionary *enriched = [payload mutableCopy];
+    enriched[@"client_pid"] = @(static_cast<long long>(getpid()));
     NSError *err = nil;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:enriched options:0 error:&err];
     if (!json || err) {
         return;
     }
+    NSString *cmdObj = [payload[@"cmd"] isKindOfClass:[NSString class]] ? payload[@"cmd"] : @"";
+    std::string cmdName(cmdObj.UTF8String ? cmdObj.UTF8String : "");
     std::string body(static_cast<const char *>(json.bytes), json.length);
     dispatch_async(g_ipcQueue, ^{
+        if (g_terminating.load(std::memory_order_acquire)) {
+            return;
+        }
         std::string ignored;
-        (void)sendHttpLoopback("POST", "/v1/command", body, ignored);
+        LoopbackOptions opts;
+        bool ok = sendHttpLoopback("POST", "/v1/command", body, ignored, opts);
+        if (!ok && !g_terminating.load(std::memory_order_acquire)) {
+            os_log(bridgeLog(), "sidecar command %{public}s failed", cmdName.c_str());
+        }
     });
+}
+
+// Synchronous short-timeout stop sent on Music.app termination (NSApplicationWillTerminateNotification
+// or atexit fallback). Pure C/POSIX so it is safe inside atexit() without touching ObjC teardown state.
+void sendTerminationStopOnce() {
+    g_terminating.store(true, std::memory_order_release);
+    bool expected = false;
+    if (!g_terminationStopSent.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+    {
+        UnfairLockGuard guard(g_lock);
+        g_activeAdamID = 0;
+        g_hasSentPlayState = false;
+        g_lastSentPlaying = false;
+        g_playMismatchSinceMono = 0.0;
+        clearPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked());
+    }
+    char bodyBuf[96];
+    snprintf(bodyBuf, sizeof(bodyBuf), "{\"cmd\":\"stop\",\"client_pid\":%ld}", static_cast<long>(getpid()));
+    LoopbackOptions opts;
+    opts.allowSpawn = false;
+    opts.maxAttempts = 1;
+    opts.coldStartMaxAttempts = 1;
+    opts.timeoutMs = kTerminateStopTimeoutMs;
+    opts.abortOnTerminate = false;
+    std::string ignored;
+    (void)sendHttpLoopback("POST", "/v1/command", std::string(bodyBuf), ignored, opts);
 }
 
 void pruneSilenceCacheDir(const std::string &dirPath) {
@@ -825,7 +1119,7 @@ void swz_ITMP_createAVPlayerItem(id self, SEL _cmd) {
     }
 }
 
-void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay) {
+void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay, bool isResend = false) {
     if (!pi || adamID <= 0) {
         return;
     }
@@ -836,14 +1130,21 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay) 
     float vol = 1.0f;
     {
         UnfairLockGuard guard(g_lock);
+        double now = monotonicSeconds();
+        bool sameItem = (g_activeAdamID == adamID && weakStateLocked().activePlayerItem == pi);
+        if (isResend && sameItem && bufferHoldLocked().active) {
+            startSec = g_targetStartSec;
+        }
         g_activeAdamID = adamID;
         weakStateLocked().activePlayerItem = pi;
         g_lastSentPlaying = wantPlay;
         g_hasSentPlayState = true;
         g_targetStartSec = startSec;
-        g_seekGraceUntilMono = monotonicSeconds() + 0.9;
-        g_lastLoadSentMono = monotonicSeconds();
-        clockSyncLocked().leadCheckPending = false;  // a new start position, not a realignment to learn from
+        g_seekGraceUntilMono = now + 0.9;
+        g_lastLoadSentMono = now;
+        g_playMismatchSinceMono = 0.0;
+        armPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked(), startSec, now, wantPlay,
+                              /*resetHoldTimer=*/(!isResend || !sameItem));
         vol = g_desiredVolume;
     }
     postSidecarCommandAsync(@{
@@ -867,6 +1168,8 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
                 weakStateLocked().activePlayerItem = nil;
                 g_hasSentPlayState = false;
                 g_lastSentPlaying = false;
+                g_playMismatchSinceMono = 0.0;
+                clearPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked());
                 shouldStop = true;
             }
         }
@@ -878,6 +1181,7 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
     AVPlayerItem *pi = extractPlayerItem(self);
     if (pi) {
         objc_setAssociatedObject(pi, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        double curSec = CMTimeGetSeconds(pi.currentTime);
         bool alreadyActive = false;
         bool wantPlay = false;
         bool needToggle = false;
@@ -888,9 +1192,16 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
             if (g_activeAdamID == adamID && weakStateLocked().activePlayerItem == pi) {
                 alreadyActive = true;
                 if (!g_hasSentPlayState || g_lastSentPlaying != wantPlay) {
+                    double now = monotonicSeconds();
                     g_hasSentPlayState = true;
                     g_lastSentPlaying = wantPlay;
-                    g_seekGraceUntilMono = monotonicSeconds() + 0.5;
+                    g_seekGraceUntilMono = now + 0.5;
+                    g_playMismatchSinceMono = 0.0;
+                    if (wantPlay && isfinite(curSec) && curSec >= 0.0) {
+                        g_targetStartSec = curSec;
+                    }
+                    armPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked(), g_targetStartSec, now, wantPlay,
+                                          wantPlay);
                     needToggle = true;
                 }
             }
@@ -930,6 +1241,8 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
                 weakStateLocked().activePlayerItem = nil;
                 g_hasSentPlayState = false;
                 g_lastSentPlaying = false;
+                g_playMismatchSinceMono = 0.0;
+                clearPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked());
                 shouldStop = true;
             }
         }
@@ -938,6 +1251,7 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
         }
         return;
     }
+    double curSec = CMTimeGetSeconds(cur.currentTime);
     bool needLoad = false;
     bool needToggle = false;
     {
@@ -946,9 +1260,15 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
         if (g_activeAdamID != adamID || weakStateLocked().activePlayerItem != cur) {
             needLoad = true;
         } else if (!g_hasSentPlayState || g_lastSentPlaying != playing) {
+            double now = monotonicSeconds();
             g_hasSentPlayState = true;
             g_lastSentPlaying = playing;
-            g_seekGraceUntilMono = monotonicSeconds() + 0.5;
+            g_seekGraceUntilMono = now + 0.5;
+            g_playMismatchSinceMono = 0.0;
+            if (playing && isfinite(curSec) && curSec >= 0.0) {
+                g_targetStartSec = curSec;
+            }
+            armPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked(), g_targetStartSec, now, playing, playing);
             needToggle = true;
         }
     }
@@ -1030,9 +1350,11 @@ void swz_AVPlayerItem_seek(id self, SEL _cmd, CMTime time, CMTime before, CMTime
         UnfairLockGuard guard(g_lock);
         if (pi == weakStateLocked().activePlayerItem && g_activeAdamID == adamObj.longLongValue) {
             isActive = true;
+            double now = monotonicSeconds();
             g_targetStartSec = sec;
-            g_seekGraceUntilMono = monotonicSeconds() + 0.85;
-            clockSyncLocked().leadCheckPending = false;
+            g_seekGraceUntilMono = now + 0.85;
+            armPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked(), sec, now, g_lastSentPlaying,
+                                  g_lastSentPlaying);
         }
     }
     if (isActive) {
@@ -1041,37 +1363,60 @@ void swz_AVPlayerItem_seek(id self, SEL _cmd, CMTime time, CMTime before, CMTime
 }
 
 void pollSidecarAndSyncClock() {
+    if (g_terminating.load(std::memory_order_acquire)) {
+        return;
+    }
     int64_t activeAdam = 0;
+    bool initialWantPlaying = false;
+    bool initialHoldActive = false;
     {
         UnfairLockGuard guard(g_lock);
         activeAdam = g_activeAdamID;
+        initialWantPlaying = g_lastSentPlaying;
+        initialHoldActive = bufferHoldLocked().active;
     }
     if (activeAdam <= 0) {
         return;
     }
+
+    char statePath[64];
+    snprintf(statePath, sizeof(statePath), "/v1/state?client_pid=%ld", static_cast<long>(getpid()));
+    LoopbackOptions pollOpts;
+    pollOpts.allowSpawn = false;
+    pollOpts.maxAttempts = 1;
+    pollOpts.coldStartMaxAttempts = 1;
+    pollOpts.timeoutMs = kPollTimeoutMs;
+    pollOpts.abortOnTerminate = true;
+
     std::string raw;
-    if (!sendHttpLoopback("GET", "/v1/state", "", raw, true)) {
-        return;
+    bool stateOk = sendHttpLoopback("GET", statePath, "", raw, pollOpts);
+    NSDictionary *st = nil;
+    if (stateOk) {
+        NSData *data = [NSData dataWithBytes:raw.data() length:raw.size()];
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            st = static_cast<NSDictionary *>(parsed);
+        } else {
+            stateOk = false;
+        }
     }
-    NSData *data = [NSData dataWithBytes:raw.data() length:raw.size()];
-    NSDictionary *st = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![st isKindOfClass:[NSDictionary class]]) {
-        return;
-    }
-    BOOL chromeReady = [st[@"chrome_ready"] respondsToSelector:@selector(boolValue)] && [st[@"chrome_ready"] boolValue];
-    BOOL authorized = [st[@"authorized"] respondsToSelector:@selector(boolValue)] && [st[@"authorized"] boolValue];
-    NSString *nowPlayingID = [st[@"now_playing_id"] isKindOfClass:[NSString class]] ? st[@"now_playing_id"] : @"";
-    NSString *playState = [st[@"playback_state"] isKindOfClass:[NSString class]] ? st[@"playback_state"] : @"none";
-    double chromeTime = [st[@"current_time"] respondsToSelector:@selector(doubleValue)] ? [st[@"current_time"] doubleValue] : 0.0;
-    double sampledAt = [st[@"time_sampled_at"] respondsToSelector:@selector(doubleValue)] ? [st[@"time_sampled_at"] doubleValue] : 0.0;
+
+    BOOL chromeReady = stateOk && [st[@"chrome_ready"] respondsToSelector:@selector(boolValue)] && [st[@"chrome_ready"] boolValue];
+    BOOL authorized = stateOk && [st[@"authorized"] respondsToSelector:@selector(boolValue)] && [st[@"authorized"] boolValue];
+    NSString *nowPlayingID = (stateOk && [st[@"now_playing_id"] isKindOfClass:[NSString class]]) ? st[@"now_playing_id"] : @"";
+    NSString *playState = (stateOk && [st[@"playback_state"] isKindOfClass:[NSString class]]) ? st[@"playback_state"] : @"none";
+    double chromeTime = (stateOk && [st[@"current_time"] respondsToSelector:@selector(doubleValue)]) ? [st[@"current_time"] doubleValue] : 0.0;
+    double sampledAt = (stateOk && [st[@"time_sampled_at"] respondsToSelector:@selector(doubleValue)]) ? [st[@"time_sampled_at"] doubleValue] : 0.0;
     NSString *expectedID = [NSString stringWithFormat:@"%lld", static_cast<long long>(activeAdam)];
-    bool idMatch = [nowPlayingID isEqualToString:expectedID];
-    bool sidecarLoading = [playState isEqualToString:@"loading"];
+    bool idMatch = stateOk && [nowPlayingID isEqualToString:expectedID];
+    bool sidecarLoading = stateOk && [playState isEqualToString:@"loading"];
+    bool chromePlaying = stateOk && [playState isEqualToString:@"playing"];
+    bool trackEnded = idMatch && ([playState isEqualToString:@"ended"] || [playState isEqualToString:@"completed"]);
 
     // The sidecar lost the track (Chrome relaunched, the load failed, the sidecar restarted) while Music is
     // playing it: ask again from the current local position. This runs even while Chrome is not ready, since
     // the command itself makes the sidecar start Chrome.
-    {
+    if (stateOk) {
         bool wantPlaying = false;
         double sinceLoad = 0.0;
         {
@@ -1081,6 +1426,9 @@ void pollSidecarAndSyncClock() {
         }
         if (shouldResendLoad(authorized, idMatch, sidecarLoading, wantPlaying, sinceLoad)) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_terminating.load(std::memory_order_acquire)) {
+                    return;
+                }
                 AVPlayerItem *pi = nil;
                 {
                     // Re-check on the main queue: the user may have paused, or an earlier queued block
@@ -1094,20 +1442,17 @@ void pollSidecarAndSyncClock() {
                 }
                 if (pi) {
                     os_log(bridgeLog(), "resend load_play for %lld: sidecar reports another track", (long long)activeAdam);
-                    activateBridgedPlayerItem(pi, activeAdam, true);
+                    activateBridgedPlayerItem(pi, activeAdam, true, /*isResend=*/true);
                 }
             });
             return;
         }
     }
-    if (!chromeReady || !authorized) {
-        return;
-    }
 
     // Music and the page disagree on play/pause for the same track: a play or pause was lost on the way.
-    {
+    if (stateOk && chromeReady && authorized) {
         SidecarPlayState sps = SidecarPlayState::Other;
-        if ([playState isEqualToString:@"playing"]) {
+        if (chromePlaying) {
             sps = SidecarPlayState::Playing;
         } else if ([playState isEqualToString:@"paused"] || [playState isEqualToString:@"stopped"]) {
             sps = SidecarPlayState::Paused;
@@ -1130,6 +1475,9 @@ void pollSidecarAndSyncClock() {
             if (act != PlayStateAction::None) {
                 g_lastPlayStateResendMono = now;
                 g_playMismatchSinceMono = 0.0;
+                if (act == PlayStateAction::Play) {
+                    clockSyncLocked().postPlaySyncPending = true;
+                }
             }
         }
         if (act == PlayStateAction::Play) {
@@ -1141,51 +1489,110 @@ void pollSidecarAndSyncClock() {
         }
     }
 
+    // When Chrome is not ready (or sidecar hasn't responded yet), only dispatch to the main queue if we need
+    // to pin the silent playhead during buffering or notice a mid-song Chrome drop for postPlaySyncPending.
+    if (!stateOk || !chromeReady || !authorized) {
+        bool needMainHold = initialWantPlaying && initialHoldActive;
+        if (!needMainHold) {
+            UnfairLockGuard guard(g_lock);
+            ClockSyncState &cs = clockSyncLocked();
+            if (g_activeAdamID == activeAdam && cs.playingSince >= 0.0) {
+                cs.postPlaySyncPending = true;
+                cs.playingSince = -1.0;
+                cs.leadCheckPending = false;
+                cs.followUpAllowed = false;
+                cs.driftSince = -1.0;
+                cs.driftSign = 0;
+            }
+            return;
+        }
+    }
+
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_terminating.load(std::memory_order_acquire)) {
+            return;
+        }
         AVPlayerItem *pi = nil;
-        double graceUntil = 0.0;
-        double targetStart = 0.0;
         bool wantPlaying = false;
+        bool holdActive = false;
+        double holdTarget = 0.0;
+        double holdSince = 0.0;
         {
             UnfairLockGuard guard(g_lock);
             if (g_activeAdamID != activeAdam) {
                 return;
             }
             pi = weakStateLocked().activePlayerItem;
-            graceUntil = g_seekGraceUntilMono;
-            targetStart = g_targetStartSec;
             wantPlaying = g_lastSentPlaying;
+            const BufferHoldState &bh = bufferHoldLocked();
+            holdActive = bh.active;
+            holdTarget = bh.targetStart;
+            holdSince = bh.sinceMono;
         }
-        double now = monotonicSeconds();
-        if (!pi || !wantPlaying || now < graceUntil) {
+        if (!pi || !wantPlaying) {
             return;
         }
+        double now = monotonicSeconds();
         double localTime = CMTimeGetSeconds(pi.currentTime);
         if (!isfinite(localTime)) {
             return;
         }
-        // Hold lyric clock at targetStart while Chrome is buffering the requested position.
-        bool buffering = (sidecarLoading ||
-                          [playState isEqualToString:@"seeking"] ||
-                          [playState isEqualToString:@"waiting"] ||
-                          [playState isEqualToString:@"stalled"] ||
-                          !idMatch);
-        if (buffering && fabs(chromeTime - targetStart) < 0.25 &&
-            fabs(localTime - targetStart) > 0.35 && fabs(localTime - targetStart) < 2.5) {
+
+        // Hold the silent playhead near targetStart via seekToTime: while Chrome is cold-starting,
+        // loading DRM, or switching tracks (never setRate:0, which flips Music's FSM to PausedState).
+        bool chromePlayingThisTrack =
+            stateOk && chromeReady && authorized && idMatch && chromePlaying &&
+            (!holdActive || fabs(chromeTime - holdTarget) < 5.0 || (now - holdSince) >= 2.0);
+        double pinTarget = 0.0;
+        bool shouldPin = false;
+        {
+            UnfairLockGuard guard(g_lock);
+            if (g_activeAdamID != activeAdam) {
+                return;
+            }
+            shouldPin = bufferHoldStep(bufferHoldLocked(), wantPlaying, chromePlayingThisTrack, trackEnded,
+                                       localTime, now, &pinTarget);
+            if (shouldPin) {
+                // Prevent clockSyncStep from reading mid-stall localTime immediately after a pin seek,
+                // without arming leadCheckPending (pin seeks do not use lead).
+                g_seekGraceUntilMono = std::max(g_seekGraceUntilMono, now + 0.9);
+            }
+        }
+        if (shouldPin) {
+            os_log(bridgeLog(), "hold playhead %.3f -> %.3f while buffering (ready=%d state=%{public}@ idMatch=%d)",
+                   localTime, pinTarget, chromeReady ? 1 : 0, playState, idMatch ? 1 : 0);
             ScopedInternalSeek guard;
-            CMTime holdAt = CMTimeMakeWithSeconds(targetStart, 1000);
+            CMTime holdAt = CMTimeMakeWithSeconds(pinTarget, 1000);
             [pi seekToTime:holdAt toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
             return;
         }
+
+        if (!stateOk || !chromeReady || !authorized) {
+            UnfairLockGuard guard(g_lock);
+            ClockSyncState &cs = clockSyncLocked();
+            if (cs.playingSince >= 0.0) {
+                cs.postPlaySyncPending = true;
+                cs.playingSince = -1.0;
+                cs.leadCheckPending = false;
+                cs.followUpAllowed = false;
+                cs.driftSince = -1.0;
+                cs.driftSign = 0;
+            }
+            return;
+        }
+
         double sampleAge = sampleAgeSeconds(sampledAt, [[NSDate date] timeIntervalSince1970]);
         double target = 0.0;
         double lead = 0.0;
         bool realign = false;
         {
             UnfairLockGuard guard(g_lock);
+            if (g_activeAdamID != activeAdam) {
+                return;
+            }
             ClockSyncState &cs = clockSyncLocked();
             cs.graceUntil = std::max(cs.graceUntil, g_seekGraceUntilMono);
-            realign = clockSyncStep(cs, localTime, chromeTime, sampleAge, [playState isEqualToString:@"playing"], idMatch,
+            realign = clockSyncStep(cs, localTime, chromeTime, sampleAge, chromePlayingThisTrack, idMatch,
                                     now, &target);
             g_seekGraceUntilMono = std::max(g_seekGraceUntilMono, cs.graceUntil);
             lead = cs.lead;
@@ -1198,7 +1605,7 @@ void pollSidecarAndSyncClock() {
             [pi seekToTime:at toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL) {}];
             return;
         }
-        if (([playState isEqualToString:@"ended"] || [playState isEqualToString:@"completed"]) && idMatch) {
+        if (trackEnded) {
             CMTime dur = pi.duration;
             double durSec = CMTimeGetSeconds(dur);
             if (isfinite(durSec) && durSec > 1.0 && localTime > 1.0 && (durSec - localTime) > 0.15) {
@@ -1303,13 +1710,80 @@ void installMusicBridgeHooks() {
                                            postSidecarCommandAsync(@{@"cmd": @"warmup"});
                                        });
                     }];
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:@"NSApplicationWillTerminateNotification"
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        sendTerminationStopOnce();
+                    }];
+        atexit(sendTerminationStopOnce);
     });
 }
 
 } // namespace
 
+struct UniXNUClockSyncStateC {
+    double lead;
+    int flags;  // bit 0: leadCheckPending, bit 1: followUpAllowed, bit 2: postPlaySyncPending
+    double graceUntil;
+    double cooldownUntil;
+    double playingSince;
+    double driftSince;
+    int driftSign;
+};
+
+struct UniXNUBufferHoldStateC {
+    int active;
+    double targetStart;
+    double sinceMono;
+    double lastPinMono;
+};
+
 extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_install_for_testing(void) {
     installMusicBridgeHooks();
+}
+
+extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_clock_sync_init_for_testing(
+    UniXNUClockSyncStateC *state) {
+    if (!state) {
+        return;
+    }
+    state->lead = kSeekLeadInitial;
+    state->flags = 0;
+    state->graceUntil = 0.0;
+    state->cooldownUntil = 0.0;
+    state->playingSince = -1.0;
+    state->driftSince = -1.0;
+    state->driftSign = 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_clock_sync_step_v2_for_testing(
+    UniXNUClockSyncStateC *state, double localTime, double chromeTime, double sampleAgeSec, int chromePlaying,
+    int idMatch, double nowMono, double *target) {
+    if (!state) {
+        return 0;
+    }
+    ClockSyncState st;
+    st.lead = state->lead;
+    st.leadCheckPending = (state->flags & 1) != 0;
+    st.followUpAllowed = (state->flags & 2) != 0;
+    st.postPlaySyncPending = (state->flags & 4) != 0;
+    st.graceUntil = state->graceUntil;
+    st.cooldownUntil = state->cooldownUntil;
+    st.playingSince = state->playingSince;
+    st.driftSince = state->driftSince;
+    st.driftSign = state->driftSign;
+    bool realign = clockSyncStep(st, localTime, chromeTime, sampleAgeSec, chromePlaying != 0, idMatch != 0, nowMono, target);
+    state->lead = st.lead;
+    state->flags = (st.leadCheckPending ? 1 : 0) | (st.followUpAllowed ? 2 : 0) | (st.postPlaySyncPending ? 4 : 0);
+    state->graceUntil = st.graceUntil;
+    state->cooldownUntil = st.cooldownUntil;
+    state->playingSince = st.playingSince;
+    state->driftSince = st.driftSince;
+    state->driftSign = st.driftSign;
+    return realign ? 1 : 0;
 }
 
 extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_clock_sync_step_for_testing(
@@ -1326,6 +1800,26 @@ extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_clock_
     *leadCheckPending = (st.leadCheckPending ? 1 : 0) | (st.followUpAllowed ? 2 : 0);
     *graceUntil = st.graceUntil;
     return realign ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_buffer_hold_step_for_testing(
+    UniXNUBufferHoldStateC *state, int wantPlaying, int chromePlayingThisTrack, int trackEnded, double localTime,
+    double nowMono, double *pinTarget) {
+    if (!state) {
+        return 0;
+    }
+    BufferHoldState st;
+    st.active = state->active != 0;
+    st.targetStart = state->targetStart;
+    st.sinceMono = state->sinceMono;
+    st.lastPinMono = state->lastPinMono;
+    bool shouldPin = bufferHoldStep(st, wantPlaying != 0, chromePlayingThisTrack != 0, trackEnded != 0, localTime,
+                                    nowMono, pinTarget);
+    state->active = st.active ? 1 : 0;
+    state->targetStart = st.targetStart;
+    state->sinceMono = st.sinceMono;
+    state->lastPinMono = st.lastPinMono;
+    return shouldPin ? 1 : 0;
 }
 
 extern "C" __attribute__((visibility("default"))) double unixnu_music_bridge_initial_seek_lead_for_testing(void) {
@@ -1355,8 +1849,9 @@ extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_spawn
     {
         UnfairLockGuard guard(g_lock);
         g_lastSidecarSpawnMono = 0.0;
+        g_lastSidecarSpawnActive = false;
     }
-    maybeSpawnSidecar();
+    (void)maybeSpawnSidecar();
 }
 
 static void unixnu_music_bridge_entry(void) {

@@ -183,6 +183,32 @@ class _SpawnedProcess:
             time.sleep(0.05)
 
 
+def _parse_client_pid(value) -> int | None:
+    """Parse an optional positive client PID (> 1); returns None if absent or invalid."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        pid = int(value)
+    except (TypeError, ValueError):
+        return None
+    return pid if pid > 1 else None
+
+
+def _pid_alive(pid: int) -> bool:
+    """Return True if process `pid` exists (ESRCH -> False, EPERM -> True)."""
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+
 def _atomic_write_secret(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
@@ -481,31 +507,57 @@ def build_load_js(adam_id: str, start_time: float, play: bool, volume: float, to
       window.__unixnuLoad = {{ token: loadToken, id: songId, status: status, error: String(error || '').slice(0, 200) }};
     }}
   }};
+  const stopIfUnwanted = async () => {{
+    const cur = window.__unixnuWant;
+    if (!cur || cur.stop || !cur.play) {{
+      try {{
+        if (!cur || cur.stop) {{ await mk.stop(); }} else {{ await mk.pause(); }}
+      }} catch (e) {{}}
+    }}
+  }};
   (async () => {{
-    await mk.setQueue({{ song: songId, startPlaying: wantPlay }});
-    if (!current()) return 'superseded';
+    await mk.setQueue({{ song: songId, startPlaying: false }});
+    if (!current()) {{
+      await stopIfUnwanted();
+      return 'superseded';
+    }}
     window.__unixnuLoadedSongId = songId;
     let appliedPlay = null, appliedPos = -1;
     for (let i = 0; i < 12; i++) {{
       const w = current();
-      if (!w) return 'superseded';
+      if (!w) {{
+        await stopIfUnwanted();
+        return 'superseded';
+      }}
       if (w.stop) {{
         window.__unixnuLoadedSongId = '';
         try {{ await mk.stop(); }} catch (e) {{}}
         return 'cancelled';
       }}
-      if (w.pos !== appliedPos) {{
-        appliedPos = w.pos;
-        if (w.pos > 0.35) {{ try {{ await mk.seekToTime(w.pos); }} catch (e) {{}} }}
+      if (w.play && appliedPlay !== true) {{
+        appliedPlay = true;
+        if (mk.playbackState !== 2 && mk.playbackState !== 'playing') {{
+          try {{ await mk.play(); }} catch (e) {{}}
+        }}
         continue;
       }}
-      if (w.play === appliedPlay) break;
-      appliedPlay = w.play;
-      if (w.play) {{
-        if (mk.playbackState !== 2 && mk.playbackState !== 'playing') {{ try {{ await mk.play(); }} catch (e) {{}} }}
-      }} else {{
+      if (!w.play && appliedPlay !== false) {{
+        appliedPlay = false;
         try {{ await mk.pause(); }} catch (e) {{}}
+        continue;
       }}
+      if (w.pos !== appliedPos) {{
+        const prevPos = appliedPos;
+        appliedPos = w.pos;
+        if (w.pos > 0.35 || prevPos > 0.35) {{
+          const curTime = Number(mk.currentPlaybackTime || 0);
+          if (!w.play || !Number.isFinite(curTime) || Math.abs(curTime - w.pos) > 1.0) {{
+            try {{ await mk.seekToTime(w.pos); }} catch (e) {{}}
+          }}
+        }}
+        continue;
+      }}
+      break;
     }}
     return 'ok';
   }})().then((r) => finish(r === 'cancelled' ? 'cancelled' : 'ok', ''),
@@ -529,10 +581,10 @@ def build_transport_js(action: str, pos: float = 0.0) -> str:
     )
 
 
-# Stop playback; a pending queue load is cancelled through window.__unixnuWant so it does not start playing.
+# Stop playback; any pending or superseded queue load sees W.stop=true / W.play=false so it never starts playing.
 STOP_JS = (
-    "(async () => { const L = window.__unixnuLoad, W = window.__unixnuWant; "
-    "if (L && L.status === 'pending' && W && W.token === L.token) { W.stop = true; } "
+    "(async () => { const W = window.__unixnuWant; "
+    "if (W) { W.stop = true; W.play = false; } "
     "window.__unixnuLoadedSongId = ''; window.__unixnuEndedSongId = ''; "
     "try { await MusicKit.getInstance().stop(); } catch (e) {} })()"
 )
@@ -547,7 +599,9 @@ class SidecarController:
     MAX_POLL_FAILURES = 5
     MUSICKIT_WAIT_SECONDS = 45.0
     DOC_COMMIT_WAIT_SECONDS = 15.0
-    ATTACH_TIMEOUT = 15.0
+    ATTACH_TIMEOUT = 35.0
+    AUTO_WARM_DELAY = 8.0
+    IDLE_REAP_SECONDS = IDLE_REAP_SECONDS
     # A Chrome launch that failed is retried after 5 s, doubling up to 60 s, whoever asks for it.
     LAUNCH_BACKOFF_MIN = 5.0
     LAUNCH_BACKOFF_MAX = 60.0
@@ -595,6 +649,7 @@ class SidecarController:
         self._launch_backoff = 0.0
         self._relaunch_after = 0.0
         self._last_client_contact = time.monotonic()
+        self._client_pid = 0
         self._desired_duration = 0.0
 
         self._desired_adam_id = ""
@@ -631,9 +686,28 @@ class SidecarController:
         }
         self._worker = threading.Thread(target=self._run_loop, name="music-sidecar-worker", daemon=True)
         self._worker.start()
+        self._auto_warm_timer: threading.Timer | None = None
+        if (self.profile_dir / "Default").is_dir() and not self.external_cdp_http and self.AUTO_WARM_DELAY >= 0.0:
+            self._auto_warm_timer = threading.Timer(self.AUTO_WARM_DELAY, self._enqueue_auto_warm)
+            self._auto_warm_timer.daemon = True
+            self._auto_warm_timer.start()
+
+    def _enqueue_auto_warm(self) -> None:
+        if self._stop_event.is_set() or self._session_open:
+            return
+        with self._cmd_cv:
+            if self._stop_event.is_set() or self._session_open:
+                return
+            if any(c.get("cmd") in ("warmup", "load_play") for c in self._cmd_queue):
+                return
+            self._cmd_queue.append({"cmd": "warmup", "_auto_warm": True})
+            self._cmd_cv.notify()
+        self._log("scheduled startup auto-warm")
 
     def shutdown(self) -> None:
         self._stop_event.set()
+        if self._auto_warm_timer is not None:
+            self._auto_warm_timer.cancel()
         with self._cmd_cv:
             self._cmd_cv.notify_all()
         self._worker.join(timeout=3.0)
@@ -643,14 +717,69 @@ class SidecarController:
         with self._state_lock:
             return dict(self._snapshot)
 
-    def note_client_contact(self) -> None:
+    def note_client_contact(self, client_pid: int | None = None) -> None:
         self._last_client_contact = time.monotonic()
+        pid = _parse_client_pid(client_pid)
+        if pid is None:
+            return
+        changed_from = 0
+        with self._cmd_cv:
+            if self._client_pid > 1 and self._client_pid != pid:
+                changed_from = self._client_pid
+                self._client_pid = pid
+                self._desired_adam_id = ""
+                self._desired_play = False
+                self._desired_pos = 0.0
+                self._desired_pos_mono = time.monotonic()
+                self._last_load_adam_id = ""
+                self._last_load_mono = 0.0
+                self._cmd_queue = [
+                    c for c in self._cmd_queue
+                    if c.get("cmd") not in ("load_play", "play", "pause", "seek", "stop")
+                ]
+                self._cmd_queue.append({"cmd": "stop", "_internal": True})
+                self._cmd_cv.notify()
+            else:
+                self._client_pid = pid
+        if changed_from:
+            self._log(f"client pid changed {changed_from} -> {pid}; clearing stale play intent")
 
     def _client_recent(self) -> bool:
         return (time.monotonic() - self._last_client_contact) <= self.CLIENT_CONTACT_WINDOW
 
+    def _client_pid_alive(self) -> bool:
+        return _pid_alive(self._client_pid)
+
+    def _handle_dead_client_pid(self) -> bool:
+        """If the tracked Music.app PID exited/crashed (ESRCH), immediately cancel playback intent."""
+        with self._cmd_cv:
+            pid = self._client_pid
+            if pid <= 1 or _pid_alive(pid):
+                return False
+            self._client_pid = 0
+            self._cmd_queue = [
+                c for c in self._cmd_queue
+                if not (
+                    c.get("cmd") in ("load_play", "play", "pause", "seek")
+                    and _parse_client_pid(c.get("client_pid")) in (None, pid)
+                )
+            ]
+        self._log(f"tracked client pid {pid} exited; stopping hidden playback")
+        self._set_desired_pos(0.0, False)
+        self._desired_adam_id = ""
+        self._last_load_adam_id = ""
+        self._last_load_mono = 0.0
+        if self._ws is not None and not self._login_mode:
+            try:
+                self._ws.evaluate(STOP_JS, timeout=4.0)
+            except Exception as exc:
+                self._drop_ws(f"dead-client stop failed: {exc!r}")
+            self._update_snapshot(adam_id="", playback_state="stopped", current_time=0.0)
+        return True
+
     def submit_command(self, cmd: dict) -> dict:
-        self.note_client_contact()
+        client_pid = _parse_client_pid(cmd.get("client_pid"))
+        self.note_client_contact(client_pid=client_pid)
         op = str(cmd.get("cmd", "")).strip()
         if op not in ("warmup", "load_play", "play", "pause", "seek", "volume", "stop", "ping"):
             raise ValueError(f"Unknown command: {op}")
@@ -671,6 +800,11 @@ class SidecarController:
         with self._cmd_cv:
             if op in ("seek", "volume"):
                 self._cmd_queue = [c for c in self._cmd_queue if c.get("cmd") != op]
+            elif op == "stop":
+                self._cmd_queue = [
+                    c for c in self._cmd_queue
+                    if c.get("cmd") not in ("load_play", "seek", "play", "pause", "stop")
+                ]
             elif op == "load_play":
                 self._cmd_queue = [c for c in self._cmd_queue if c.get("cmd") not in ("load_play", "seek", "play", "pause")]
             elif op in ("play", "pause"):
@@ -868,11 +1002,16 @@ class SidecarController:
             return f"{self._app_origin()}/{sf}/search"
         return self.app_url
 
+    def _proc_exited(self) -> bool:
+        return not self.external_cdp_http and self._proc is not None and self._proc.poll() is not None
+
     def _attach_ws(self, timeout: float) -> bool:
         """Connect the DevTools socket to the Chrome page (preferring music.apple.com)."""
         ws_url = None
         deadline = time.monotonic() + timeout
         while self._cdp_http and time.monotonic() < deadline and not self._stop_event.is_set():
+            if self._proc_exited():
+                return False
             try:
                 with urllib.request.urlopen(f"{self._cdp_http}/json", timeout=1.0) as resp:
                     targets = json.loads(resp.read().decode("utf-8"))
@@ -897,6 +1036,8 @@ class SidecarController:
     def _wait_musickit(self, timeout: float) -> dict | None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and not self._stop_event.is_set():
+            if self._proc_exited():
+                return None
             if self._ws is None and not self._attach_ws(min(3.0, max(0.5, deadline - time.monotonic()))):
                 time.sleep(0.35)
                 continue
@@ -923,6 +1064,8 @@ class SidecarController:
         """
         deadline = time.monotonic() + self.DOC_COMMIT_WAIT_SECONDS
         while not self._stop_event.is_set():
+            if self._proc_exited():
+                return
             cur = ""
             if self._ws is None:
                 self._attach_ws(2.0)
@@ -938,7 +1081,7 @@ class SidecarController:
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.25)
-        if navigate and self._ws is not None:
+        if navigate and self._ws is not None and not self._proc_exited():
             url = self._launch_url()
             self._log(f"initial page is not on music.apple.com; navigating to {url}")
             self._ws.call("Page.navigate", {"url": url}, timeout=6.0)
@@ -1152,6 +1295,20 @@ class SidecarController:
             self._last_load_mono = 0.0
         self._set_error(f"load {adam_id} failed: {load.get('error') or 'unknown error'}")
 
+    def _has_newer_commands_for(self, op: str) -> list[str]:
+        """Return newer queued command names that supersede an in-flight pre-boot `op`."""
+        with self._cmd_cv:
+            if not self._cmd_queue:
+                return []
+            ops = [str(c.get("cmd", "")) for c in self._cmd_queue]
+            if op == "volume":
+                supersede = ("stop", "volume")
+            elif op == "pause":
+                supersede = ("stop", "play", "load_play")
+            else:
+                supersede = ("stop", "pause", "load_play", "seek")
+            return ops if any(o in supersede for o in ops) else []
+
     def _handle_command(self, cmd: dict) -> None:
         self._last_activity = time.monotonic()
         op = cmd.get("cmd")
@@ -1160,6 +1317,8 @@ class SidecarController:
         elif op == "seek":
             self._log(f"cmd seek {float(cmd.get('time', 0.0)):.1f}")
         if op == "warmup":
+            if self._login_mode and self._session_alive():
+                return
             self._ensure_chrome(login_window=False)
             return
         if op == "stop":
@@ -1206,6 +1365,16 @@ class SidecarController:
             self._desired_volume = max(0.0, min(1.0, float(cmd.get("volume", 1.0))))
 
         if not self._ensure_chrome(login_window=self._login_mode):
+            return
+
+        # _ensure_chrome can block 10-35 s on cold start; if Music.app exited or sent newer commands
+        # (stop, pause, track switch, seek) meanwhile, skip this stale pre-boot command so the newer
+        # commands in _cmd_queue take effect first without triggering ghost audio.
+        if self._stop_event.is_set() or self._handle_dead_client_pid():
+            return
+        newer = self._has_newer_commands_for(str(op))
+        if newer:
+            self._log(f"skipping stale pre-boot {op}; newer command(s) queued: {','.join(newer)}")
             return
 
         try:
@@ -1261,6 +1430,8 @@ class SidecarController:
 
     def _maybe_recover(self) -> None:
         """Bring Chrome back for a track Music.app still plays after Chrome was torn down."""
+        if self._handle_dead_client_pid():
+            return
         if self._session_open or self._login_mode or not self._desired_adam_id or not self._desired_play:
             return
         if time.monotonic() < self._relaunch_after or not self._client_recent():
@@ -1269,7 +1440,17 @@ class SidecarController:
             # Not signed in: relaunching would only reopen the login window the user closed.
             return
         self._log(f"recovering: starting chrome again for {self._desired_adam_id}")
-        if self._ensure_chrome(login_window=False) and self._needs_replay():
+        if not self._ensure_chrome(login_window=False):
+            return
+        if (
+            self._stop_event.is_set()
+            or self._handle_dead_client_pid()
+            or not self._desired_play
+            or not self._client_recent()
+            or self._has_newer_commands_for("load_play")
+        ):
+            return
+        if self._needs_replay():
             self._replay_desired("recovering after chrome was torn down")
 
     def _note_poll_failure(self, why: str) -> None:
@@ -1281,6 +1462,7 @@ class SidecarController:
 
     def _poll_once(self) -> None:
         if not self._session_open:
+            self._handle_dead_client_pid()
             return
         if not self.external_cdp_http and (self._proc is None or self._proc.poll() is not None):
             self._teardown_chrome("chrome exited")
@@ -1288,9 +1470,12 @@ class SidecarController:
             return
         if self._ws is None:
             if not self._attach_ws(2.0):
+                self._handle_dead_client_pid()
                 self._note_poll_failure("devtools target unreachable")
                 return
             self._log("reattached devtools socket")
+        if self._handle_dead_client_pid():
+            return
         try:
             t_before = time.time()
             st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=self.POLL_EVAL_TIMEOUT)
@@ -1357,7 +1542,13 @@ class SidecarController:
         # Once user completes sign-in in the visible login window, switch back to hidden headless Chrome!
         if self._login_mode and authorized and not self.external_cdp_http:
             time.sleep(1.2)
-            if self._ensure_chrome(login_window=False) and self._desired_adam_id:
+            if (
+                self._ensure_chrome(login_window=False)
+                and not self._stop_event.is_set()
+                and not self._handle_dead_client_pid()
+                and self._desired_adam_id
+                and not self._has_newer_commands_for("load_play")
+            ):
                 self._exec_load_play(
                     self._desired_adam_id,
                     self._estimate_desired_pos(),
@@ -1366,34 +1557,37 @@ class SidecarController:
                 )
             return
 
-        # Reap idle headless Chrome after 20 minutes of inactivity to save RAM on 12 GiB hardware.
+        # Reap idle headless Chrome after 20 minutes of inactivity once Music.app is no longer running
+        # to save RAM on 12 GiB hardware, while keeping warm Chrome alive as long as Music.app is open.
         if (
             not self._login_mode
             and not self.external_cdp_http
+            and not self._client_pid_alive()
             and playback_state in ("none", "paused", "stopped", "ended", "completed")
-            and (time.monotonic() - self._last_activity) > IDLE_REAP_SECONDS
+            and (time.monotonic() - self._last_activity) > self.IDLE_REAP_SECONDS
         ):
-            # Nothing played for 20 minutes: Music.app no longer wants this page, so do not recover it.
+            # Nothing played for 20 minutes and Music.app is not running: do not recover this page.
             self._set_desired_pos(self._estimate_desired_pos(), False)
             self._teardown_chrome("idle")
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
-            batch: list[dict] = []
+            item: dict | None = None
             with self._cmd_cv:
                 if not self._cmd_queue:
                     timeout = 0.20 if self._session_open else 1.0
                     self._cmd_cv.wait(timeout=timeout)
                 if self._cmd_queue:
-                    batch = list(self._cmd_queue)
-                    self._cmd_queue.clear()
-            for item in batch:
+                    item = self._cmd_queue.pop(0)
+            while item is not None:
                 if self._stop_event.is_set():
                     return
                 try:
                     self._handle_command(item)
                 except Exception as exc:
                     self._set_error(f"{item.get('cmd')}: {exc!r}")
+                with self._cmd_cv:
+                    item = self._cmd_queue.pop(0) if self._cmd_queue else None
             if not self._stop_event.is_set():
                 try:
                     self._poll_once()
@@ -1432,14 +1626,17 @@ def make_http_handler(controller_ref: list[SidecarController | None], token: str
         def do_GET(self) -> None:  # noqa: N802
             if not self._authorize():
                 return
-            if self.path != "/v1/state":
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path != "/v1/state":
                 self._send_json(404, {"ok": False, "error": "not_found"})
                 return
             ctrl = controller_ref[0]
             if ctrl is None:
                 self._send_json(503, {"ok": False, "error": "starting"})
                 return
-            ctrl.note_client_contact()
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            client_pid = _parse_client_pid(qs.get("client_pid", [None])[0])
+            ctrl.note_client_contact(client_pid=client_pid)
             self._send_json(200, ctrl.get_state())
 
         def do_POST(self) -> None:  # noqa: N802

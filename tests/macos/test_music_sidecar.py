@@ -1032,6 +1032,313 @@ setTimeout(() => {
             cdp.close()
             td.cleanup()
 
+    def test_attach_timeout_default_is_35s(self):
+        self.assertEqual(SIDECAR.SidecarController.ATTACH_TIMEOUT, 35.0)
+
+    def test_startup_auto_warm_schedules_only_when_profile_default_exists(self):
+        orig_delay = SIDECAR.SidecarController.AUTO_WARM_DELAY
+        SIDECAR.SidecarController.AUTO_WARM_DELAY = 0.15
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                # 1. Without chrome-profile/Default -> no auto-warm timer.
+                s1 = base / "no-profile"
+                s1.mkdir()
+                c1 = SIDECAR.SidecarController(state_dir=s1, chrome_bin="/nonexistent/chrome")
+                self.addCleanup(c1.shutdown)
+                self.assertIsNone(c1._auto_warm_timer)
+
+                # 2. With chrome-profile/Default and no external_cdp_http -> auto-warm runs warmup.
+                s2 = base / "has-profile"
+                (s2 / "chrome-profile/Default").mkdir(parents=True)
+                warmed = threading.Event()
+                orig_ensure = SIDECAR.SidecarController._ensure_chrome
+
+                def stub_ensure(self_ctrl, login_window=False):
+                    if self_ctrl.state_dir == s2 and not login_window:
+                        warmed.set()
+                        return False
+                    return orig_ensure(self_ctrl, login_window=login_window)
+
+                SIDECAR.SidecarController._ensure_chrome = stub_ensure
+                try:
+                    c2 = SIDECAR.SidecarController(state_dir=s2, chrome_bin="/nonexistent/chrome")
+                    self.addCleanup(c2.shutdown)
+                    self.assertIsNotNone(c2._auto_warm_timer)
+                    self.assertTrue(warmed.wait(timeout=3.0), "auto-warm did not invoke _ensure_chrome")
+                finally:
+                    SIDECAR.SidecarController._ensure_chrome = orig_ensure
+        finally:
+            SIDECAR.SidecarController.AUTO_WARM_DELAY = orig_delay
+
+    def test_stale_preboot_command_skipped_when_newer_command_arrives_during_ensure_chrome(self):
+        for newer_cmd, expected_present, expected_absent in (
+            ({"cmd": "stop"}, "stop", "load:1111111111@0.0:playing"),
+            ({"cmd": "pause"}, "pause", "load:1111111111@0.0:playing"),
+            ({"cmd": "load_play", "adam_id": "2222222222", "start_time": 0.0, "play": False},
+             "load:2222222222@0.0:paused", "load:1111111111@0.0:playing"),
+        ):
+            cdp = MockCDPServer()
+            ctrl, state_dir = self._controller(f"sidecar-stale-{newer_cmd['cmd']}", cdp)
+            in_ensure = threading.Event()
+            release_ensure = threading.Event()
+            orig_ensure = ctrl._ensure_chrome
+            first_call = [True]
+
+            def slow_ensure(login_window=False):
+                if first_call[0]:
+                    first_call[0] = False
+                    in_ensure.set()
+                    release_ensure.wait(timeout=5.0)
+                return orig_ensure(login_window=login_window)
+
+            ctrl._ensure_chrome = slow_ensure
+            ctrl.submit_command({"cmd": "load_play", "adam_id": "1111111111", "start_time": 0.0, "play": True})
+            self.assertTrue(in_ensure.wait(timeout=3.0))
+            ctrl.submit_command(newer_cmd)
+            release_ensure.set()
+
+            self.assertTrue(
+                _wait_until(lambda: expected_present in list(cdp.commands), 4.0),
+                f"expected {expected_present} in {cdp.commands}; log={_log_text(state_dir)}",
+            )
+            with cdp.lock:
+                cmds = list(cdp.commands)
+            self.assertNotIn(expected_absent, cmds, f"stale pre-boot command leaked: {cmds}")
+            self.assertIn("skipping stale pre-boot load_play", _log_text(state_dir))
+
+    def test_build_load_js_never_starts_playing_in_set_queue_and_guards_superseded(self):
+        js_play = SIDECAR.build_load_js("1536128950", 0.0, True, 1.0, 1)
+        self.assertIn("startPlaying: false", js_play)
+        self.assertNotIn("startPlaying: true", js_play)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        # 1. Verify setQueue ALWAYS gets startPlaying === false, and stop during setQueue never plays.
+        runner = r"""
+const steps = JSON.parse(process.argv[process.argv.length - 1]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = [];
+const startPlayingArgs = [];
+const mk = {
+  isAuthorized: true, playbackState: 0, volume: 1, previewOnly: true, addEventListener() {},
+  async setQueue(o) {
+    startPlayingArgs.push(o.startPlaying);
+    await sleep(60);
+    log.push('setQueue:' + o.song);
+    if (o.startPlaying) this.playbackState = 2;
+    return { length: 1 };
+  },
+  async play() { await sleep(40); this.playbackState = 2; log.push('play'); },
+  async pause() { await sleep(20); this.playbackState = 3; log.push('pause'); },
+  async seekToTime(t) { await sleep(40); log.push('seek:' + t); },
+  async stop() { await sleep(20); this.playbackState = 4; log.push('stop'); },
+};
+globalThis.window = globalThis;
+window.MusicKit = { getInstance: () => mk };
+for (const [at, js] of steps) setTimeout(() => { Promise.resolve(eval(js)).catch((e) => log.push('throw:' + e)); }, at);
+setTimeout(() => {
+  console.log(JSON.stringify({ state: mk.playbackState, log, startPlayingArgs }));
+}, 600);
+"""
+        load1 = SIDECAR.build_load_js("1536128950", 0.0, True, 1.0, 1)
+        out = subprocess.run([node, "-e", runner, json.dumps([(0, load1), (15, SIDECAR.STOP_JS)])], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        res = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual(res["startPlayingArgs"], [False], res)
+        self.assertNotIn("play", res["log"], res)
+        self.assertEqual(res["state"], 4, res)
+
+        # 2. Superseded load whose replacement wants paused/stopped defensively pauses/stops MusicKit.
+        superseded_runner = r"""
+const steps = JSON.parse(process.argv[process.argv.length - 1]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = [];
+const mk = {
+  isAuthorized: true, playbackState: 2, volume: 1, previewOnly: true, addEventListener() {},
+  async setQueue(o) { await sleep(50); log.push('setQueue:' + o.song); this.playbackState = 2; return { length: 1 }; },
+  async play() { this.playbackState = 2; log.push('play'); },
+  async pause() { this.playbackState = 3; log.push('pause'); },
+  async seekToTime(t) { log.push('seek:' + t); },
+  async stop() { this.playbackState = 4; log.push('stop'); },
+};
+globalThis.window = globalThis;
+window.MusicKit = { getInstance: () => mk };
+for (const [at, js] of steps) setTimeout(() => { Promise.resolve(eval(js)).catch((e) => log.push('throw:' + e)); }, at);
+setTimeout(() => { console.log(JSON.stringify({ state: mk.playbackState, log })); }, 400);
+"""
+        load_old = SIDECAR.build_load_js("1536128950", 0.0, True, 1.0, 1)
+        supersede_paused = "window.__unixnuWant = { token: 2, play: false, pos: 0, stop: false }; window.__unixnuLoad = { token: 2, id: '2', status: 'pending', error: '' };"
+        out2 = subprocess.run([node, "-e", superseded_runner, json.dumps([(0, load_old), (10, supersede_paused)])], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out2.returncode, 0, out2.stderr)
+        res2 = json.loads(out2.stdout.strip().splitlines()[-1])
+        self.assertEqual(res2["state"], 3, res2)
+        self.assertIn("pause", res2["log"], res2)
+
+        # 3. Non-zero start_time with play=True seeks AFTER mk.play() so MusicKit JS does not drop pre-play seeks.
+        seek_after_play_runner = r"""
+const js = JSON.parse(process.argv[process.argv.length - 1]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = [];
+const mk = {
+  isAuthorized: true, playbackState: 0, currentPlaybackTime: 0, volume: 1, previewOnly: true, addEventListener() {},
+  async setQueue(o) { await sleep(30); log.push('setQueue:' + o.song + ':' + o.startPlaying); return { length: 1 }; },
+  async play() { await sleep(30); this.playbackState = 2; this.currentPlaybackTime = 0.09; log.push('play'); },
+  async pause() { this.playbackState = 3; log.push('pause'); },
+  async seekToTime(t) {
+    // Emulate real MusicKit JS: seeks before play() are dropped when playback starts.
+    if (this.playbackState === 2) { this.currentPlaybackTime = t; }
+    log.push('seek:' + t + '@' + this.playbackState);
+  },
+  async stop() { this.playbackState = 4; log.push('stop'); },
+};
+globalThis.window = globalThis;
+window.MusicKit = { getInstance: () => mk };
+eval(js);
+setTimeout(() => { console.log(JSON.stringify({ state: mk.playbackState, time: mk.currentPlaybackTime, log })); }, 400);
+"""
+        load_seek = SIDECAR.build_load_js("1788255157", 10.0, True, 1.0, 1)
+        out3 = subprocess.run([node, "-e", seek_after_play_runner, json.dumps(load_seek)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out3.returncode, 0, out3.stderr)
+        res3 = json.loads(out3.stdout.strip().splitlines()[-1])
+        self.assertEqual(res3["state"], 2, res3)
+        self.assertAlmostEqual(res3["time"], 10.0, places=2)
+        self.assertIn("play", res3["log"], res3)
+        self.assertIn("seek:10@2", res3["log"], res3)
+        self.assertLess(res3["log"].index("play"), res3["log"].index("seek:10@2"), res3)
+
+        # 4. STOP arriving while mk.play() is awaiting cancels immediately before seekToTime.
+        stop_during_play_runner = r"""
+const steps = JSON.parse(process.argv[process.argv.length - 1]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = [];
+const mk = {
+  isAuthorized: true, playbackState: 0, currentPlaybackTime: 0, volume: 1, previewOnly: true, addEventListener() {},
+  async setQueue(o) { await sleep(30); log.push('setQueue:' + o.song); return { length: 1 }; },
+  async play() { await sleep(80); this.playbackState = 2; log.push('play'); },
+  async pause() { this.playbackState = 3; log.push('pause'); },
+  async seekToTime(t) { log.push('seek:' + t); },
+  async stop() { this.playbackState = 4; log.push('stop'); },
+};
+globalThis.window = globalThis;
+window.MusicKit = { getInstance: () => mk };
+for (const [at, js] of steps) setTimeout(() => { Promise.resolve(eval(js)).catch((e) => log.push('throw:' + e)); }, at);
+setTimeout(() => { console.log(JSON.stringify({ state: mk.playbackState, log })); }, 400);
+"""
+        load_sp = SIDECAR.build_load_js("1788255157", 10.0, True, 1.0, 1)
+        out4 = subprocess.run([node, "-e", stop_during_play_runner, json.dumps([(0, load_sp), (50, SIDECAR.STOP_JS)])], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out4.returncode, 0, out4.stderr)
+        res4 = json.loads(out4.stdout.strip().splitlines()[-1])
+        self.assertEqual(res4["state"], 4, res4)
+        self.assertNotIn("seek:10", res4["log"], res4)
+
+    def test_client_pid_exit_stops_playback_immediately_and_new_pid_clears_stale_intent(self):
+        cdp = MockCDPServer()
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        state_dir = Path(td.name) / "sidecar-pid"
+        httpd, controller, token = SIDECAR.create_server(
+            state_dir=state_dir,
+            port=0,
+            external_cdp_http=cdp.http_url,
+        )
+        srv_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        srv_thread.start()
+        self.addCleanup(cdp.close)
+        self.addCleanup(controller.shutdown)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        port = int((state_dir / "ipc.port").read_text().strip())
+        base_url = f"http://127.0.0.1:{port}"
+
+        def post_cmd(payload: dict) -> dict:
+            r = urllib.request.Request(
+                f"{base_url}/v1/command",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"X-UniXNU-Token": token, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(r, timeout=2.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        def get_state(query: str = "") -> dict:
+            r = urllib.request.Request(f"{base_url}/v1/state{query}", headers={"X-UniXNU-Token": token})
+            with urllib.request.urlopen(r, timeout=2.0) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        # Spawn a dummy client process whose PID we control.
+        dummy = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(lambda: (dummy.kill(), dummy.wait()) if dummy.poll() is None else None)
+        post_cmd({"cmd": "load_play", "adam_id": "1440857781", "start_time": 0.0, "play": True, "client_pid": dummy.pid})
+        self.assertTrue(_wait_until(lambda: get_state(f"?client_pid={dummy.pid}").get("playback_state") == "playing", 3.0))
+        self.assertEqual(controller._client_pid, dummy.pid)
+
+        # Terminate dummy client -> ESRCH must immediately stop playback (< 2 s, NOT 30 s CLIENT_CONTACT_WINDOW).
+        dummy.terminate()
+        dummy.wait(timeout=3.0)
+        self.assertTrue(_wait_until(lambda: "stop" in list(cdp.commands), 2.5), f"cmds={cdp.commands} log={_log_text(state_dir)}")
+        self.assertFalse(controller._desired_play)
+        self.assertEqual(controller._desired_adam_id, "")
+        self.assertEqual(controller._client_pid, 0)
+        self.assertIn("exited; stopping hidden playback", _log_text(state_dir))
+
+        # New client_pid connecting while an older PID had play intent clears stale intent and stops playback.
+        dummy2 = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(lambda: (dummy2.kill(), dummy2.wait()) if dummy2.poll() is None else None)
+        with cdp.lock:
+            cdp.commands.clear()
+        post_cmd({"cmd": "load_play", "adam_id": "1536128950", "start_time": 0.0, "play": True, "client_pid": dummy2.pid})
+        self.assertTrue(_wait_until(lambda: controller.get_state().get("playback_state") == "playing", 3.0))
+        # Different client PID polls /v1/state?client_pid=<new_pid>
+        new_pid = os.getpid()
+        self.assertNotEqual(new_pid, dummy2.pid)
+        get_state(f"?client_pid={new_pid}")
+        self.assertTrue(_wait_until(lambda: "stop" in list(cdp.commands), 2.5), f"cmds={cdp.commands}")
+        self.assertFalse(controller._desired_play)
+        self.assertEqual(controller._desired_adam_id, "")
+        self.assertEqual(controller._client_pid, new_pid)
+
+    def test_idle_reap_keeps_chrome_alive_while_client_pid_alive(self):
+        cdp = MockCDPServer()
+        ctrl, state_dir = self._controller("sidecar-idle-pid", cdp)
+        self.assertTrue(ctrl._ensure_chrome(login_window=False))
+        ctrl.IDLE_REAP_SECONDS = 0.05
+
+        class AliveProc:
+            pid = 999998
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=4.0):
+                return 0
+
+        # Simulate non-external headless Chrome sitting paused past IDLE_REAP_SECONDS.
+        ctrl.external_cdp_http = None
+        ctrl._proc = AliveProc()
+        with cdp.lock:
+            cdp.playback_state = 3  # paused
+        ctrl._last_activity = time.monotonic() - 10.0
+        ctrl._client_pid = os.getpid()  # alive!
+
+        ctrl._poll_once()
+        self.assertTrue(ctrl._session_open, "Chrome must stay alive while tracked client PID is alive")
+        self.assertNotIn("teardown chrome: idle", _log_text(state_dir))
+
+        # Once client PID is gone (0), idle reap tears down Chrome.
+        ctrl._client_pid = 0
+        ctrl._last_activity = time.monotonic() - 10.0
+        ctrl._poll_once()
+        self.assertFalse(ctrl._session_open, "Chrome should be reaped once idle with no live client PID")
+        self.assertIn("teardown chrome: idle", _log_text(state_dir))
+
 
 if __name__ == "__main__":
     unittest.main()
