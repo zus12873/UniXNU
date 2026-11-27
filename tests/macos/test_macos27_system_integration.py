@@ -268,6 +268,109 @@ int main(void) {
             self.assertIn('PASS: vmm-hide matcher', run.stdout)
 
 
+    def test_darwin26_pipe2_sets_retval_registers_and_compiles(self):
+        series_path = PROFILE_DIR / 'patches/xnu/series'
+        entries = [
+            line.strip()
+            for line in series_path.read_text().splitlines()
+            if line.strip() and not line.strip().startswith('#')
+        ]
+        self.assertIn('arch:../../../patches/xnu-12377/darwin26-syscalls.patch', entries)
+
+        patch_path = ROOT / 'patches/xnu-12377/darwin26-syscalls.patch'
+        text = patch_path.read_text()
+        self.assertIn('pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)', text)
+        self.assertIn('+\tretval[0] = fds[0];\n+\tretval[1] = fds[1];\n+\treturn 0;', text)
+
+        # Extract pipe2() from the patch and verify arm64e __pipe2 register contract on host.
+        sys_pipe_section = text.split('diff --git a/bsd/kern/sys_pipe.c b/bsd/kern/sys_pipe.c', 1)[1]
+        sys_pipe_section = sys_pipe_section.split('diff --git ', 1)[0]
+        added = '\n'.join(
+            line[1:]
+            for line in sys_pipe_section.splitlines()
+            if line.startswith('+') and not line.startswith('+++')
+        )
+        start = added.index('int\npipe2(proc_t p,')
+        end = added.index('\n}\n', start) + 3
+        pipe2_src = added[start:end]
+
+        c_driver = (
+            '#include <assert.h>\n'
+            '#include <errno.h>\n'
+            '#include <stdint.h>\n'
+            '#include <stdio.h>\n'
+            '#include <string.h>\n'
+            '#define O_NONBLOCK 0x0004\n'
+            '#define O_CLOEXEC  0x01000000\n'
+            '#define O_CLOFORK  0x08000000\n'
+            'typedef void *proc_t;\n'
+            'typedef void *kauth_cred_t;\n'
+            'struct pipe2_args { int32_t *fildes; int flags; };\n'
+            'static int copyout_err;\n'
+            'static int closed_fds[2];\n'
+            'static int closed_cnt;\n'
+            'static int pipe_common(proc_t p, int flags, int32_t *retval) {\n'
+            '  (void)p; (void)flags;\n'
+            '  retval[0] = 11; retval[1] = 12;\n'
+            '  return 0;\n'
+            '}\n'
+            'static int copyout(const void *kaddr, int32_t *uaddr, size_t len) {\n'
+            '  if (copyout_err) return copyout_err;\n'
+            '  memcpy(uaddr, kaddr, len);\n'
+            '  return 0;\n'
+            '}\n'
+            'static kauth_cred_t current_cached_proc_cred(proc_t p) { return p; }\n'
+            'static int close_nocancel(proc_t p, kauth_cred_t c, int fd) {\n'
+            '  (void)p; (void)c;\n'
+            '  if (closed_cnt < 2) closed_fds[closed_cnt++] = fd;\n'
+            '  return 0;\n'
+            '}\n\n'
+            + pipe2_src
+            + r'''
+int main(void) {
+  int32_t user_fds[2] = {-1, -1};
+  int32_t retval[2] = {0, 0};
+  struct pipe2_args args = { .fildes = user_fds, .flags = O_CLOEXEC | O_NONBLOCK };
+
+  /* Success: both user_fds and retval[0..1] (x0/x1) receive the allocated descriptors. */
+  assert(pipe2(NULL, &args, retval) == 0);
+  assert(user_fds[0] == 11 && user_fds[1] == 12);
+  assert(retval[0] == 11 && retval[1] == 12);
+
+  /* Invalid flags: rejected with EINVAL without touching retval. */
+  retval[0] = 77; retval[1] = 88;
+  args.flags = 0x40000000;
+  assert(pipe2(NULL, &args, retval) == EINVAL);
+  assert(retval[0] == 77 && retval[1] == 88);
+
+  /* copyout fault: closes leaked descriptors and leaves retval untouched. */
+  copyout_err = EFAULT;
+  closed_cnt = 0;
+  args.flags = O_CLOEXEC;
+  retval[0] = 0; retval[1] = 0;
+  assert(pipe2(NULL, &args, retval) == EFAULT);
+  assert(closed_cnt == 2 && closed_fds[0] == 11 && closed_fds[1] == 12);
+  assert(retval[0] == 0 && retval[1] == 0);
+
+  puts("PASS: pipe2 retval registers");
+  return 0;
+}
+'''
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'pipe2_test.c'
+            exe = Path(tmp) / 'pipe2_test'
+            src.write_text(c_driver)
+            build = subprocess.run(
+                ['clang', '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                 '-fsanitize=address,undefined', str(src), '-o', str(exe)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(build.returncode, 0, f'compile failed:\n{build.stderr}')
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, f'run failed:\n{run.stderr}')
+            self.assertIn('PASS: pipe2 retval registers', run.stdout)
+
     def test_apple_topcase_v2_trackpad_personalities_prelinked(self):
         profile = tomllib.loads((PROFILE_DIR / 'profile.toml').read_text())
         roots = profile['kernel']['prelink']['roots']
