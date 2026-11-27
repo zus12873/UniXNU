@@ -35,7 +35,10 @@ class MockCDPServer:
         self.lock = threading.Lock()
         self.authorized = True
         self.playback_state = 0
+        # True playhead (the media element clock). MusicKit's currentPlaybackTime is reported rounded to
+        # whole seconds, as on hardware; media_time "auto" mirrors current_time, None means no element.
         self.current_time = 0.0
+        self.media_time: float | str | None = "auto"
         self.duration = 212.5
         self.volume = 1.0
         self.now_playing_id = ""
@@ -223,7 +226,8 @@ class MockCDPServer:
                     "authorized": self.authorized,
                     "preview_only": self.preview_only,
                     "playback_state": state_map.get(self.playback_state, "none"),
-                    "current_time": self.current_time,
+                    "mk_time": float(round(self.current_time)),
+                    "media_time": self.current_time if self.media_time == "auto" else self.media_time,
                     "duration": self.duration,
                     "volume": self.volume,
                     "now_playing_id": self.now_playing_id,
@@ -514,6 +518,45 @@ class MusicSidecarTests(unittest.TestCase):
             self.assertFalse(preview)
             # Alignment runs once per Chrome session.
             self.assertEqual(sum(c.startswith("navigate:") for c in cmds), 1)
+        finally:
+            httpd.server_close()
+            controller.shutdown()
+            cdp.close()
+            td.cleanup()
+
+    def test_poll_prefers_media_element_clock_and_reports_sample_time(self):
+        # MusicKit rounds currentPlaybackTime to whole seconds (40.65 s reads as 41); the media element is exact.
+        self.assertEqual(SIDECAR.pick_playback_time(41, 40.65), 40.65)
+        self.assertEqual(SIDECAR.pick_playback_time(41, None), 41.0)
+        self.assertEqual(SIDECAR.pick_playback_time(41, 10.0), 41.0)
+        self.assertEqual(SIDECAR.pick_playback_time(None, None), 0.0)
+
+        cdp = MockCDPServer()
+        td = tempfile.TemporaryDirectory()
+        state_dir = Path(td.name) / "sidecar-clock"
+        httpd, controller, _ = SIDECAR.create_server(state_dir=state_dir, port=0, external_cdp_http=cdp.http_url)
+        try:
+            self.assertTrue(controller._ensure_chrome(login_window=False))
+            with cdp.lock:
+                cdp.current_time = 40.65
+                cdp.playback_state = 2
+                cdp.now_playing_id = "1536128950"
+            before = time.time()
+            controller._poll_once()
+            after = time.time()
+            state = controller.get_state()
+            self.assertAlmostEqual(state["current_time"], 40.65, places=3)
+            self.assertLessEqual(before, state["time_sampled_at"])
+            self.assertLessEqual(state["time_sampled_at"], after)
+
+            with cdp.lock:
+                cdp.media_time = None
+            controller._poll_once()
+            self.assertEqual(controller.get_state()["current_time"], 41.0)
+            with cdp.lock:
+                cdp.media_time = 10.0
+            controller._poll_once()
+            self.assertEqual(controller.get_state()["current_time"], 41.0)
         finally:
             httpd.server_close()
             controller.shutdown()

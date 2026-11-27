@@ -14,6 +14,7 @@ import ctypes
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -104,6 +105,19 @@ def _read_pid_cmdline(pid: int) -> str:
         parts.append(raw[pos:nul].decode("utf-8", errors="replace"))
         pos = nul + 1
     return " ".join(parts)
+
+
+def pick_playback_time(mk_time, media_time) -> float:
+    """Playhead in seconds: the media element clock when it agrees with MusicKit's whole-second clock."""
+    try:
+        mk = float(mk_time or 0.0)
+    except (TypeError, ValueError):
+        mk = 0.0
+    if not math.isfinite(mk):
+        mk = 0.0
+    if isinstance(media_time, (int, float)) and math.isfinite(media_time) and abs(media_time - mk) <= 1.5:
+        return float(media_time)
+    return mk
 
 
 def _child_env(base: dict | None = None) -> dict:
@@ -390,12 +404,20 @@ MUSICKIT_POLL_JS = r"""(() => {
   } else if (state === 'ended' || state === 'completed') {
     itemId = String(window.__unixnuEndedSongId || window.__unixnuLoadedSongId || '');
   }
+  // MusicKit reports currentPlaybackTime rounded to whole seconds; the media element it plays through is exact.
+  let mediaTime = null;
+  try {
+    const els = Array.from(document.querySelectorAll('audio,video')).filter(e => e.currentSrc && e.readyState > 0);
+    const el = els.find(e => !e.paused) || els[0];
+    if (el && Number.isFinite(el.currentTime)) mediaTime = el.currentTime;
+  } catch (e) { mediaTime = null; }
   return {
     ready: true,
     authorized: Boolean(mk.isAuthorized),
     preview_only: Boolean(mk.previewOnly),
     playback_state: state,
-    current_time: Number(mk.currentPlaybackTime || 0),
+    mk_time: Number(mk.currentPlaybackTime || 0),
+    media_time: mediaTime,
     duration: Number(mk.currentPlaybackDuration || 0),
     volume: typeof mk.volume === 'number' ? Number(mk.volume) : 1.0,
     now_playing_id: itemId
@@ -466,6 +488,7 @@ class SidecarController:
             "now_playing_id": "",
             "playback_state": "none",
             "current_time": 0.0,
+            "time_sampled_at": 0.0,
             "duration": 0.0,
             "volume": 1.0,
             "updated_at": time.time(),
@@ -877,7 +900,9 @@ class SidecarController:
             self._teardown_chrome()
             return
         try:
+            t_before = time.time()
             st = self._ws.evaluate(MUSICKIT_POLL_JS, timeout=3.0)
+            sampled_at = (t_before + time.time()) / 2.0
         except Exception as exc:
             self._update_snapshot(error=str(exc))
             self._teardown_chrome()
@@ -897,7 +922,8 @@ class SidecarController:
             login_window_open=self._login_mode,
             now_playing_id=str(st.get("now_playing_id", "")),
             playback_state=playback_state,
-            current_time=float(st.get("current_time", 0.0)),
+            current_time=pick_playback_time(st.get("mk_time"), st.get("media_time")),
+            time_sampled_at=sampled_at,
             duration=float(st.get("duration", 0.0)),
             volume=float(st.get("volume", self._desired_volume)),
             error=None,
