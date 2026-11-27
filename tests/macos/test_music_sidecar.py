@@ -11,7 +11,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
+import subprocess
 import struct
 import tempfile
 import threading
@@ -55,6 +57,7 @@ class MockCDPServer:
         # The next hang_evals Runtime.evaluate replies are delayed by hang_seconds (a busy renderer).
         self.hang_evals = 0
         self.hang_seconds = 0.0
+        self.hang_match = ""  # only delay expressions containing this text (empty: any)
         self.ws_connections = 0
         # window.__unixnuLoad as the page would hold it after a queue load was started.
         self.load: dict | None = None
@@ -212,7 +215,7 @@ class MockCDPServer:
                 expr = msg.get("params", {}).get("expression", "")
                 delay = 0.0
                 with self.lock:
-                    if self.hang_evals > 0:
+                    if self.hang_evals > 0 and (not self.hang_match or self.hang_match in expr):
                         self.hang_evals -= 1
                         delay = self.hang_seconds
                 if delay:
@@ -286,7 +289,7 @@ class MockCDPServer:
                 self.commands.append(f"load:{self.now_playing_id}@{self.current_time:.1f}:{mode}")
                 self.load = {"token": token, "id": self.now_playing_id, "status": self.load_status, "error": self.load_error}
                 return {"authorized": True, "started": True, "token": token}
-            if "__unixnuWant" in expr and self.load and self.load.get("status") == "pending":
+            if "__unixnuWant" in expr and ".stop()" not in expr and self.load and self.load.get("status") == "pending":
                 # The page applies play/pause/seek itself once the pending queue load settles.
                 if ".seekToTime(" in expr:
                     op = "seek:" + f"{float(expr.split('seekToTime(', 1)[1].split(')', 1)[0]):.1f}"
@@ -679,15 +682,18 @@ class MusicSidecarTests(unittest.TestCase):
 
     def test_stale_load_token_is_ignored(self):
         cdp = MockCDPServer()
-        controller, _ = self._controller("sidecar-stale-token", cdp)
+        controller, state_dir = self._controller("sidecar-stale-token", cdp)
         self.assertTrue(controller._ensure_chrome(login_window=False))
         controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
         with cdp.lock:
             token = cdp.load["token"]
             cdp.load = {"token": token - 1, "id": "1", "status": "error", "error": "OLD_LOAD"}
         time.sleep(0.6)
+        # An older load's outcome is never reported as the current one's...
         self.assertNotIn("OLD_LOAD", str(controller.get_state().get("last_error")))
-        self.assertEqual(controller._last_load_adam_id, "1536128950")
+        # ...and a page that only holds an older load never ran the current kick-off: it may be reloaded.
+        self.assertEqual(controller._last_load_adam_id, "")
+        self.assertIn("lost", _log_text(state_dir))
 
     def test_initial_page_waits_for_document_commit(self):
         cdp = MockCDPServer()
@@ -870,6 +876,136 @@ class MusicSidecarTests(unittest.TestCase):
         self.assertTrue(_wait_until(lambda: "poll exploded" in str(controller.get_state().get("last_error")), 3.0))
         time.sleep(0.3)
         self.assertTrue(controller._worker.is_alive())
+
+    def _run_page_scripts(self, steps: list[tuple[int, str]]) -> dict:
+        """Run sidecar page scripts at the given millisecond offsets against a fake MusicKit in node."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        runner = r"""
+const steps = JSON.parse(process.argv[process.argv.length - 1]);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const log = [];
+const mk = {
+  isAuthorized: true, playbackState: 0, volume: 1, previewOnly: true, addEventListener() {},
+  async setQueue(o) { await sleep(60); log.push('setQueue:' + o.song); if (o.startPlaying) this.playbackState = 2; return { length: 1 }; },
+  async play() { await sleep(80); this.playbackState = 2; log.push('play'); },
+  async pause() { await sleep(20); this.playbackState = 3; log.push('pause'); },
+  async seekToTime(t) { await sleep(80); log.push('seek:' + t); },
+  async stop() { await sleep(20); this.playbackState = 4; log.push('stop'); },
+};
+globalThis.window = globalThis;
+window.MusicKit = { getInstance: () => mk };
+for (const [at, js] of steps) setTimeout(() => { Promise.resolve(eval(js)).catch((e) => log.push('throw:' + e)); }, at);
+setTimeout(() => {
+  console.log(JSON.stringify({ state: mk.playbackState, log, loaded: window.__unixnuLoadedSongId || '', load: window.__unixnuLoad || null }));
+}, 800);
+"""
+        out = subprocess.run([node, "-e", runner, json.dumps(steps)], capture_output=True, text=True, timeout=20)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout.strip().splitlines()[-1])
+
+    def test_load_script_applies_commands_made_while_it_finishes(self):
+        # Pause arriving while the load is still awaiting its seek: the old script read the wish once.
+        load = SIDECAR.build_load_js("1536128950", 30.0, True, 1.0, 1)
+        res = self._run_page_scripts([(0, load), (90, SIDECAR.build_transport_js("pause"))])
+        self.assertEqual(res["state"], 3, res)
+        self.assertEqual(res["load"]["status"], "ok", res)
+        # Stop during the load cancels it: nothing keeps playing in the hidden page.
+        res = self._run_page_scripts([(0, load), (20, SIDECAR.STOP_JS)])
+        self.assertEqual(res["state"], 4, res)
+        self.assertNotIn("play", res["log"])
+        self.assertEqual(res["loaded"], "")
+        # A load superseded by a newer one does nothing once its setQueue settles.
+        newer = SIDECAR.build_load_js("1440857781", 0.0, True, 1.0, 2)
+        res = self._run_page_scripts([(0, load), (10, newer)])
+        self.assertEqual(res["loaded"], "1440857781", res)
+        self.assertNotIn("seek:30", res["log"])
+        self.assertEqual(res["load"]["token"], 2)
+        self.assertEqual(res["load"]["status"], "ok")
+
+    def test_recovery_needs_recent_bridge_contact_and_authorization(self):
+        cdp = MockCDPServer()
+        controller, state_dir = self._controller("sidecar-recover-guard", cdp)
+        controller.CLIENT_CONTACT_WINDOW = 0.5
+        controller.note_client_contact()
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
+        controller._teardown_chrome("test")
+        time.sleep(1.0)  # Music.app quit or crashed: no bridge has polled since
+        self.assertNotIn("recovering", _log_text(state_dir))
+        controller.note_client_contact()
+        self.assertTrue(_wait_until(lambda: "recovering" in _log_text(state_dir), 3.0), _log_text(state_dir))
+        # Not signed in (e.g. the user closed the login window): do not reopen Chrome and its window.
+        self.assertTrue(_wait_until(lambda: controller.get_state()["chrome_ready"], 3.0))
+        controller._teardown_chrome("test again")
+        controller._update_snapshot(authorized=False)
+        log_len = len(_log_text(state_dir))
+        controller.note_client_contact()
+        time.sleep(1.0)
+        self.assertNotIn("recovering", _log_text(state_dir)[log_len:])
+
+    def test_playback_pauses_when_the_bridge_goes_away(self):
+        cdp = MockCDPServer()
+        controller, _ = self._controller("sidecar-orphan", cdp)
+        controller.CLIENT_CONTACT_WINDOW = 0.5
+        controller.note_client_contact()
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
+        # Music.app stopped polling (quit or crashed) while the hidden page plays on.
+        self.assertTrue(_wait_until(lambda: "pause" in list(cdp.commands), 3.0), cdp.commands)
+        self.assertFalse(controller._desired_play)
+
+    def test_replay_skips_a_track_that_already_ended(self):
+        cdp = MockCDPServer()
+        controller, state_dir = self._controller("sidecar-ended", cdp)
+        controller._desired_adam_id = "1536128950"
+        controller._desired_duration = 212.5
+        controller._set_desired_pos(213.0, True)
+        controller._replay_desired("test")
+        self.assertFalse(controller._desired_play)
+        self.assertIn("already ended", _log_text(state_dir))
+
+    def test_lost_sessions_back_off_until_a_load_succeeds(self):
+        cdp = MockCDPServer()
+        controller, _ = self._controller("sidecar-session-backoff", cdp)
+        controller._note_session_lost()
+        self.assertLessEqual(controller._relaunch_after, time.monotonic())  # the first loss relaunches at once
+        controller._note_session_lost()
+        self.assertGreater(controller._relaunch_after, time.monotonic() + 4.0)
+        controller._load_token = 3
+        controller._last_load_adam_id = "1536128950"
+        controller._load_reported = ""
+        controller._last_load_mono = time.monotonic()
+        controller._handle_load_status({"token": 3, "id": "1536128950", "status": "ok", "error": ""})
+        self.assertEqual(controller._launch_backoff, 0.0)
+
+    def test_kickoff_timeout_adopts_the_load_the_page_started(self):
+        cdp = MockCDPServer()
+        cdp.load_status = "pending"
+        controller, _ = self._controller("sidecar-adopt", cdp)
+        controller.LOAD_KICKOFF_TIMEOUT = 0.3
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        with cdp.lock:
+            cdp.hang_match = "mk.setQueue"
+            cdp.hang_seconds = 0.8
+            cdp.hang_evals = 1
+        with self.assertRaises(Exception):
+            controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
+        # The page did start the load after the deadline; the poll adopts it instead of a stale marker.
+        self.assertTrue(_wait_until(lambda: controller._last_load_adam_id == "1536128950", 4.0))
+        self.assertTrue(_wait_until(lambda: controller.get_state()["playback_state"] == "loading", 2.0))
+
+    def test_a_page_that_lost_its_pending_load_allows_a_reload(self):
+        cdp = MockCDPServer()
+        cdp.load_status = "pending"
+        controller, state_dir = self._controller("sidecar-lost-load", cdp)
+        self.assertTrue(controller._ensure_chrome(login_window=False))
+        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
+        with cdp.lock:
+            cdp.load = None  # e.g. the web player reloaded itself
+        self.assertTrue(_wait_until(lambda: controller._last_load_adam_id == "", 2.0))
+        self.assertIn("lost", _log_text(state_dir))
 
     def test_storefront_alignment_waits_for_authorization(self):
         cdp = MockCDPServer()
