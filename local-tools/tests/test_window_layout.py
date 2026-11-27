@@ -266,11 +266,11 @@ class LargeWindowLayout(unittest.TestCase):
 
     def test_command_line_fits_with_the_run_arguments(self):
         arguments = tomllib.loads(BOARD.read_text())['os_overrides'][PROFILE]['payload']['kernel_args']
-        self.assertIn('vm_compression_limit=1572864', arguments)
+        self.assertIn('vm_compression_limit=655360', arguments)
         self.assertFalse([item for item in arguments if item.split('=')[0] in ('memory-outside', 'data-reset')])
         line = payload.check_args(['vm-swapin-io=1', 'memory-outside=0'] + arguments)
-        # The board's arguments (905 bytes since the 11-17 sheng main merge) and the two run arguments, joined by single spaces.
-        self.assertEqual(len(line), 937)
+        # The board's arguments (880 bytes after removing vsync-fixed=1 and log-gpu=1 and tightening vm_compression_limit to 2.5 GiB) and the two run arguments, joined by single spaces.
+        self.assertEqual(len(line), 912)
 
 
 if __name__ == '__main__':
