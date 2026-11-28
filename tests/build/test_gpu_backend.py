@@ -1,5 +1,6 @@
 """GPU backend selection (native NativeMetal default on macOS 27 vs m2v fallback) and Shader Cache install cleanup."""
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -178,6 +179,127 @@ class GpuBackendSelectionTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertFalse(dst.is_symlink())
             self.assertFalse(dst.exists())
+
+
+def _load_native_plugin_builder():
+    spec = importlib.util.spec_from_file_location(
+        'build_native_metal_plugin',
+        ROOT / 'scripts/build-native-metal-plugin.py',
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class NativeMetalPluginHardeningTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.builder = _load_native_plugin_builder()
+
+    def test_release_and_debug_compiler_flag_sets(self):
+        c_flags, cxx_flags, objcxx_flags = self.builder.compiler_flag_sets('/FakeSDK', debug=False)
+        for required in ('-O3', '-DNDEBUG', '-fno-exceptions', '-fno-unwind-tables',
+                         '-fno-asynchronous-unwind-tables', '-fno-stack-protector'):
+            self.assertIn(required, c_flags)
+            self.assertIn(required, cxx_flags)
+            self.assertIn(required, objcxx_flags)
+        for required_cxx in ('-fno-cxx-exceptions', '-fno-rtti', '-fvisibility-inlines-hidden'):
+            self.assertIn(required_cxx, cxx_flags)
+            self.assertIn(required_cxx, objcxx_flags)
+        for required_mm in ('-fno-objc-exceptions', '-fno-objc-arc-exceptions', '-fno-objc-msgsend-selector-stubs'):
+            self.assertIn(required_mm, objcxx_flags)
+            self.assertNotIn(required_mm, cxx_flags)
+
+        dbg_c, dbg_cxx, dbg_mm = self.builder.compiler_flag_sets('/FakeSDK', debug=True)
+        self.assertIn('-O2', dbg_c)
+        self.assertIn('-g', dbg_mm)
+        self.assertNotIn('-fno-exceptions', dbg_cxx)
+
+    def test_extract_mtlb_slice_raw_fat32_and_gpu_archive_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            mtlb_v1 = b'MTLB' + struct.pack('<HHHHHH', 1, 2, 7, 0, 27, 0) + bytes(88 - 16)
+            mtlb_v2 = b'MTLB' + struct.pack('<HHHHHH', 1, 2, 8, 0, 27, 3) + bytes(88 - 16)
+
+            raw_p = td_path / 'raw.metallib'
+            raw_p.write_bytes(mtlb_v2)
+            self.assertEqual(self.builder.extract_mtlb_slice(raw_p), mtlb_v2)
+
+            # FAT32 container with one non-MTLB GPU binary slice + two MTLB slices -> selects highest version
+            gpu_bin = b'AGX!' * 24
+            off0 = 8 + 3 * 20
+            off1 = off0 + len(gpu_bin)
+            off2 = off1 + len(mtlb_v1)
+            fat = (
+                struct.pack('>II', 0xcafebabe, 3)
+                + struct.pack('>IIIII', 0x01000013, 0, off0, len(gpu_bin), 0)
+                + struct.pack('>IIIII', 0x01000017, 0, off1, len(mtlb_v1), 0)
+                + struct.pack('>IIIII', 0x01000017, 0, off2, len(mtlb_v2), 0)
+                + gpu_bin + mtlb_v1 + mtlb_v2
+            )
+            fat_p = td_path / 'fat.metallib'
+            fat_p.write_bytes(fat)
+            self.assertEqual(self.builder.extract_mtlb_slice(fat_p), mtlb_v2)
+
+            # Pure GPU binary FAT32 archive without any MTLB slice -> None
+            only_gpu = (
+                struct.pack('>II', 0xcafebabe, 1)
+                + struct.pack('>IIIII', 0x01000013, 0, 28, len(gpu_bin), 0)
+                + gpu_bin
+            )
+            gpu_p = td_path / 'archive_bin.metallib'
+            gpu_p.write_bytes(only_gpu)
+            self.assertIsNone(self.builder.extract_mtlb_slice(gpu_p))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O clang/otool/nm audit test requires macOS')
+    def test_audit_post_link_macho_enforces_release_hygiene(self):
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+        clangxx = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--find', 'clang++'], text=True).strip()
+        otool = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--find', 'otool'], text=True).strip()
+        nm_tool = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--find', 'nm'], text=True).strip()
+        _, _, objcxx_flags = self.builder.compiler_flag_sets(sdk, debug=False)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 1. Clean hardened arm64e MH_BUNDLE passes with zero sync/stubs/personality
+            clean_mm = td_path / 'clean.mm'
+            clean_exe = td_path / 'CleanBundle'
+            clean_mm.write_text(
+                '#import <Foundation/Foundation.h>\n'
+                'extern "C" int nm_test_entry(NSString *s) { return (int)[s length]; }\n'
+            )
+            subprocess.run([clangxx, *objcxx_flags, '-std=c++20', '-fobjc-arc', '-bundle',
+                            str(clean_mm), '-framework', 'Foundation', '-o', str(clean_exe)], check=True)
+            report = self.builder.audit_post_link_macho(clean_exe, otool, nm_tool, allow_exceptions=False)
+            self.assertEqual(report['objc_sync_imports'], 0)
+            self.assertEqual(report['objc_msgsend_stubs'], 0)
+            self.assertEqual(report['cxx_objc_personality_imports'], 0)
+            self.assertEqual(report['forbidden_symbols'], 0)
+
+            # 2. @synchronized (_objc_sync_enter) or selector stubs rejected in release mode
+            sync_mm = td_path / 'sync.mm'
+            sync_exe = td_path / 'SyncBundle'
+            sync_mm.write_text(
+                '#import <Foundation/Foundation.h>\n'
+                'extern "C" int nm_sync_entry(id obj) { @synchronized(obj) { return (int)[obj hash]; } }\n'
+            )
+            subprocess.run([clangxx, '-target', 'arm64e-apple-macos27.0', '-isysroot', sdk,
+                            '-O2', '-std=c++20', '-fobjc-arc', '-bundle',
+                            str(sync_mm), '-framework', 'Foundation', '-o', str(sync_exe)], check=True)
+            with self.assertRaises(SystemExit):
+                self.builder.audit_post_link_macho(sync_exe, otool, nm_tool, allow_exceptions=False)
+            dbg_report = self.builder.audit_post_link_macho(sync_exe, otool, nm_tool, allow_exceptions=True)
+            self.assertGreater(dbg_report['objc_sync_imports'], 0)
+
+            # 3. Vulkan / Turnip / m2v symbols rejected in all modes
+            vk_mm = td_path / 'vk.mm'
+            vk_exe = td_path / 'VkBundle'
+            vk_mm.write_text('extern "C" void vkCreateDevice(void) {}\n')
+            subprocess.run([clangxx, *objcxx_flags, '-std=c++20', '-fobjc-arc', '-bundle',
+                            str(vk_mm), '-o', str(vk_exe)], check=True)
+            with self.assertRaises(SystemExit):
+                self.builder.audit_post_link_macho(vk_exe, otool, nm_tool, allow_exceptions=True)
 
 
 if __name__ == '__main__':

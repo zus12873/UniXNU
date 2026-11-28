@@ -5,20 +5,28 @@ Modes:
   --check-env              Verify host toolchains, SDK private IOGPU, PAC rewriter, and prebuilt
                            arm64e Mesa compiler static archives without compiling.
   --source DIR --dry-run   Ensure/check host environment, inspect NativeMetal source layout, and print build steps.
-  --source DIR             Ensure Mesa compiler archives, build arm64e NativeAdrenoMetal.bundle, 4 KiB-page sign,
-                           and run strict zero-m2v-runtime / zero-Turnip post-link Mach-O audit.
+  --source DIR             Ensure Mesa compiler archives, build arm64e NativeAdrenoMetal.bundle with Switch
+                           release hardening (-O3 -DNDEBUG -fno-exceptions -fno-rtti ...), seed precompiled
+                           macOS 27 desktop .nmir3 shaders into Contents/Resources/air-cache, 4 KiB-page sign,
+                           and run strict post-link Mach-O hygiene audit.
 """
-from pathlib import Path
 import argparse
+import concurrent.futures
+import contextlib
 import hashlib
+import io
 import json
 import os
+from pathlib import Path
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -27,11 +35,25 @@ from mesa_patch_identity import validate_recorded_patches
 DEFAULT_SOURCE = Path(os.environ.get('NATIVE_METAL_DIR') or (ROOT.parent / 'NativeMetal'))
 DEFAULT_OUT = ROOT / 'build/native-metal-plugin-macos27/NativeAdrenoMetal.bundle'
 DEFAULT_MESA_ARM64E = ROOT / 'build/mesa-tu-macos27'
+DEFAULT_MESA_HOST = ROOT / 'build/mesa-compiler-host'
 DEFAULT_MESA_SRC = ROOT / '.cache/mesa-work'
 DEFAULT_WORK = ROOT / 'build/native-metal-v2-work'
+DEFAULT_SEED_CACHE_DIR = ROOT / 'build/native-metal-air-seed-macos27'
+MACOS27_PROFILE = ROOT / 'profiles/os/macos-27.3-26C5035r/profile.toml'
 EXPECTED_MESA_COMMIT = '85fda3b36405bcaea8bffc64aa4f2651dc90770d'
 TRIPLE = 'arm64e-apple-macos27.0'
 RUST_TRIPLE = 'arm64e-apple-darwin'
+
+# Core macOS 27 desktop compositor & UI frameworks whose static fc=0 AIR shaders are pre-seeded into
+# Contents/Resources/air-cache so WindowServer / SecurityAgent / ControlCenter hit precompiled .nmir3 on cold boot.
+CORE_DESKTOP_FRAMEWORK_RELPATHS = (
+    'System/Library/PrivateFrameworks/SkyLight.framework',
+    'System/Library/Frameworks/QuartzCore.framework',
+    'System/Library/PrivateFrameworks/RenderBox.framework',
+    'System/Library/Frameworks/CoreImage.framework',
+    'System/Library/PrivateFrameworks/MediaCoreUI.framework',
+    'System/Library/Frameworks/MediaCoreUI.framework',
+)
 
 # Only Mesa compiler/IR3 static archives — strictly NO src/vulkan/** or libvulkan_freedreno.dylib!
 MESA_COMPILER_ARCHIVES = (
@@ -72,8 +94,11 @@ FORBIDDEN_DYLIB_PATTERNS = (
 FORBIDDEN_SYMBOL_REGEXES = (
     re.compile(r'metal2vulkan_runtime', re.I),
     re.compile(r'^_?vk(Create|Destroy|Allocate|Free|Queue|Cmd|GetInstanceProcAddr|GetDeviceProcAddr|_icd)'),
-    re.compile(r'^_?tu_(device|queue|cmd|cs|bo|image|pipeline|shader|vk)'),
+    re.compile(r'^_?tu_(device|queue|cmd|cs|bo|image|pipeline|shader|shader_compile|vk)'),
 )
+
+OBJC_SYNC_SYMBOLS = frozenset(('_objc_sync_enter', '_objc_sync_exit'))
+CXX_OBJC_PERSONALITY_SYMBOLS = frozenset(('___gxx_personality_v0', '___objc_personality_v0'))
 
 
 def require(ok, msg):
@@ -95,6 +120,94 @@ def find_tool(name, extra_paths=()):
         if cand and Path(cand).is_file():
             return str(Path(cand))
     return None
+
+
+def clean_compiler_env(base_env=None):
+    src = os.environ if base_env is None else base_env
+    return {k: v for k, v in src.items()
+            if not k.startswith(('IR3_', 'FD_MESA_', 'NIR_', 'MESA_SHADER_', 'TU_'))}
+
+
+def compiler_flag_sets(sdk: str, debug: bool = False):
+    """Return (c_flags, cxx_flags, objcxx_flags) for arm64e plugin TUs.
+
+    Release mode matches Switch (0ec74620 / b95bd0c1) and build-adreno-metal-plugin.py (837be218):
+    -O3 -DNDEBUG, disabled C++/ObjC/ARC exceptions, disabled unwind tables & RTTI & stack protector,
+    hidden inline visibility, and direct _objc_msgSend calls (zero __objc_stubs).
+    """
+    base = ['-target', TRIPLE, '-isysroot', sdk]
+    if debug:
+        dbg = [*base, '-O2', '-g', '-fstack-protector-strong']
+        return list(dbg), list(dbg), list(dbg)
+
+    c_flags = [
+        *base,
+        '-O3', '-DNDEBUG',
+        '-fno-exceptions',
+        '-fno-unwind-tables', '-fno-asynchronous-unwind-tables',
+        '-fno-stack-protector',
+    ]
+    cxx_flags = [
+        *base,
+        '-O3', '-DNDEBUG',
+        '-fno-exceptions', '-fno-cxx-exceptions',
+        '-fno-unwind-tables', '-fno-asynchronous-unwind-tables',
+        '-fno-rtti', '-fno-stack-protector',
+        '-fvisibility-inlines-hidden',
+    ]
+    objcxx_flags = [
+        *cxx_flags,
+        '-fno-objc-exceptions', '-fno-objc-arc-exceptions',
+        '-fno-objc-msgsend-selector-stubs',
+    ]
+    return c_flags, cxx_flags, objcxx_flags
+
+
+def extract_mtlb_slice(path: Path) -> bytes | None:
+    """Extract the highest-version AIR MTLB slice from a raw MTLB or FAT32 (0xcafebabe) .metallib file.
+
+    Returns None for non-MTLB files or precompiled Apple GPU binary archives lacking an AIR MTLB slice,
+    matching NativeMetal/cpp/air-to-nir/src/mtlb_parser.cpp slice selection without reading 100+ MiB GPU slices.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    if size < 88:
+        return None
+    with path.open('rb') as f:
+        hdr = f.read(8)
+        if len(hdr) < 8:
+            return None
+        if hdr[:4] == b'MTLB':
+            f.seek(0)
+            return f.read()
+        magic_be, nfat = struct.unpack('>II', hdr)
+        if magic_be != 0xcafebabe or nfat == 0 or nfat > 64 or 8 + nfat * 20 > size:
+            return None
+        archs = f.read(nfat * 20)
+        if len(archs) != nfat * 20:
+            return None
+        best_ver = None
+        best_range = None
+        for i in range(nfat):
+            _, _, off, sz, _ = struct.unpack_from('>IIIII', archs, i * 20)
+            if sz < 88 or off + sz > size:
+                continue
+            f.seek(off)
+            shdr = f.read(16)
+            if len(shdr) < 16 or shdr[:4] != b'MTLB':
+                continue
+            vmaj, vmin = struct.unpack_from('<HH', shdr, 6)
+            omaj, omin = struct.unpack_from('<HH', shdr, 12)
+            ver = (vmaj, vmin, omaj, omin)
+            if best_ver is None or ver > best_ver:
+                best_ver = ver
+                best_range = (off, sz)
+        if best_range is None:
+            return None
+        f.seek(best_range[0])
+        return f.read(best_range[1])
 
 
 def ensure_mesa_compiler_archives(mesa_arm64e: Path, mesa_src: Path):
@@ -133,10 +246,268 @@ def ensure_mesa_compiler_archives(mesa_arm64e: Path, mesa_src: Path):
             validate_recorded_patches(ROOT, mesa_src, pins)
         run([sys.executable, ROOT / 'scripts/build-turnip-darwin.py', '--target', 'macos27', '--configure-only'])
 
-    ninja_env = {k: v for k, v in os.environ.items()
-                 if not k.startswith(('IR3_', 'FD_MESA_', 'NIR_', 'MESA_SHADER_', 'TU_'))}
+    ninja_env = clean_compiler_env()
     ninja_env['PATH'] = f"{ROOT / '.cache/mesa-tools/bin'}:{venv / 'bin'}:{ninja_env.get('PATH', '')}"
     run(['ninja', '-C', mesa_arm64e, *MESA_COMPILER_ARCHIVES], env=ninja_env)
+
+
+def ensure_host_mesa_compiler_archives(mesa_host: Path, mesa_src: Path, tools: dict):
+    """Ensure host-architecture Mesa compiler static archives exist for offline .nmir3 precompilation."""
+    venv = ROOT / '.cache/mesa-venv'
+    ninja_env = clean_compiler_env()
+    ninja_env['PATH'] = f"{ROOT / '.cache/mesa-tools/bin'}:{venv / 'bin'}:{ninja_env.get('PATH', '')}"
+    ninja_env.update(CC=tools['clang'], CXX=tools['clang++'], SDKROOT=tools['sdk'])
+    if not (mesa_host / 'build.ninja').is_file():
+        mesa_host.mkdir(parents=True, exist_ok=True)
+        opts = [
+            '-Dgallium-drivers=', '-Dvulkan-drivers=freedreno', '-Dfreedreno-kmds=darwin',
+            f'-Dtu-darwin-abi-dir={ROOT / "drivers/Adreno740"}', '-Dplatforms=macos',
+            '-Dglx=disabled', '-Degl=disabled', '-Dgbm=disabled', '-Dopengl=false',
+            '-Dgles1=disabled', '-Dgles2=disabled', '-Dllvm=disabled', '-Dshared-glapi=disabled',
+            '-Dxmlconfig=disabled', '-Dshader-cache=enabled', '-Dtools=', '-Dbuild-tests=false',
+            '-Dvideo-codecs=', '-Dvulkan-layers=', '-Dlibunwind=disabled', '-Dlmsensors=disabled',
+            '-Dvalgrind=disabled', '-Dexpat=disabled', '-Dzstd=disabled',
+            '-Dbuildtype=release', '-Db_ndebug=true',
+        ]
+        run([venv / 'bin/meson', 'setup', mesa_host, mesa_src, '--wrap-mode=nodownload', *opts], env=ninja_env)
+    run(['ninja', '-C', mesa_host, *MESA_COMPILER_ARCHIVES], env=ninja_env)
+
+
+def _macos27_root_build_version(root: Path) -> str | None:
+    sv = root / 'System/Library/CoreServices/SystemVersion.plist'
+    if not sv.is_file():
+        return None
+    try:
+        info = plistlib.loads(sv.read_bytes())
+        return str(info.get('ProductBuildVersion', ''))
+    except Exception:
+        return None
+
+
+def _discover_cached_ipsw_os_dmg(expected_sha256: str, expected_build: str) -> Path | None:
+    candidates = []
+    if os.environ.get('UNIXNU_OUT'):
+        candidates.append(Path(os.environ['UNIXNU_OUT']) / 'ipsw' / expected_build)
+    candidates.extend((
+        Path('/Volumes/UniXNUBuild/unixnu-out/ipsw') / expected_build,
+        ROOT / 'out/ipsw' / expected_build,
+    ))
+    for ipsw_dir in candidates:
+        if not ipsw_dir.is_dir():
+            continue
+        for meta_path in sorted(ipsw_dir.glob('*.dmg.json')):
+            try:
+                meta = json.loads(meta_path.read_text())
+            except Exception:
+                continue
+            if meta.get('sha256') == expected_sha256:
+                dmg = meta_path.with_suffix('')
+                if dmg.is_file():
+                    return dmg
+    return None
+
+
+@contextlib.contextmanager
+def resolve_macos27_os_root(explicit_os_root: Path | None):
+    """Yield a read-only macOS 27.3 OS root (explicit path, existing read-only mount, or cached IPSW DMG), or None."""
+    if explicit_os_root is not None:
+        require(explicit_os_root.is_dir(), f'--os-root directory not found: {explicit_os_root}')
+        yield explicit_os_root
+        return
+
+    expected_build = '26C5035r'
+    expected_sha = ''
+    if MACOS27_PROFILE.is_file():
+        prof = tomllib.loads(MACOS27_PROFILE.read_text())
+        expected_build = prof.get('ipsw', {}).get('build', expected_build)
+        expected_sha = prof.get('root', {}).get('os_image_sha256', '')
+
+    # 1. Reuse an already read-only attached macOS 27.3 OS image (e.g. build-boot-runtime.py's os_mount).
+    try:
+        info = plistlib.loads(subprocess.check_output(['hdiutil', 'info', '-plist']))
+    except Exception:
+        info = {}
+    for entry in info.get('images', []):
+        if entry.get('writeable', True):
+            continue
+        for se in entry.get('system-entities', []):
+            mp = se.get('mount-point')
+            if mp and _macos27_root_build_version(Path(mp)) == expected_build:
+                yield Path(mp)
+                return
+
+    # 2. Attach cached IPSW OS DMG read-only if present on the build disk.
+    dmg = _discover_cached_ipsw_os_dmg(expected_sha, expected_build) if expected_sha else None
+    if dmg is None:
+        yield None
+        return
+
+    with tempfile.TemporaryDirectory(prefix='unixnu-nm-os-') as td:
+        mnt = Path(td) / 'os-mount'
+        mnt.mkdir()
+        attached = plistlib.loads(subprocess.check_output([
+            'hdiutil', 'attach', '-readonly', '-nobrowse', '-mountpoint', str(mnt), '-plist', str(dmg)
+        ]))
+        device = attached['system-entities'][0]['dev-entry']
+        try:
+            yield mnt
+        finally:
+            run(['hdiutil', 'detach', device])
+
+
+def ensure_desktop_seed_air_cache_tar(source: Path, mesa_src: Path, mesa_host: Path,
+                                      tools: dict, explicit_os_root: Path | None,
+                                      seed_cache_dir: Path = DEFAULT_SEED_CACHE_DIR) -> Path | None:
+    """Build or reuse a deterministic .nmir3 seed tar.gz for the 5 core macOS 27 desktop frameworks."""
+    air_dir = source / 'cpp/air-to-nir'
+    precomp_cpp = air_dir / 'tools/nm_air_precompile.cpp'
+    air_srcs = sorted((air_dir / 'src').glob('*.cpp')) if (air_dir / 'src').is_dir() else []
+    if not precomp_cpp.is_file() or not air_srcs:
+        return None
+
+    compiler_hash = hashlib.sha256()
+    compiler_hash.update(EXPECTED_MESA_COMMIT.encode())
+    for p in sorted([*air_srcs, *sorted((air_dir / 'include/air_to_nir').glob('*.h*')),
+                     *sorted((air_dir / 'src').glob('*.h*')), precomp_cpp]):
+        if p.is_file():
+            compiler_hash.update(p.relative_to(source).as_posix().encode())
+            compiler_hash.update(p.read_bytes())
+
+    with resolve_macos27_os_root(explicit_os_root) as os_root:
+        if os_root is None:
+            print('[INFO] No macOS 27.3 OS image mounted or cached; skipping automatic .nmir3 desktop seed cache',
+                  flush=True)
+            return None
+
+        slices_by_sha: dict[str, tuple[str, bytes]] = {}
+        for rel_fw in CORE_DESKTOP_FRAMEWORK_RELPATHS:
+            fw_dir = os_root / rel_fw
+            if not fw_dir.is_dir():
+                continue
+            for ml in sorted(fw_dir.rglob('*.metallib')):
+                if not ml.is_file():
+                    continue
+                sl = extract_mtlb_slice(ml)
+                if sl is None:
+                    continue
+                digest = hashlib.sha256(sl).hexdigest()
+                if digest not in slices_by_sha:
+                    slices_by_sha[digest] = (ml.relative_to(os_root).as_posix(), sl)
+
+        if not slices_by_sha:
+            require(explicit_os_root is None,
+                    f'No AIR MTLB desktop .metallib files found under --os-root {os_root}')
+            return None
+
+        seed_key_hasher = compiler_hash.copy()
+        for digest in sorted(slices_by_sha):
+            seed_key_hasher.update(digest.encode())
+        seed_key = seed_key_hasher.hexdigest()
+
+        seed_cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_tar = seed_cache_dir / f'air-cache-{seed_key[:16]}.tar.gz'
+        if cached_tar.is_file() and cached_tar.stat().st_size > 0:
+            print(f'Reusing cached macOS 27 desktop .nmir3 seed archive: {cached_tar}', flush=True)
+            return cached_tar
+
+        ensure_host_mesa_compiler_archives(mesa_host, mesa_src, tools)
+        with tempfile.TemporaryDirectory(prefix='nm-air-seed-', dir=seed_cache_dir) as td:
+            td_path = Path(td)
+            worker = td_path / 'nm_air_precompile'
+            run([
+                tools['clang++'], '-isysroot', tools['sdk'], '-std=c++20', '-O3', '-DNDEBUG',
+                '-Wall', '-Wextra', '-Werror',
+                '-DHAVE_FUNC_ATTRIBUTE_PACKED=1', '-DNM_AIR_HAS_MESA=1',
+                '-DUTIL_ARCH_LITTLE_ENDIAN=1', '-DUTIL_ARCH_BIG_ENDIAN=0',
+                '-DHAVE_PTHREAD=1', '-DHAVE_TIMESPEC_GET=1', '-DHAVE_STRUCT_TIMESPEC=1',
+                '-I', source / 'schema/include',
+                '-I', air_dir / 'include',
+                '-I', air_dir / 'src',
+                '-isystem', mesa_src / 'include',
+                '-isystem', mesa_src / 'src',
+                '-isystem', mesa_src / 'src/compiler',
+                '-isystem', mesa_src / 'src/compiler/nir',
+                '-isystem', mesa_src / 'src/freedreno',
+                '-isystem', mesa_src / 'src/freedreno/common',
+                '-isystem', mesa_src / 'src/freedreno/ir3',
+                '-isystem', mesa_host / 'src',
+                '-isystem', mesa_host / 'src/compiler',
+                '-isystem', mesa_host / 'src/compiler/nir',
+                '-isystem', mesa_host / 'src/freedreno/ir3',
+                '-isystem', mesa_host / 'src/freedreno/isa',
+                *air_srcs,
+                precomp_cpp,
+                *[mesa_host / rel for rel in MESA_COMPILER_ARCHIVES],
+                '-lpthread', '-lz',
+                '-o', worker,
+            ])
+
+            slices_dir = td_path / 'slices'
+            out_cache = td_path / 'air-cache'
+            slices_dir.mkdir()
+            out_cache.mkdir()
+            work_items = []
+            for digest in sorted(slices_by_sha):
+                rel_path, sl_bytes = slices_by_sha[digest]
+                sp = slices_dir / f'{digest}.metallib'
+                sp.write_bytes(sl_bytes)
+                work_items.append((rel_path, sp))
+
+            clean_env = clean_compiler_env()
+
+            def _compile_slice(item):
+                rel_path, sp = item
+                out = subprocess.check_output(
+                    [str(worker), str(sp), '--cache-dir', str(out_cache), '--fs-desc-set-1'],
+                    text=True, env=clean_env,
+                )
+                lines = [ln for ln in out.strip().splitlines() if ln.strip().startswith('{')]
+                require(bool(lines), f'nm_air_precompile emitted no JSON summary for {rel_path}')
+                return rel_path, json.loads(lines[-1])
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+                summaries = list(pool.map(_compile_slice, work_items))
+
+            nmir3_files = sorted(out_cache.rglob('*.nmir3'))
+            require(len(nmir3_files) > 0, 'Desktop seed precompilation produced 0 .nmir3 entries')
+
+            tmp_tar = td_path / 'air-cache.tar.gz'
+            with gzip_deterministic_tar(tmp_tar) as tf:
+                for f in nmir3_files:
+                    data = f.read_bytes()
+                    ti = tarfile.TarInfo(name=f.relative_to(out_cache).as_posix())
+                    ti.size = len(data)
+                    ti.mode = 0o644
+                    ti.mtime = 0
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = ''
+                    ti.gname = ''
+                    tf.addfile(ti, io.BytesIO(data))
+
+            summary_doc = {
+                'seed_key': seed_key,
+                'mesa_commit': EXPECTED_MESA_COMMIT,
+                'unique_mtlb_slices': len(work_items),
+                'nmir3_entries': len(nmir3_files),
+                'raw_nmir3_bytes': sum(f.stat().st_size for f in nmir3_files),
+                'tar_gz_bytes': tmp_tar.stat().st_size,
+                'libraries': [{'path': rel, **rep} for rel, rep in summaries],
+            }
+            (seed_cache_dir / f'air-cache-{seed_key[:16]}.json').write_text(json.dumps(summary_doc, indent=2) + '\n')
+            os.replace(tmp_tar, cached_tar)
+            print(f'Built macOS 27 desktop .nmir3 seed archive ({len(nmir3_files)} entries, '
+                  f'{cached_tar.stat().st_size} bytes) at {cached_tar}', flush=True)
+            return cached_tar
+
+
+@contextlib.contextmanager
+def gzip_deterministic_tar(path: Path):
+    import gzip
+    with path.open('wb') as raw_f:
+        with gzip.GzipFile(filename='', mode='wb', fileobj=raw_f, compresslevel=9, mtime=0) as gz_f:
+            with tarfile.open(mode='w', fileobj=gz_f, format=tarfile.PAX_FORMAT) as tf:
+                yield tf
 
 
 def check_env(mesa_arm64e: Path, mesa_src: Path):
@@ -235,8 +606,8 @@ def check_env(mesa_arm64e: Path, mesa_src: Path):
     }
 
 
-def audit_post_link_macho(exe: Path, otool: str, nm_tool: str):
-    """Strict zero-m2v-runtime / zero-Turnip post-link Mach-O hygiene validator."""
+def audit_post_link_macho(exe: Path, otool: str, nm_tool: str, *, allow_exceptions: bool = False):
+    """Strict zero-m2v-runtime / zero-Turnip / Switch release Mach-O hygiene validator."""
     header = exe.read_bytes()[:16]
     magic, cputype, subtype = (int.from_bytes(header[0:4], 'little'),
                                int.from_bytes(header[4:8], 'little'),
@@ -254,19 +625,54 @@ def audit_post_link_macho(exe: Path, otool: str, nm_tool: str):
             bad_deps.append(f'non-system dylib: {dep}')
     require(not bad_deps, f'Forbidden dylib linkage in NativeAdrenoMetalV2: {bad_deps}')
 
-    undef_syms = capture([nm_tool, '-u', exe]).splitlines()
-    exported_syms = capture([nm_tool, '-gU', exe]).splitlines()
+    load_cmds = capture([otool, '-l', exe])
+    has_objc_stubs_section = bool(re.search(r'^\s*sectname\s+__objc_stubs\s*$', load_cmds, re.M))
+
+    undef_lines = capture([nm_tool, '-u', exe]).splitlines()
+    exported_lines = capture([nm_tool, '-gU', exe]).splitlines()
+    all_lines = capture([nm_tool, exe]).splitlines()
+
+    def _extract_syms(lines):
+        return [ln.strip().split()[-1] for ln in lines if ln.strip()]
+
+    undef_syms = _extract_syms(undef_lines)
+    exported_syms = _extract_syms(exported_lines)
+    all_syms = _extract_syms(all_lines)
+
     bad_syms = []
-    for line in undef_syms + exported_syms:
-        sym = line.strip().split()[-1] if line.strip() else ''
+    for sym in set(undef_syms) | set(exported_syms) | set(all_syms):
         if any(rx.search(sym) for rx in FORBIDDEN_SYMBOL_REGEXES):
             bad_syms.append(sym)
-    require(not bad_syms, f'Forbidden m2v-runtime/Vulkan/Turnip symbols in NativeAdrenoMetalV2: {sorted(set(bad_syms))[:20]}')
-    return {'dylibs': [l.strip().split(' ', 1)[0] for l in deps if l.strip()], 'forbidden_symbols': 0}
+    require(not bad_syms,
+            f'Forbidden m2v-runtime/Vulkan/Turnip symbols in NativeAdrenoMetalV2: {sorted(bad_syms)[:20]}')
+
+    objc_sync_syms = sorted(s for s in set(undef_syms) if s in OBJC_SYNC_SYMBOLS)
+    personality_syms = sorted(s for s in set(undef_syms) if s in CXX_OBJC_PERSONALITY_SYMBOLS)
+    selector_stub_syms = sorted(s for s in (set(undef_syms) | set(all_syms)) if s.startswith('_objc_msgSend$'))
+    selector_stub_count = len(selector_stub_syms) + (1 if has_objc_stubs_section and not selector_stub_syms else 0)
+
+    if not allow_exceptions:
+        require(not objc_sync_syms,
+                f'Forbidden @synchronized (_objc_sync_*) imports in release NativeAdrenoMetalV2: {objc_sync_syms}')
+        require(selector_stub_count == 0 and not has_objc_stubs_section,
+                f'Forbidden _objc_msgSend$ selector stubs (__objc_stubs={has_objc_stubs_section}) in release '
+                f'NativeAdrenoMetalV2: {selector_stub_syms[:10]}')
+        require(not personality_syms,
+                f'Forbidden C++/ObjC exception personality imports in release NativeAdrenoMetalV2: {personality_syms}')
+
+    return {
+        'dylibs': [l.strip().split(' ', 1)[0] for l in deps if l.strip()],
+        'forbidden_symbols': 0,
+        'objc_sync_imports': len(objc_sync_syms),
+        'objc_msgsend_stubs': selector_stub_count,
+        'cxx_objc_personality_imports': len(personality_syms),
+    }
 
 
 def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Path,
-                 rust_crate: str, work: Path, dry_run: bool, air_cache_tar: Path | None = None):
+                 rust_crate: str, work: Path, dry_run: bool, air_cache_tar: Path | None = None,
+                 debug: bool = False, os_root: Path | None = None, no_seed_cache: bool = False,
+                 mesa_host: Path = DEFAULT_MESA_HOST):
     if not dry_run:
         ensure_mesa_compiler_archives(mesa_arm64e, mesa_src)
     env_report = check_env(mesa_arm64e, mesa_src)
@@ -299,8 +705,10 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
     elif (source / '.driver-rev').is_file():
         driver_rev = (source / '.driver-rev').read_text().strip()
 
+    c_flags, cxx_flags, objcxx_flags = compiler_flag_sets(tools['sdk'], debug=debug)
     print(json.dumps({
         'mode': 'dry-run' if dry_run else 'build',
+        'build_profile': 'debug' if debug else 'release',
         'source': str(source),
         'driver_rev': driver_rev,
         'rust_manifest': str(rust_manifest),
@@ -336,9 +744,8 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
          rust_lib, rust_lib_pac])
 
     # 3. Compile RustPacBoundary.c, cpp/pm4-a740, cpp/compiler-shim, cpp/air-to-nir
-    common_flags = ['-target', TRIPLE, '-isysroot', tools['sdk'], '-O2', '-g', '-fstack-protector-strong']
     pac_obj = obj_dir / 'RustPacBoundary.o'
-    run([tools['clang'], *common_flags, '-std=c11', '-Wall', '-Wextra', '-Werror', '-c', pac_c, '-o', pac_obj])
+    run([tools['clang'], *c_flags, '-std=c11', '-Wall', '-Wextra', '-Werror', '-c', pac_c, '-o', pac_obj])
 
     pm4_objs = []
     pm4_inc = [
@@ -349,7 +756,7 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
     ]
     for src in pm4_srcs:
         obj = obj_dir / f'pm4_{src.stem}.o'
-        run([tools['clang++'], *common_flags, '-std=c++20', '-Wall', '-Wextra', '-Werror',
+        run([tools['clang++'], *cxx_flags, '-std=c++20', '-Wall', '-Wextra', '-Werror',
              *pm4_inc, '-c', src, '-o', obj])
         pm4_objs.append(obj)
     pm4_lib = work / 'libpm4_a740.a'
@@ -385,10 +792,10 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
     for src in shim_srcs:
         obj = obj_dir / f'shim_{src.stem}.o'
         if src.suffix == '.c':
-            run([tools['clang'], *common_flags, '-std=c11', '-DNM_COMPILER_HAS_MESA=1', *mesa_abi_defs,
+            run([tools['clang'], *c_flags, '-std=c11', '-DNM_COMPILER_HAS_MESA=1', *mesa_abi_defs,
                  '-I', schema_inc, '-I', shim_dir / 'include', *mesa_inc, '-c', src, '-o', obj])
         else:
-            run([tools['clang++'], *common_flags, '-std=c++20', '-DNM_COMPILER_HAS_MESA=1', *mesa_abi_defs,
+            run([tools['clang++'], *cxx_flags, '-std=c++20', '-DNM_COMPILER_HAS_MESA=1', *mesa_abi_defs,
                  '-I', schema_inc, '-I', shim_dir / 'include', *mesa_inc, '-c', src, '-o', obj])
         shim_objs.append(obj)
     shim_lib = None
@@ -404,7 +811,7 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
         air_objs = []
         for src in air_srcs:
             obj = obj_dir / f'air_{src.stem}.o'
-            run([tools['clang++'], *common_flags, '-std=c++20', '-Wall', '-Wextra', '-Werror',
+            run([tools['clang++'], *cxx_flags, '-std=c++20', '-Wall', '-Wextra', '-Werror',
                  '-DNM_AIR_HAS_MESA=1', *mesa_abi_defs,
                  '-I', schema_inc, '-I', air_dir / 'include', '-I', air_dir / 'src',
                  *mesa_inc, '-c', src, '-o', obj])
@@ -424,7 +831,7 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
     link_map = work / 'NativeAdrenoMetal.map'
 
     link_cmd = [
-        tools['clang++'], *common_flags, '-std=c++20', '-fobjc-arc', '-Wno-deprecated-declarations', '-bundle',
+        tools['clang++'], *objcxx_flags, '-std=c++20', '-fobjc-arc', '-Wno-deprecated-declarations', '-bundle',
         '-I', ROOT / 'drivers/Adreno740',
         '-I', ROOT / 'drivers/GopFramebuffer',
         '-I', schema_inc,
@@ -444,8 +851,10 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
     ]
     run(link_cmd)
 
-    # 5. Rewrite Rust indirect branches BEFORE strip & codesign; keep dSYM beside bundle, not inside ramdisk
+    # 5. Rewrite Rust indirect branches & audit pre-strip symbols BEFORE strip & codesign;
+    #    keep dSYM beside bundle (if generated under --debug), never inside ramdisk.
     run([sys.executable, tools['rust_pac_rewrite'], exe, link_map, rust_lib_pac.name])
+    audit_post_link_macho(exe, tools['otool'], tools['nm'], allow_exceptions=debug)
     run([tools['strip'], '-x', exe])
     dsym = code_dir / 'NativeAdrenoMetal.dSYM'
     if dsym.exists():
@@ -453,7 +862,7 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
         shutil.rmtree(dsym_dst, ignore_errors=True)
         shutil.move(str(dsym), str(dsym_dst))
 
-    # 6. Emit Info.plist + gpu-build.json + 4 KiB-page codesign
+    # 6. Emit Info.plist + pre-seeded air-cache + gpu-build.json + 4 KiB-page codesign
     (out_bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps({
         'CFBundleIdentifier': 'org.blu-sharky.NativeAdrenoMetal',
         'CFBundleExecutable': 'NativeAdrenoMetal',
@@ -464,14 +873,19 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
         'NSPrincipalClass': 'NativeAdrenoMetalDevice',
     }, fmt=plistlib.FMT_XML))
 
+    effective_air_tar = air_cache_tar
+    if effective_air_tar is None and not no_seed_cache:
+        effective_air_tar = ensure_desktop_seed_air_cache_tar(
+            source, mesa_src, mesa_host, tools, os_root)
+
     air_cache_entries = 0
     air_cache_tar_sha256 = None
-    if air_cache_tar is not None:
-        require(air_cache_tar.is_file(), f'Missing --air-cache-tar: {air_cache_tar}')
-        air_cache_tar_sha256 = hashlib.sha256(air_cache_tar.read_bytes()).hexdigest()
+    if effective_air_tar is not None:
+        require(effective_air_tar.is_file(), f'Missing --air-cache-tar: {effective_air_tar}')
+        air_cache_tar_sha256 = hashlib.sha256(effective_air_tar.read_bytes()).hexdigest()
         cache_dst = res_dir / 'air-cache'
         cache_dst.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(air_cache_tar, 'r:*') as tf:
+        with tarfile.open(effective_air_tar, 'r:*') as tf:
             for member in tf.getmembers():
                 rel = Path(member.name)
                 require(not rel.is_absolute() and '..' not in rel.parts,
@@ -489,20 +903,24 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
                     target.chmod(0o644)
                     if target.suffix == '.nmir3':
                         air_cache_entries += 1
-        require(air_cache_entries > 0, f'No .nmir3 entries found in {air_cache_tar}')
+        require(air_cache_entries > 0, f'No .nmir3 entries found in {effective_air_tar}')
         print(f'Seeded {air_cache_entries} precompiled .nmir3 entries into {cache_dst}', flush=True)
 
-    hygiene = audit_post_link_macho(exe, tools['otool'], tools['nm'])
+    hygiene = audit_post_link_macho(exe, tools['otool'], tools['nm'], allow_exceptions=debug)
     gpu_build = {
         'backend': 'native_adreno740',
         'driver': 'NativeAdrenoMetalV2',
         'driver_rev': driver_rev,
         'target': 'macos27',
+        'build_mode': 'debug' if debug else 'release',
         'mesa_compiler_commit': EXPECTED_MESA_COMMIT,
         'm2v_runtime': False,
         'turnip_runtime': False,
         'unsigned_executable_sha256': hashlib.sha256(exe.read_bytes()).hexdigest(),
         'linked_dylibs': hygiene['dylibs'],
+        'objc_sync_imports': hygiene['objc_sync_imports'],
+        'objc_msgsend_stubs': hygiene['objc_msgsend_stubs'],
+        'cxx_objc_personality_imports': hygiene['cxx_objc_personality_imports'],
         'air_cache_entries': air_cache_entries,
         'air_cache_tar_sha256': air_cache_tar_sha256,
     }
@@ -521,7 +939,8 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
         'signed_executable_sha256': hashlib.sha256(exe.read_bytes()).hexdigest(),
     }
     (out_bundle.parent / 'bundle-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
-    print(f'PASS - built & verified NativeAdrenoMetalV2 bundle at {out_bundle} (CDHash={cdhash})', flush=True)
+    print(f'PASS - built & verified NativeAdrenoMetalV2 bundle at {out_bundle} '
+          f'(CDHash={cdhash}, air_cache_entries={air_cache_entries})', flush=True)
 
 
 def main():
@@ -532,8 +951,16 @@ def main():
                         help='Output NativeAdrenoMetal.bundle path')
     parser.add_argument('--air-cache-tar', type=Path, default=None,
                         help='Optional precompiled .nmir3 tar.gz to seed into Contents/Resources/air-cache')
+    parser.add_argument('--os-root', type=Path, default=None,
+                        help='Optional mounted macOS 27 OS root for automatic desktop .nmir3 seed precompilation')
+    parser.add_argument('--no-seed-cache', action='store_true',
+                        help='Skip automatic macOS 27 desktop .nmir3 seed cache generation')
+    parser.add_argument('--debug', action='store_true',
+                        help='Build with -O2 -g debug flags instead of Switch release hardening (-O3 -fno-exceptions)')
     parser.add_argument('--mesa-arm64e', type=Path, default=DEFAULT_MESA_ARM64E,
                         help='arm64e Mesa compiler build dir')
+    parser.add_argument('--mesa-host', type=Path, default=DEFAULT_MESA_HOST,
+                        help='Host Mesa compiler build dir for offline .nmir3 seed precompilation')
     parser.add_argument('--mesa-src', type=Path, default=DEFAULT_MESA_SRC,
                         help='Pinned Mesa source checkout')
     parser.add_argument('--work', type=Path, default=DEFAULT_WORK,
@@ -554,10 +981,20 @@ def main():
         print('PASS - macOS host environment is ready for NativeAdrenoMetalV2 arm64e builds')
         return
 
-    build_bundle(args.source.expanduser().resolve(), args.out.expanduser().resolve(),
-                 args.mesa_arm64e.expanduser().resolve(), args.mesa_src.expanduser().resolve(),
-                 args.rust_crate, args.work.expanduser().resolve(), args.dry_run,
-                 args.air_cache_tar.expanduser().resolve() if args.air_cache_tar else None)
+    build_bundle(
+        args.source.expanduser().resolve(),
+        args.out.expanduser().resolve(),
+        args.mesa_arm64e.expanduser().resolve(),
+        args.mesa_src.expanduser().resolve(),
+        args.rust_crate,
+        args.work.expanduser().resolve(),
+        args.dry_run,
+        args.air_cache_tar.expanduser().resolve() if args.air_cache_tar else None,
+        debug=args.debug,
+        os_root=args.os_root.expanduser().resolve() if args.os_root else None,
+        no_seed_cache=args.no_seed_cache,
+        mesa_host=args.mesa_host.expanduser().resolve(),
+    )
 
 
 if __name__ == '__main__':
