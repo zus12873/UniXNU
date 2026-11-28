@@ -1190,7 +1190,12 @@ class SidecarController:
                     "--window-size=1120,760",
                 ])
             else:
-                args.extend(["--headless=new", self._launch_url()])
+                args.extend([
+                    "--headless=new",
+                    "--window-size=64,64",
+                    "--blink-settings=imagesEnabled=false",
+                    self._launch_url(),
+                ])
             self._proc = _SpawnedProcess(args)
             _atomic_write_secret(self.state_dir / "chrome.pid", f"{self._proc.pid}\n")
             self._cdp_http = f"http://127.0.0.1:{port}"

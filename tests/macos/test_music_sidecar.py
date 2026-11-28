@@ -1339,6 +1339,65 @@ setTimeout(() => { console.log(JSON.stringify({ state: mk.playbackState, log }))
         self.assertFalse(ctrl._session_open, "Chrome should be reaped once idle with no live client PID")
         self.assertIn("teardown chrome: idle", _log_text(state_dir))
 
+    def test_chrome_launch_flags_shrink_headless_rasterization_without_touching_login_window(self):
+        spawned_argv: list[list[str]] = []
+        orig_spawn = SIDECAR._SpawnedProcess
+        orig_auto_warm = SIDECAR.SidecarController.AUTO_WARM_DELAY
+
+        class FakeSpawnedProcess:
+            pid = 424242
+
+            def __init__(self, args: list[str]):
+                spawned_argv.append(list(args))
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=4.0):
+                return 0
+
+        SIDECAR._SpawnedProcess = FakeSpawnedProcess
+        SIDECAR.SidecarController.AUTO_WARM_DELAY = -1.0
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                fake_chrome = base / "Fake Chrome"
+                fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_chrome.chmod(0o755)
+                state_dir = base / "sidecar-flags"
+                ctrl = SIDECAR.SidecarController(state_dir=state_dir, chrome_bin=str(fake_chrome))
+                self.addCleanup(ctrl.shutdown)
+                ctrl.ATTACH_TIMEOUT = 0.05
+
+                self.assertFalse(ctrl._ensure_chrome(login_window=False))
+                self.assertEqual(len(spawned_argv), 1)
+                headless_args = spawned_argv[0]
+                self.assertIn("--headless=new", headless_args)
+                self.assertIn("--window-size=64,64", headless_args)
+                self.assertIn("--blink-settings=imagesEnabled=false", headless_args)
+                self.assertIn("--disable-renderer-backgrounding", headless_args)
+                self.assertNotIn("--window-size=1120,760", headless_args)
+
+                ctrl._relaunch_after = 0.0
+                ctrl._launch_backoff = 0.0
+                self.assertFalse(ctrl._ensure_chrome(login_window=True))
+                self.assertEqual(len(spawned_argv), 2)
+                login_args = spawned_argv[1]
+                self.assertNotIn("--headless=new", login_args)
+                self.assertIn("--window-size=1120,760", login_args)
+                self.assertNotIn("--window-size=64,64", login_args)
+                self.assertFalse(any("imagesEnabled=false" in a for a in login_args), login_args)
+                self.assertTrue(any(a.startswith("--app=") for a in login_args), login_args)
+        finally:
+            SIDECAR._SpawnedProcess = orig_spawn
+            SIDECAR.SidecarController.AUTO_WARM_DELAY = orig_auto_warm
+
 
 if __name__ == "__main__":
     unittest.main()
