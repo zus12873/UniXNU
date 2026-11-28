@@ -24,6 +24,7 @@ parser.add_argument('--no-replay', action='store_true', help='omit the optional 
 parser.add_argument('--translator-source', type=Path, help='use an existing pinned and patched translator checkout')
 parser.add_argument('--reuse-bridge', action='store_true', help='reuse the matching Rust archive for a frontend relink')
 parser.add_argument('--check-runtime-draws', action='store_true', help='enable runtime draw-state comparison diagnostics')
+parser.add_argument('--turnip', type=Path, help='use an explicit built libvulkan_freedreno.dylib path')
 args = parser.parse_args()
 MACOS = args.target == 'macos27'
 # IOS27 marks the arm64e builds (iPadOS 27 and macOS 27): pointer authentication, the PAC bridge and the arm64e checks.
@@ -40,18 +41,28 @@ if OUT.exists():
 code_dir.mkdir(parents=True)
 resources.mkdir(parents=True, exist_ok=True)
 sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx' if MACOS else 'iphoneos', '--show-sdk-path'], text=True).strip()
-base = ['xcrun', 'clang', '-target', {'ios': 'arm64-apple-ios17.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target], '-isysroot', sdk, '-O2', '-g', '-Wall', '-Wextra', '-Werror',
+target_triple = {'ios': 'arm64-apple-ios17.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target]
+base = ['xcrun', 'clang', '-target', target_triple, '-isysroot', sdk, '-O2', '-g', '-Wall', '-Wextra', '-Werror',
         '-fstack-protector-strong']
+plugin_c = ['xcrun', 'clang', '-target', target_triple, '-isysroot', sdk, '-O3', '-DNDEBUG', '-fno-exceptions',
+            '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fno-stack-protector', '-Wall', '-Wextra', '-Werror']
+plugin_cxx = ['xcrun', 'clang++', '-target', target_triple, '-isysroot', sdk, '-O3', '-DNDEBUG', '-fno-exceptions',
+              '-fno-objc-exceptions', '-fno-cxx-exceptions', '-fno-objc-arc-exceptions', '-fno-unwind-tables',
+              '-fno-asynchronous-unwind-tables', '-fno-rtti', '-fno-stack-protector', '-fvisibility-inlines-hidden',
+              '-fno-objc-msgsend-selector-stubs', '-Wall', '-Wextra', '-Werror']
 source_hash = hashlib.sha256()
 for path in sorted((ROOT / 'drivers/AdrenoMetal').rglob('*')):
     if path.is_file() and '.git' not in path.parts and path.relative_to(ROOT / 'drivers/AdrenoMetal').parts[0] != 'tools' and path.suffix in ('.h','.mm','.cpp','.rs','.patch'):
         source_hash.update(str(path.relative_to(ROOT / 'drivers/AdrenoMetal')).encode())
         source_hash.update(path.read_bytes())
 metal_build_id = source_hash.hexdigest()
-base += ['-DNATIVE_METAL_BUILD_ID="' + metal_build_id + '"']
+build_id_define = '-DNATIVE_METAL_BUILD_ID="' + metal_build_id + '"'
+base.append(build_id_define)
+plugin_c.append(build_id_define)
+plugin_cxx.append(build_id_define)
 (resources / 'gpu-build.json').write_text(json.dumps({'metal_source_sha256': metal_build_id, 'target': args.target}, indent=2)+'\n')
 VULKAN_INCLUDE = ROOT / '.cache/mesa-work/include'
-TURNIP = ROOT / 'build' / ('mesa-tu-' + args.target) / 'src/freedreno/vulkan/libvulkan_freedreno.dylib'
+TURNIP = args.turnip.resolve() if args.turnip else (ROOT / 'build' / ('mesa-tu-' + args.target) / 'src/freedreno/vulkan/libvulkan_freedreno.dylib')
 turnip_profile = TURNIP.parents[3] / 'builtin-build-profile.json'
 if turnip_profile.is_file():
     manifest = json.loads((resources / 'gpu-build.json').read_text())
@@ -100,17 +111,17 @@ if IOS27:
     subprocess.run([objcopy, *[f'--redefine-sym={a}={b}' for a, b in PAC_RENAMES.items()], BRIDGE, pac_bridge], check=True)
     BRIDGE = pac_bridge
     boundary = OUT / 'RustPacBoundary.o'
-    subprocess.run([*base, '-std=c11', '-I', VULKAN_INCLUDE, '-c', ROOT / 'drivers/AdrenoMetal/bridge/RustPacBoundary.c', '-o', boundary],
+    subprocess.run([*plugin_c, '-std=c11', '-I', VULKAN_INCLUDE, '-c', ROOT / 'drivers/AdrenoMetal/bridge/RustPacBoundary.c', '-o', boundary],
                    check=True)
     link_extra = [boundary, '-Wl,-map,' + str(OUT / 'NativeAdrenoMetal.map')]
 pm4 = OUT / 'AdrenoPM4.o'
-subprocess.run([*base, '-std=c11', '-c', ROOT / 'kits/AdrenoPM4/AdrenoPM4.c', '-o', pm4], check=True)
+subprocess.run([*plugin_c, '-std=c11', '-c', ROOT / 'kits/AdrenoPM4/AdrenoPM4.c', '-o', pm4], check=True)
 exe = code_dir / 'NativeAdrenoMetal'
 # The OS image's .metallib paths (build/prime-list.txt, one per line), carried in the executable's __DATA,__primelist section as well: the
 # render server's sandbox may refuse to read the list file beside the bundle, and the plugin then primes from this copy (PrimeShaders.h).
 PRIME_LIST = ROOT / 'build/prime-list.txt'
 prime_section = [f'-Wl,-sectcreate,__DATA,__primelist,{PRIME_LIST}'] if PRIME_LIST.is_file() and not MACOS else []
-subprocess.run([*(['xcrun', 'clang++'] + base[2:]), '-std=c++17', '-fobjc-arc', '-Wno-deprecated-declarations', '-bundle',
+subprocess.run([*plugin_cxx, '-std=c++17', '-fobjc-arc', '-Wno-deprecated-declarations', '-bundle',
                 '-I', ROOT / 'drivers/Adreno740', '-I', ROOT / 'kits/AdrenoPM4', '-I', VULKAN_INCLUDE, '-I', ROOT / 'build/turnip-smoke',
                 '-x', 'objective-c++', ROOT / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm',
                 ROOT / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm', '-x', 'none', pm4, BRIDGE,

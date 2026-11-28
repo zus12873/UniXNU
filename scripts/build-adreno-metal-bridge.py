@@ -49,6 +49,12 @@ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
     # Carry per-command-buffer scoped host-import alias pointers and modes onto the runtime's submit thread and bracket
     # eligible vkQueueSubmit2 calls so Turnip submits scoped maintenance lists on runtime-v2.
     'runtime-scoped-host-submit.patch',
+    # Read dynamic-library compile keys from stated module HASH tags and defer container SHA-256 until content_hash() is read.
+    'translator-dynamic-library-code-identity.patch',
+    # Prune fragment color_writes to written/zeroed attachments and normalize all-Device channel rules across key/lowering/link.
+    'translator-prune-fragment-color-writes.patch',
+    # Lower undef and poison pointer operands in arena, blob, and handle phis for guarded MPS/compositor branches.
+    'translator-lower-undef-pointer-phis.patch',
 ]]
 
 
