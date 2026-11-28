@@ -44,6 +44,7 @@ namespace {
 
 const void *kBridgedAdamIDKey = &kBridgedAdamIDKey;
 const void *kBridgedDurationKey = &kBridgedDurationKey;
+const void *kITMPPlayerItemKey = &kITMPPlayerItemKey;
 
 thread_local __unsafe_unretained NSURL *tl_silentAssetOverrideURL = nil;
 thread_local bool tl_forceUnbridged = false;
@@ -1017,6 +1018,7 @@ using IMP_Void = void (*)(id, SEL);
 using IMP_HLS = void (*)(id, SEL, id, id, BOOL);
 using IMP_Seek = void (*)(id, SEL, CMTime, CMTime, CMTime, void (^)(BOOL));
 using IMP_Float = void (*)(id, SEL, float);
+using IMP_ReplaceItem = void (*)(id, SEL, AVPlayerItem *);
 
 IMP_Void g_orig_ITMP_createAVAsset = nullptr;
 IMP_Void g_orig_ITMP_createAVPlayerItem = nullptr;
@@ -1030,6 +1032,10 @@ IMP_Float g_orig_AVPlayer_setRate = nullptr;
 IMP_Void g_orig_AVPlayer_play = nullptr;
 IMP_Void g_orig_AVPlayer_pause = nullptr;
 IMP_Float g_orig_AVPlayer_setVolume = nullptr;
+IMP_ReplaceItem g_orig_AVPlayer_replaceCurrentItem = nullptr;
+IMP_ReplaceItem g_orig_AVQueuePlayer_replaceCurrentItem = nullptr;
+IMP_Void g_orig_AVQueuePlayer_advanceToNextItem = nullptr;
+IMP_Void g_orig_AVQueuePlayer_removeAllItems = nullptr;
 IMP_Float g_orig_ITMPC_setRelVol = nullptr;
 IMP_Float g_orig_MPC_setRelVol = nullptr;
 
@@ -1105,11 +1111,14 @@ void swz_ITMP_createAVAsset(id self, SEL _cmd) {
 
 void swz_ITMP_createAVPlayerItem(id self, SEL _cmd) {
     g_orig_ITMP_createAVPlayerItem(self, _cmd);
+    AVPlayerItem *pi = extractPlayerItem(self);
+    if (pi) {
+        objc_setAssociatedObject(pi, kITMPPlayerItemKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     int64_t adamID = resolveBridgedAdamID(self);
     if (adamID <= 0) {
         return;
     }
-    AVPlayerItem *pi = extractPlayerItem(self);
     if (pi) {
         objc_setAssociatedObject(pi, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSNumber *dur = objc_getAssociatedObject(self, kBridgedDurationKey);
@@ -1158,6 +1167,10 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay, 
 
 void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
     g_orig_ITMP_didBecomeActive(self, _cmd);
+    AVPlayerItem *pi = extractPlayerItem(self);
+    if (pi) {
+        objc_setAssociatedObject(pi, kITMPPlayerItemKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     int64_t adamID = resolveBridgedAdamID(self);
     if (adamID <= 0) {
         bool shouldStop = false;
@@ -1178,7 +1191,6 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
         }
         return;
     }
-    AVPlayerItem *pi = extractPlayerItem(self);
     if (pi) {
         objc_setAssociatedObject(pi, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         double curSec = CMTimeGetSeconds(pi.currentTime);
@@ -1232,10 +1244,21 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
     NSNumber *itemAdam = cur ? objc_getAssociatedObject(cur, kBridgedAdamIDKey) : nil;
     int64_t adamID = itemAdam ? itemAdam.longLongValue : 0;
     if (adamID <= 0) {
+        // Music.app creates separate AVPlayer/AVQueuePlayer instances (via AVPlayerLooper) for
+        // muted looping animated album/playlist artwork clips. Never let a foreign non-ITMP
+        // AVPlayer overwrite observedPlayer or stop active bridged audio.
+        bool isITMPItem = cur && (objc_getAssociatedObject(cur, kITMPPlayerItemKey) != nil);
         bool shouldStop = false;
         {
             UnfairLockGuard guard(g_lock);
-            weakStateLocked().observedPlayer = player;
+            AVPlayer *obs = weakStateLocked().observedPlayer;
+            if (obs == nil && isITMPItem) {
+                obs = player;
+                weakStateLocked().observedPlayer = player;
+            }
+            if (obs == nil || player != obs) {
+                return;
+            }
             if (g_activeAdamID != 0 && (cur != nil || !playing || weakStateLocked().activePlayerItem == nil)) {
                 g_activeAdamID = 0;
                 weakStateLocked().activePlayerItem = nil;
@@ -1279,6 +1302,68 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
     }
 }
 
+void maybeStopOnObservedPlayerItemChange(AVPlayer *player, AVPlayerItem *prevItem) {
+    if (!player) {
+        return;
+    }
+    AVPlayerItem *cur = player.currentItem;
+    NSNumber *itemAdam = cur ? objc_getAssociatedObject(cur, kBridgedAdamIDKey) : nil;
+    int64_t adamID = itemAdam ? itemAdam.longLongValue : 0;
+    if (adamID > 0) {
+        return;
+    }
+    bool shouldStop = false;
+    {
+        UnfairLockGuard guard(g_lock);
+        AVPlayer *obs = weakStateLocked().observedPlayer;
+        if (obs == nil || player != obs) {
+            return;
+        }
+        AVPlayerItem *activeItem = weakStateLocked().activePlayerItem;
+        if (g_activeAdamID != 0 &&
+            (cur != nil || prevItem == activeItem || activeItem == nil || player.rate <= 0.01f)) {
+            g_activeAdamID = 0;
+            weakStateLocked().activePlayerItem = nil;
+            g_hasSentPlayState = false;
+            g_lastSentPlaying = false;
+            g_playMismatchSinceMono = 0.0;
+            clearPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked());
+            shouldStop = true;
+        }
+    }
+    if (shouldStop) {
+        postSidecarCommandAsync(@{@"cmd": @"stop"});
+    }
+}
+
+void swz_AVPlayer_replaceCurrentItem(id self, SEL _cmd, AVPlayerItem *item) {
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *prevItem = player ? player.currentItem : nil;
+    g_orig_AVPlayer_replaceCurrentItem(self, _cmd, item);
+    maybeStopOnObservedPlayerItemChange(player, prevItem);
+}
+
+void swz_AVQueuePlayer_replaceCurrentItem(id self, SEL _cmd, AVPlayerItem *item) {
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *prevItem = player ? player.currentItem : nil;
+    g_orig_AVQueuePlayer_replaceCurrentItem(self, _cmd, item);
+    maybeStopOnObservedPlayerItemChange(player, prevItem);
+}
+
+void swz_AVQueuePlayer_advanceToNextItem(id self, SEL _cmd) {
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *prevItem = player ? player.currentItem : nil;
+    g_orig_AVQueuePlayer_advanceToNextItem(self, _cmd);
+    maybeStopOnObservedPlayerItemChange(player, prevItem);
+}
+
+void swz_AVQueuePlayer_removeAllItems(id self, SEL _cmd) {
+    AVPlayer *player = static_cast<AVPlayer *>(self);
+    AVPlayerItem *prevItem = player ? player.currentItem : nil;
+    g_orig_AVQueuePlayer_removeAllItems(self, _cmd);
+    maybeStopOnObservedPlayerItemChange(player, prevItem);
+}
+
 void swz_AVPlayer_setRate(id self, SEL _cmd, float rate) {
     g_orig_AVPlayer_setRate(self, _cmd, rate);
     notifyPlayerRate(static_cast<AVPlayer *>(self), rate);
@@ -1315,10 +1400,19 @@ void forwardVolume(float vol) {
 void swz_AVPlayer_setVolume(id self, SEL _cmd, float vol) {
     g_orig_AVPlayer_setVolume(self, _cmd, vol);
     AVPlayer *player = static_cast<AVPlayer *>(self);
-    AVPlayerItem *cur = player.currentItem;
-    if (cur && objc_getAssociatedObject(cur, kBridgedAdamIDKey) != nil) {
-        forwardVolume(vol);
+    AVPlayerItem *cur = player ? player.currentItem : nil;
+    NSNumber *adamObj = cur ? objc_getAssociatedObject(cur, kBridgedAdamIDKey) : nil;
+    if (!adamObj || adamObj.longLongValue <= 0) {
+        return;
     }
+    {
+        UnfairLockGuard guard(g_lock);
+        AVPlayer *obs = weakStateLocked().observedPlayer;
+        if (obs != nil && player != obs) {
+            return;
+        }
+    }
+    forwardVolume(vol);
 }
 
 void swz_ITMPC_setRelVol(id self, SEL _cmd, float vol) {
@@ -1664,6 +1758,18 @@ void installMusicBridgeHooks() {
         hookMethod([AVPlayer class], @selector(play), swz_AVPlayer_play, &g_orig_AVPlayer_play);
         hookMethod([AVPlayer class], @selector(pause), swz_AVPlayer_pause, &g_orig_AVPlayer_pause);
         hookMethod([AVPlayer class], @selector(setVolume:), swz_AVPlayer_setVolume, &g_orig_AVPlayer_setVolume);
+        SEL replaceSel = @selector(replaceCurrentItemWithPlayerItem:);
+        Method avReplace = class_getInstanceMethod([AVPlayer class], replaceSel);
+        Method qpReplace = class_getInstanceMethod([AVQueuePlayer class], replaceSel);
+        hookMethod([AVPlayer class], replaceSel, swz_AVPlayer_replaceCurrentItem, &g_orig_AVPlayer_replaceCurrentItem);
+        if (qpReplace && qpReplace != avReplace) {
+            hookMethod([AVQueuePlayer class], replaceSel,
+                       swz_AVQueuePlayer_replaceCurrentItem, &g_orig_AVQueuePlayer_replaceCurrentItem);
+        }
+        hookMethod([AVQueuePlayer class], @selector(advanceToNextItem),
+                   swz_AVQueuePlayer_advanceToNextItem, &g_orig_AVQueuePlayer_advanceToNextItem);
+        hookMethod([AVQueuePlayer class], @selector(removeAllItems),
+                   swz_AVQueuePlayer_removeAllItems, &g_orig_AVQueuePlayer_removeAllItems);
 
         hookMethod(objc_getClass("ITMPCPlaybackEngine"), sel_registerName("setRelativeVolume:"),
                    swz_ITMPC_setRelVol, &g_orig_ITMPC_setRelVol);

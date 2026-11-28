@@ -158,22 +158,114 @@ int main(void) {
         assert(localItem.protectedPrepCalls == 1);
         assert([localItem.asset.URL.path isEqualToString:localWav]);
 
-        // 3. Paused restore on launch (_didBecomeActivePlayerItem while paused) must NOT auto-play until [qp play]!
-        AVQueuePlayer *qp = [AVQueuePlayer queuePlayerWithItems:@[streamItem.playerItem, localItem.playerItem]];
+        // 3. Foreign animated-artwork AVPlayer/AVQueuePlayer BEFORE primary AVQueuePlayer starts:
+        //    must NOT poison observedPlayer (which would cause paused restore to send play=YES),
+        //    must NOT mute desired volume (setMuted:YES / setVolume:0.0), and must NOT send stop!
+        NSURL *localWavURL = [NSURL fileURLWithPath:localWav];
+        AVQueuePlayer *foreignQueueBefore = [AVQueuePlayer queuePlayerWithItems:@[
+            [AVPlayerItem playerItemWithURL:localWavURL]
+        ]];
+        AVPlayer *foreignPlainBefore = [AVPlayer playerWithPlayerItem:[AVPlayerItem playerItemWithURL:localWavURL]];
+        [foreignQueueBefore setMuted:YES];
+        [foreignQueueBefore setVolume:0.0f];
+        [foreignQueueBefore play];
+        [foreignQueueBefore setRate:1.0f];
+        [foreignPlainBefore setMuted:YES];
+        [foreignPlainBefore setVolume:0.0f];
+        [foreignPlainBefore play];
+        [foreignPlainBefore setRate:1.0f];
+        spinRunLoop(0.15);
+        [foreignPlainBefore setRate:0.0f];
+        [foreignPlainBefore pause];
+        [foreignPlainBefore replaceCurrentItemWithPlayerItem:nil];
+        spinRunLoop(0.10);
+
+        // 4. Paused restore on launch (_didBecomeActivePlayerItem while paused, even with foreignQueueBefore
+        //    still playing at rate=1.0) must NOT auto-play until [qp play]!
+        AVQueuePlayer *qp = [AVQueuePlayer queuePlayerWithItems:@[streamItem.playerItem]];
         [streamItem _didBecomeActivePlayerItem];
         spinRunLoop(0.25);
+
+        // Tearing down the pre-existing foreign artwork player right after load_play must NOT send stop.
+        [foreignQueueBefore setRate:0.0f];
+        [foreignQueueBefore pause];
+        [foreignQueueBefore replaceCurrentItemWithPlayerItem:nil];
+        spinRunLoop(0.20);
+
         [qp play];
         spinRunLoop(0.35);
 
         MPCPlaybackEngine *eng = [[MPCPlaybackEngine alloc] init];
         [eng setRelativeVolume:0.65f];
+        spinRunLoop(0.20);
+
+        // 5. Foreign animated-artwork AVPlayer & AVQueuePlayer DURING active bridged playback:
+        //    setMuted:YES, setVolume:0.0, play, setRate:1.0, setRate:0.0, pause, replaceCurrentItemWithPlayerItem:nil
+        //    must send ZERO stop or volume:0 commands, and primary qp must remain active for seeks!
+        AVQueuePlayer *foreignQueueDuring = [AVQueuePlayer queuePlayerWithItems:@[
+            [AVPlayerItem playerItemWithURL:localWavURL]
+        ]];
+        AVPlayer *foreignPlainDuring = [AVPlayer playerWithPlayerItem:[AVPlayerItem playerItemWithURL:localWavURL]];
+        [foreignQueueDuring setMuted:YES];
+        [foreignQueueDuring setVolume:0.0f];
+        [foreignQueueDuring play];
+        [foreignQueueDuring setRate:1.0f];
+        [foreignPlainDuring setMuted:YES];
+        [foreignPlainDuring setVolume:0.0f];
+        [foreignPlainDuring play];
+        [foreignPlainDuring setRate:1.0f];
+        spinRunLoop(0.20);
+        [foreignQueueDuring setRate:0.0f];
+        [foreignQueueDuring pause];
+        [foreignQueueDuring replaceCurrentItemWithPlayerItem:nil];
+        [foreignPlainDuring setRate:0.0f];
+        [foreignPlainDuring pause];
+        [foreignPlainDuring replaceCurrentItemWithPlayerItem:nil];
+        spinRunLoop(0.25);
+
         [qp seekToTime:CMTimeMakeWithSeconds(1.4, 1000) completionHandler:^(BOOL finished) { (void)finished; }];
         spinRunLoop(0.35);
 
-        [qp pause];
+        // 6. Primary AVQueuePlayer stop paths STILL send stop:
+        //    (a) Replacing active item on primary qp with a plain unbridged AVPlayerItem while playing -> stop #1
+        AVPlayerItem *plainPrimaryUnbridged = [AVPlayerItem playerItemWithURL:localWavURL];
+        [streamItem _didResignActivePlayerItem];
+        [qp replaceCurrentItemWithPlayerItem:plainPrimaryUnbridged];
+        [qp setVolume:0.0f];  // unbridged item volume=0 on primary must not clobber desired bridged volume (0.65)
         spinRunLoop(0.30);
 
-        [streamItem _didResignActivePlayerItem];
+        //    (b) Starting a second bridged item on primary qp, pausing, then clearing currentItem (nil) -> stop #2
+        ITMPAVItem *streamItem2 = [[ITMPAVItem alloc] init];
+        streamItem2.storeSubscriptionAdamID = 1591180619;
+        streamItem2.durationFromExternalMetadata = 3.0;
+        streamItem2.isHLSAsset = YES;
+        streamItem2.sourceURLString = @"https://aod-ssl.itunes.apple.com/encrypted/master2.m3u8";
+        [streamItem2 createAVAsset];
+        [streamItem2 createAVPlayerItem];
+        [qp replaceCurrentItemWithPlayerItem:streamItem2.playerItem];
+        [streamItem2 _didBecomeActivePlayerItem];
+        [qp play];
+        spinRunLoop(0.35);
+        [qp pause];
+        spinRunLoop(0.25);
+        [streamItem2 _didResignActivePlayerItem];
+        [qp replaceCurrentItemWithPlayerItem:nil];
+        spinRunLoop(0.30);
+
+        //    (c) Switching from a third bridged item on primary qp to local unbridged ITMPAVItem -> stop #3
+        ITMPAVItem *streamItem3 = [[ITMPAVItem alloc] init];
+        streamItem3.storeSubscriptionAdamID = 1690729808;
+        streamItem3.durationFromExternalMetadata = 3.0;
+        streamItem3.isHLSAsset = YES;
+        streamItem3.sourceURLString = @"https://aod-ssl.itunes.apple.com/encrypted/master3.m3u8";
+        [streamItem3 createAVAsset];
+        [streamItem3 createAVPlayerItem];
+        [qp replaceCurrentItemWithPlayerItem:streamItem3.playerItem];
+        [streamItem3 _didBecomeActivePlayerItem];
+        [qp play];
+        spinRunLoop(0.35);
+        [streamItem3 _didResignActivePlayerItem];
+        [qp replaceCurrentItemWithPlayerItem:localItem.playerItem];
         [localItem _didBecomeActivePlayerItem];
         spinRunLoop(0.30);
 
@@ -601,13 +693,40 @@ class MusicBridgeTests(unittest.TestCase):
 
             with cdp.lock:
                 cmds = list(cdp.commands)
+                final_vol = cdp.volume
             self.assertIn("load:1440857781@0.0:paused", cmds, f"expected initial paused load in {cmds}")
+            self.assertNotIn("load:1440857781@0.0:playing", cmds, f"foreign artwork player poisoned paused restore: {cmds}")
             self.assertIn("play", cmds, f"expected play after [qp play] in {cmds}")
             self.assertFalse(any(c.startswith("load:999888777") for c in cmds), f"local item should not bridge: {cmds}")
             self.assertIn("vol:0.65", cmds)
-            self.assertIn("seek:1.4", cmds)
-            self.assertIn("pause", cmds)
-            self.assertIn("stop", cmds)
+            self.assertFalse(any(c.startswith("vol:0.0") for c in cmds), f"foreign artwork mute leaked to sidecar: {cmds}")
+            self.assertAlmostEqual(final_vol, 0.65, places=2, msg=f"unbridged setVolume:0 clobbered volume: {cmds}")
+            self.assertIn("seek:1.4", cmds, f"active bridged playback lost before seek (foreign stop?): {cmds}")
+            seek_idx = cmds.index("seek:1.4")
+            self.assertNotIn("stop", cmds[:seek_idx], f"spurious stop before/during foreign artwork playback: {cmds}")
+            load2_idx = next((i for i, c in enumerate(cmds) if c.startswith("load:1591180619@")), -1)
+            load3_idx = next((i for i, c in enumerate(cmds) if c.startswith("load:1690729808@")), -1)
+            self.assertGreater(load2_idx, seek_idx, f"expected second bridged track load in {cmds}")
+            self.assertGreater(load3_idx, load2_idx, f"expected third bridged track load in {cmds}")
+            # Stop #1: replacing primary item with plain unbridged item (between seek:1.4 and load2)
+            self.assertEqual(
+                [c for c in cmds[seek_idx + 1 : load2_idx] if c == "stop"],
+                ["stop"],
+                f"primary replace-with-unbridged should send exactly 1 stop: {cmds}",
+            )
+            # Track 2: pause on primary, then Stop #2 on replaceCurrentItemWithPlayerItem:nil (between load2 and load3)
+            self.assertIn("pause", cmds[load2_idx:load3_idx], f"expected pause on track 2 in {cmds}")
+            self.assertEqual(
+                [c for c in cmds[load2_idx:load3_idx] if c == "stop"],
+                ["stop"],
+                f"primary replace-with-nil should send exactly 1 stop: {cmds}",
+            )
+            # Track 3: Stop #3 on switching primary qp to local unbridged ITMPAVItem + Stop #4 from atexit()
+            self.assertEqual(
+                [c for c in cmds[load3_idx:] if c == "stop"],
+                ["stop", "stop"],
+                f"expected local-ITMP stop + atexit termination stop after load3: {cmds}",
+            )
         finally:
             httpd.shutdown()
             httpd.server_close()
