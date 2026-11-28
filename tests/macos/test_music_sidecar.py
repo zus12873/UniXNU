@@ -1,65 +1,60 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Unit tests for unixnu_music_sidecar (auth, profile seeding, and CDP MusicKit control)."""
+"""Unit, protocol, and real-Chrome E2E tests for MusicEmeController and its embedded EME+MSE micro-page."""
 from __future__ import annotations
 
 import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import socket
-import subprocess
 import struct
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
-import urllib.error
 import urllib.parse
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
-SIDECAR_PATH = ROOT / "scripts/music-bridge/unixnu_music_sidecar.py"
-SPEC = importlib.util.spec_from_file_location("unixnu_music_sidecar", SIDECAR_PATH)
-assert SPEC and SPEC.loader
-SIDECAR = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(SIDECAR)
+CHROME_BIN_DEFAULT = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+
+def extract_embedded_player_html() -> str:
+    src = (ROOT / "scripts/music-bridge/MusicEmeController.mm").read_text(encoding="utf-8")
+    m = re.search(r'kEmePlayerHtml\s*=\s*R"HTML\((.*?)\)HTML";', src, re.S)
+    assert m, "kEmePlayerHtml raw string literal not found in MusicEmeController.mm"
+    return m.group(1)
 
 
 class MockCDPServer:
-    """Loopback HTTP + RFC 6455 WebSocket mock emulating Chrome DevTools + MusicKit JS."""
+    """Loopback HTTP + RFC 6455 WebSocket mock emulating Chrome DevTools + Fetch.fulfillRequest + window.__unixnu."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.authorized = True
-        self.playback_state = 0
-        # True playhead (the media element clock). MusicKit's currentPlaybackTime is reported rounded to
-        # whole seconds, as on hardware; media_time "auto" mirrors current_time, None means no element.
+        self.login_cookie_present = False
+        self.playback_state = "none"
         self.current_time = 0.0
-        self.media_time: float | str | None = "auto"
         self.duration = 212.5
         self.volume = 1.0
         self.now_playing_id = ""
         self.commands: list[str] = []
         self.pings_answered = 0
-        # GeoIP redirect of a US subscriber opening beta.music.apple.com/ from mainland China.
-        self.location_url = "https://beta.music.apple.com/cn/home"
-        self.account_storefront = "us"
-        self.preview_only = True
-        # Values location.href returns before the document commits (e.g. "about:blank" on a cold launch).
-        self.location_script: list[str] = []
-        self.location_polls = 0
-        # The next hang_evals Runtime.evaluate replies are delayed by hang_seconds (a busy renderer).
+        self.fetch_enabled = False
+        self.fetch_patterns: list[dict] = []
+        self.fulfilled_html = ""
+        self.location_url = "about:blank"
+        self.page_ready = False
         self.hang_evals = 0
         self.hang_seconds = 0.0
-        self.hang_match = ""  # only delay expressions containing this text (empty: any)
+        self.hang_match = ""
         self.ws_connections = 0
-        # window.__unixnuLoad as the page would hold it after a queue load was started.
+        self.browser_closed = 0
         self.load: dict | None = None
         self.load_status = "ok"
         self.load_error = ""
@@ -68,7 +63,7 @@ class MockCDPServer:
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._ws_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._ws_sock.bind(("127.0.0.1", 0))
-        self._ws_sock.listen(4)
+        self._ws_sock.listen(8)
         self.ws_port = self._ws_sock.getsockname()[1]
 
         parent = self
@@ -79,10 +74,12 @@ class MockCDPServer:
 
             def do_GET(self):  # noqa: N802
                 if self.path == "/json":
+                    with parent.lock:
+                        cur_url = parent.location_url
                     body = json.dumps([
                         {
                             "type": "page",
-                            "url": "https://beta.music.apple.com/",
+                            "url": cur_url,
                             "webSocketDebuggerUrl": f"ws://127.0.0.1:{parent.ws_port}/devtools/page/1",
                         }
                     ]).encode("utf-8")
@@ -120,7 +117,7 @@ class MockCDPServer:
         while not self._stop.is_set():
             try:
                 conn, _ = self._ws_sock.accept()
-            except (TimeoutError, socket.timeout):  # distinct classes on Python 3.9 (the tablet's python3)
+            except (TimeoutError, socket.timeout):
                 continue
             except OSError:
                 break
@@ -189,8 +186,9 @@ class MockCDPServer:
             )
             with self.lock:
                 self.ws_connections += 1
-            # Send a Ping frame right away to verify RFC 6455 Pong handling!
+            # Verify RFC 6455 Ping -> Pong handling immediately on connect.
             self._send_ws_frame(conn, 0x9, b"ping-check")
+
             while not self._stop.is_set():
                 opcode, data = self._recv_ws_frame(conn)
                 if opcode == 0xA and data == b"ping-check":
@@ -200,19 +198,72 @@ class MockCDPServer:
                 if opcode == 0x8:
                     return
                 msg = json.loads(data.decode("utf-8"))
-                msg_id = msg["id"]
-                if msg.get("method") == "Page.navigate":
-                    url = msg.get("params", {}).get("url", "")
+                msg_id = msg.get("id")
+                method = msg.get("method", "")
+                params = msg.get("params", {})
+
+                if method == "Fetch.enable":
                     with self.lock:
-                        self.location_url = url
-                        route = urllib.parse.urlsplit(url).path.split("/")[1:2]
-                        # The web player sets previewOnly = (route storefront != account storefront).
-                        self.preview_only = (route[0] if route else "") != self.account_storefront
-                        self.commands.append(f"navigate:{url}")
-                    reply = {"id": msg_id, "result": {"frameId": "1"}}
-                    self._send_ws_frame(conn, 0x1, json.dumps(reply).encode("utf-8"))
+                        self.fetch_enabled = True
+                        self.fetch_patterns = list(params.get("patterns", []))
+                    self._send_ws_frame(conn, 0x1, json.dumps({"id": msg_id, "result": {}}).encode("utf-8"))
                     continue
-                expr = msg.get("params", {}).get("expression", "")
+
+                if method == "Fetch.fulfillRequest":
+                    b64 = params.get("body", "")
+                    decoded = base64.b64decode(b64).decode("utf-8", errors="replace")
+                    with self.lock:
+                        self.fulfilled_html = decoded
+                        self.page_ready = "window.__unixnu" in decoded
+                    self._send_ws_frame(conn, 0x1, json.dumps({"id": msg_id, "result": {}}).encode("utf-8"))
+                    continue
+
+                if method == "Fetch.continueRequest":
+                    self._send_ws_frame(conn, 0x1, json.dumps({"id": msg_id, "result": {}}).encode("utf-8"))
+                    continue
+
+                if method == "Browser.close":
+                    with self.lock:
+                        self.browser_closed += 1
+                    self._send_ws_frame(conn, 0x1, json.dumps({"id": msg_id, "result": {}}).encode("utf-8"))
+                    return
+
+                if method == "Page.navigate":
+                    url = params.get("url", "")
+                    with self.lock:
+                        intercept = self.fetch_enabled and "__unixnu" in url
+                        self.location_url = url
+                        self.commands.append(f"navigate:{url}")
+                    if intercept:
+                        # Pause the navigation request so MusicEmeController fulfills it inline before Page.navigate returns!
+                        evt = {
+                            "method": "Fetch.requestPaused",
+                            "params": {"requestId": "mock-req-1", "request": {"url": url}},
+                        }
+                        self._send_ws_frame(conn, 0x1, json.dumps(evt).encode("utf-8"))
+                        # Receive Fetch.fulfillRequest synchronously here before completing Page.navigate.
+                        while True:
+                            op2, d2 = self._recv_ws_frame(conn)
+                            if op2 == 0xA and d2 == b"ping-check":
+                                with self.lock:
+                                    self.pings_answered += 1
+                                continue
+                            m2 = json.loads(d2.decode("utf-8"))
+                            if m2.get("method") == "Fetch.fulfillRequest":
+                                html = base64.b64decode(m2["params"]["body"]).decode("utf-8")
+                                with self.lock:
+                                    self.fulfilled_html = html
+                                    self.page_ready = "window.__unixnu" in html
+                                self._send_ws_frame(
+                                    conn, 0x1, json.dumps({"id": m2["id"], "result": {}}).encode("utf-8")
+                                )
+                                break
+                    self._send_ws_frame(
+                        conn, 0x1, json.dumps({"id": msg_id, "result": {"frameId": "1"}}).encode("utf-8")
+                    )
+                    continue
+
+                expr = params.get("expression", "")
                 delay = 0.0
                 with self.lock:
                     if self.hang_evals > 0 and (not self.hang_match or self.hang_match in expr):
@@ -233,116 +284,710 @@ class MockCDPServer:
 
     def _eval_js(self, expr: str):
         with self.lock:
+            if expr.startswith("Boolean(window.__unixnu && window.__unixnu.ready)"):
+                return bool(self.page_ready)
             if "location.href" in expr:
-                self.location_polls += 1
-                if self.location_script:
-                    return self.location_script.pop(0)
                 return self.location_url
-            if "account_storefront" in expr:
-                route = urllib.parse.urlsplit(self.location_url).path.split("/")[1:2]
+            if "media-user-token" in expr and "document.cookie" in expr:
+                return bool(self.login_cookie_present or self.authorized)
+            if "window.__unixnu.state()" in expr:
+                if not self.page_ready:
+                    return None
                 return {
-                    "authorized": self.authorized,
-                    "account_storefront": self.account_storefront,
-                    "route_storefront": route[0] if route else "",
-                    "preview_only": self.preview_only,
-                }
-            if "const stateMap =" in expr:
-                state_map = {0: "none", 1: "loading", 2: "playing", 3: "paused", 4: "stopped", 5: "ended", 8: "waiting"}
-                state = {
                     "ready": True,
                     "authorized": self.authorized,
-                    "preview_only": self.preview_only,
-                    "playback_state": state_map.get(self.playback_state, "none"),
-                    "mk_time": float(round(self.current_time)),
-                    "media_time": self.current_time if self.media_time == "auto" else self.media_time,
+                    "playback_state": self.playback_state,
+                    "current_time": self.current_time,
                     "duration": self.duration,
                     "volume": self.volume,
                     "now_playing_id": self.now_playing_id,
+                    "sampled_at": time.time(),
+                    "load": dict(self.load) if self.load else {"token": 0, "id": "", "status": "idle", "error": ""},
                 }
-                # Only what the expression asks the page for (a mock that volunteers fields hides real gaps).
-                if re.search(r"__unixnuLoad\b", expr):  # not __unixnuLoadedSongId
-                    state["load"] = dict(self.load) if self.load else None
-                if "Date.now()" in expr:
-                    state["sampled_at"] = time.time()
-                return state
-            if "mk.setQueue" in expr:
+            m_load = re.match(
+                r'window\.__unixnu\.load\("(\d+)",\s*([0-9.]+),\s*(true|false),\s*([0-9.]+),\s*(\d+)\)',
+                expr,
+            )
+            if m_load:
                 if not self.authorized:
-                    return {"authorized": False}
-                token = 0
-                if "mk.previewOnly = false" in expr:
-                    self.preview_only = False
-                    self.commands.append("preview_only:false")
-                for line in expr.splitlines():
-                    line = line.strip()
-                    if line.startswith("const songId ="):
-                        self.now_playing_id = json.loads(line.split("=", 1)[1].rstrip(";").strip())
-                    elif line.startswith("const startAt ="):
-                        self.current_time = float(line.split("=", 1)[1].rstrip(";").strip())
-                    elif line.startswith("mk.volume ="):
-                        num = line.split("min(1,", 1)[1].split(")", 1)[0].strip()
-                        self.volume = float(num)
-                    elif line.startswith("const loadToken ="):
-                        token = int(line.split("=", 1)[1].rstrip(";").strip())
-                want_play = "const wantPlay = true" in expr
-                self.playback_state = 2 if want_play else 3
+                    return {"authorized": False, "started": False, "token": int(m_load.group(5))}
+                adam_id = m_load.group(1)
+                start_at = float(m_load.group(2))
+                want_play = m_load.group(3) == "true"
+                vol = float(m_load.group(4))
+                token = int(m_load.group(5))
+                self.volume = vol
+                self.current_time = start_at
                 mode = "playing" if want_play else "paused"
-                self.commands.append(f"load:{self.now_playing_id}@{self.current_time:.1f}:{mode}")
-                self.load = {"token": token, "id": self.now_playing_id, "status": self.load_status, "error": self.load_error}
-                return {"authorized": True, "started": True, "token": token}
-            if "__unixnuWant" in expr and ".stop()" not in expr and self.load and self.load.get("status") == "pending":
-                # The page applies play/pause/seek itself once the pending queue load settles.
-                if ".seekToTime(" in expr:
-                    op = "seek:" + f"{float(expr.split('seekToTime(', 1)[1].split(')', 1)[0]):.1f}"
-                elif ".pause()" in expr:
-                    op = "pause"
+                self.commands.append(f"load:{adam_id}@{start_at:.1f}:{mode}")
+                self.commands.append(f"vol:{vol:.2f}")
+                self.load = {"token": token, "id": adam_id, "status": self.load_status, "error": self.load_error}
+                if self.load_status == "ok":
+                    self.now_playing_id = adam_id
+                    self.playback_state = mode
+                elif self.load_status == "pending":
+                    self.playback_state = "loading"
                 else:
-                    op = "play"
-                self.commands.append(f"deferred:{op}")
-                return "deferred"
-            if ".pause()" in expr:
-                self.playback_state = 3
-                self.commands.append("pause")
-                return True
-            if ".play()" in expr:
-                self.playback_state = 2
+                    self.now_playing_id = ""
+                    self.playback_state = "none"
+                return {"authorized": True, "started": True, "token": token}
+            if expr == "window.__unixnu.play()":
+                if self.load and self.load.get("status") == "pending":
+                    self.commands.append("deferred:play")
+                    return "deferred"
+                self.playback_state = "playing"
                 self.commands.append("play")
-                return True
-            if ".seekToTime(" in expr:
-                num = expr.split("seekToTime(", 1)[1].split(")", 1)[0]
-                self.current_time = float(num)
-                self.commands.append(f"seek:{self.current_time:.1f}")
-                return True
-            if ".volume =" in expr:
-                num = expr.split(".volume =", 1)[1].split(";", 1)[0].strip()
-                self.volume = float(num)
+                return "played"
+            if expr == "window.__unixnu.pause()":
+                if self.load and self.load.get("status") == "pending":
+                    self.commands.append("deferred:pause")
+                    return "deferred"
+                self.playback_state = "paused"
+                self.commands.append("pause")
+                return "paused"
+            m_seek = re.match(r"window\.__unixnu\.seek\(([0-9.]+)\)", expr)
+            if m_seek:
+                pos = float(m_seek.group(1))
+                if self.load and self.load.get("status") == "pending":
+                    self.commands.append(f"deferred:seek:{pos:.1f}")
+                    return "deferred"
+                self.current_time = pos
+                self.commands.append(f"seek:{pos:.1f}")
+                return "seeked"
+            m_vol = re.match(r"window\.__unixnu\.setVolume\(([0-9.]+)\)", expr)
+            if m_vol:
+                self.volume = float(m_vol.group(1))
                 self.commands.append(f"vol:{self.volume:.2f}")
                 return True
-            if ".stop()" in expr:
-                self.playback_state = 4
+            if expr == "window.__unixnu.stop()":
+                self.playback_state = "stopped"
                 self.now_playing_id = ""
+                self.load = {"token": 0, "id": "", "status": "idle", "error": ""}
                 self.commands.append("stop")
                 return True
             return None
 
 
-def _wait_until(pred, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pred():
-            return True
-        time.sleep(0.05)
-    return pred()
+CPP_DRIVER_MM = r"""
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+#include "MusicEmeController.hpp"
+
+#include <assert.h>
+#include <math.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using namespace unixnu::music;
+
+static bool waitUntil(std::function<bool()> pred, double timeoutSec) {
+    double steps = timeoutSec / 0.03;
+    for (int i = 0; i < (int)steps; ++i) {
+        if (pred()) return true;
+        usleep(30000);
+    }
+    return pred();
+}
+
+static std::string readFileText(const std::string &path) {
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) return "";
+    std::string out;
+    char buf[4096];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        out.append(buf, n);
+    }
+    fclose(f);
+    return out;
+}
+
+@interface HlsFmp4Collector : NSObject <AVAssetWriterDelegate>
+@property (nonatomic, strong) NSMutableData *headerData;
+@property (nonatomic, strong) NSMutableArray<NSData *> *mediaSegments;
+@end
+
+@implementation HlsFmp4Collector
+- (instancetype)init {
+    if ((self = [super init])) {
+        _headerData = [NSMutableData data];
+        _mediaSegments = [NSMutableArray array];
+    }
+    return self;
+}
+- (void)assetWriter:(AVAssetWriter *)writer
+    didOutputSegmentData:(NSData *)segmentData
+             segmentType:(AVAssetSegmentType)segmentType {
+    (void)writer;
+    if (segmentType == AVAssetSegmentTypeInitialization) {
+        [self.headerData setData:segmentData];
+    } else if (segmentType == AVAssetSegmentTypeSeparable) {
+        [self.mediaSegments addObject:[segmentData copy]];
+    }
+}
+@end
+
+static int generateHlsFmp4Fixture(const char *outDirCStr) {
+    @autoreleasepool {
+        NSString *outDir = [NSString stringWithUTF8String:outDirCStr];
+        HlsFmp4Collector *collector = [[HlsFmp4Collector alloc] init];
+        NSError *err = nil;
+        AVAssetWriter *writer = [[AVAssetWriter alloc] initWithContentType:UTTypeMPEG4Movie];
+        writer.outputFileTypeProfile = AVFileTypeProfileMPEG4AppleHLS;
+        writer.preferredOutputSegmentInterval = CMTimeMake(1, 1);
+        writer.initialSegmentStartTime = kCMTimeZero;
+        writer.delegate = collector;
+
+        NSDictionary *aacSettings = @{
+            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: @(48000),
+            AVNumberOfChannelsKey: @(1),
+            AVEncoderBitRateKey: @(128000),
+        };
+        AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
+                                                                       outputSettings:aacSettings];
+        input.expectsMediaDataInRealTime = NO;
+        assert([writer canAddInput:input]);
+        [writer addInput:input];
+        assert([writer startWriting]);
+        [writer startSessionAtSourceTime:kCMTimeZero];
+
+        const int sampleRate = 48000;
+        const int framesPerChunk = 1024;
+        const int totalFrames = sampleRate * 3; // 3.0 seconds
+        AudioStreamBasicDescription asbd {};
+        asbd.mSampleRate = sampleRate;
+        asbd.mFormatID = kAudioFormatLinearPCM;
+        asbd.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+        asbd.mBytesPerPacket = 2;
+        asbd.mFramesPerPacket = 1;
+        asbd.mBytesPerFrame = 2;
+        asbd.mChannelsPerFrame = 1;
+        asbd.mBitsPerChannel = 16;
+
+        CMAudioFormatDescriptionRef fmt = nullptr;
+        assert(CMAudioFormatDescriptionCreate(kCFAllocatorDefault, &asbd, 0, nullptr, 0, nullptr, nullptr, &fmt) == noErr);
+
+        int written = 0;
+        while (written < totalFrames) {
+            while (!input.readyForMoreMediaData) {
+                usleep(2000);
+            }
+            int count = std::min(framesPerChunk, totalFrames - written);
+            CMBlockBufferRef block = nullptr;
+            size_t byteLen = (size_t)count * sizeof(int16_t);
+            assert(CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, byteLen, kCFAllocatorDefault,
+                                                      nullptr, 0, byteLen, kCMBlockBufferAssureMemoryNowFlag, &block) == noErr);
+            char *rawPtr = nullptr;
+            assert(CMBlockBufferGetDataPointer(block, 0, nullptr, nullptr, &rawPtr) == noErr);
+            int16_t *pcm = reinterpret_cast<int16_t *>(rawPtr);
+            for (int i = 0; i < count; ++i) {
+                double phase = 2.0 * M_PI * 440.0 * (double)(written + i) / (double)sampleRate;
+                pcm[i] = (int16_t)(sin(phase) * 8000.0);
+            }
+            CMSampleBufferRef sbuf = nullptr;
+            CMTime pts = CMTimeMake(written, sampleRate);
+            assert(CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                       kCFAllocatorDefault, block, fmt, count, pts, nullptr, &sbuf) == noErr);
+            assert([input appendSampleBuffer:sbuf]);
+            CFRelease(sbuf);
+            CFRelease(block);
+            written += count;
+        }
+        CFRelease(fmt);
+        [input markAsFinished];
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [writer finishWritingWithCompletionHandler:^{
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
+        assert(writer.status == AVAssetWriterStatusCompleted);
+        assert(collector.headerData.length > 64);
+        assert(collector.mediaSegments.count >= 2);
+
+        NSMutableData *combined = [NSMutableData dataWithData:collector.headerData];
+        NSMutableArray *ranges = [NSMutableArray array];
+        [ranges addObject:@{@"off": @(0), @"len": @(collector.headerData.length)}];
+        for (NSData *seg in collector.mediaSegments) {
+            NSUInteger off = combined.length;
+            [combined appendData:seg];
+            [ranges addObject:@{@"off": @(off), @"len": @(seg.length)}];
+        }
+        NSString *mp4Path = [outDir stringByAppendingPathComponent:@"track.mp4"];
+        assert([combined writeToFile:mp4Path atomically:YES]);
+        NSData *metaJson = [NSJSONSerialization dataWithJSONObject:ranges options:0 error:&err];
+        assert(metaJson != nil);
+        NSString *metaPath = [outDir stringByAppendingPathComponent:@"ranges.json"];
+        assert([metaJson writeToFile:metaPath atomically:YES]);
+        return 0;
+    }
+}
+
+int main(int argc, char **argv) {
+    assert(argc >= 2);
+    const char *mode = argv[1];
+
+    if (strcmp(mode, "gen_fmp4") == 0) {
+        assert(argc == 3);
+        return generateHlsFmp4Fixture(argv[2]);
+    }
+
+    if (strcmp(mode, "unit_and_mock") == 0) {
+        assert(argc == 4);
+        std::string baseDir = argv[2];
+        std::string mockUrl = argv[3];
+
+        // 1. Profile seeding + lock filtering + idempotency + 0600 permissions
+        std::string webapp = baseDir + "/AppleMusicWebApp";
+        std::string prof = baseDir + "/SeedOut/chrome-profile";
+        assert(seedProfileFromWebApp(prof, webapp));
+        struct stat st {};
+        assert(stat((prof + "/Default/Cookies").c_str(), &st) == 0);
+        assert((st.st_mode & 0777) == 0600);
+        assert(readFileText(prof + "/Default/Cookies") == "sqlite3-cookies");
+        assert(readFileText(prof + "/Default/Local Storage/leveldb/0001.ldb") == "musickit-token");
+        assert(stat((prof + "/Default/Local Storage/leveldb/LOCK").c_str(), &st) != 0);
+        assert(stat((prof + "/Default/Local Storage/leveldb/stale.lock").c_str(), &st) != 0);
+        assert(stat((prof + "/SingletonLock").c_str(), &st) != 0);
+        assert(!seedProfileFromWebApp(prof, webapp)); // idempotent
+
+        // 2. KERN_PROCARGS2 command-line inspection
+        std::string selfCmd = readPidCmdline(getpid());
+        assert(selfCmd.find("unit_and_mock") != std::string::npos);
+
+        // 3. Consolidated Chrome flags vs Login Window flags
+        auto hlArgs = buildConsolidatedChromeArgs("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                                                  "/tmp/prof", 9222, false, "https://beta.music.apple.com/");
+        bool hasHeadless = false, hasAppBlank = false, hasWin320 = false, hasInProcGpu = false, hasNetInProc = false;
+        bool hasOccDisable = false, hasDisableCompUpdate = false, hasWin64 = false;
+        for (const auto &a : hlArgs) {
+            if (a == "--headless=new") hasHeadless = true;
+            if (a == "--app=about:blank") hasAppBlank = true;
+            if (a == "--window-size=320,160") hasWin320 = true;
+            if (a == "--window-size=64,64") hasWin64 = true;
+            if (a == "--in-process-gpu") hasInProcGpu = true;
+            if (a.find("NetworkServiceInProcess2") != std::string::npos) hasNetInProc = true;
+            if (a.find("MacWebContentsOcclusionChecker") != std::string::npos) hasOccDisable = true;
+            if (a == "--disable-component-update") hasDisableCompUpdate = true;
+        }
+        assert(hasHeadless && hasAppBlank && hasWin320 && hasInProcGpu && hasNetInProc && hasOccDisable);
+        assert(!hasDisableCompUpdate && !hasWin64);
+
+        auto loginArgs = buildConsolidatedChromeArgs("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                                                     "/tmp/prof", 9222, true, "https://beta.music.apple.com/");
+        bool loginHasHeadless = false, loginHas1120 = false, loginHasAppUrl = false, loginNoImages = false;
+        for (const auto &a : loginArgs) {
+            if (a == "--headless=new") loginHasHeadless = true;
+            if (a == "--window-size=1120,760") loginHas1120 = true;
+            if (a == "--app=https://beta.music.apple.com/") loginHasAppUrl = true;
+            if (a.find("imagesEnabled=false") != std::string::npos) loginNoImages = true;
+        }
+        assert(!loginHasHeadless && loginHas1120 && loginHasAppUrl && !loginNoImages);
+
+        // 4. End-to-end transport + input validation against MockCDPServer
+        EmeConfig cfg;
+        cfg.stateDir = baseDir + "/state-e2e";
+        cfg.externalCdpHttp = mockUrl;
+        MusicEmeController ctrl(cfg);
+
+        // Reject invalid inputs synchronously
+        EmeCommand badAdam;
+        badAdam.op = EmeCommandOp::LoadPlay;
+        badAdam.adamId = "123;alert(1)";
+        assert(!ctrl.submitCommand(badAdam));
+
+        EmeCommand badSeek;
+        badSeek.op = EmeCommandOp::Seek;
+        badSeek.seekTime = -5.0;
+        assert(!ctrl.submitCommand(badSeek));
+
+        EmeCommand badVol;
+        badVol.op = EmeCommandOp::Volume;
+        badVol.volume = 1.5;
+        assert(!ctrl.submitCommand(badVol));
+
+        ctrl.loadPlay("1440857781", 12.5, true, 0.75);
+        assert(waitUntil([&]() {
+            auto s = ctrl.getState();
+            return s.nowPlayingId == "1440857781" && s.playbackState == "playing";
+        }, 4.0));
+        auto s1 = ctrl.getState();
+        assert(s1.chromeReady && s1.authorized);
+        assert(fabs(s1.currentTime - 12.5) < 0.2);
+        assert(fabs(s1.volume - 0.75) < 0.02);
+        assert(s1.timeSampledAt > 0.0);
+
+        ctrl.seek(88.2);
+        ctrl.pause();
+        ctrl.setVolume(0.40);
+        assert(waitUntil([&]() {
+            auto s = ctrl.getState();
+            return s.playbackState == "paused" && fabs(s.volume - 0.40) < 0.02;
+        }, 3.0));
+        double pausedEst = ctrl.estimateDesiredPosForTesting();
+        assert(fabs(pausedEst - 88.2) < 0.2);
+        usleep(250000);
+        assert(fabs(ctrl.estimateDesiredPosForTesting() - pausedEst) < 0.05);
+
+        ctrl.play();
+        assert(waitUntil([&]() { return ctrl.getState().playbackState == "playing"; }, 3.0));
+        ctrl.stop();
+        assert(waitUntil([&]() {
+            auto s = ctrl.getState();
+            return s.playbackState == "stopped" && s.nowPlayingId.empty();
+        }, 3.0));
+        ctrl.shutdown();
+
+        // 5. Unavailable Chrome preserves desired state and backs off
+        EmeConfig cfgDown;
+        cfgDown.stateDir = baseDir + "/state-down";
+        cfgDown.externalCdpHttp = "http://127.0.0.1:9";
+        cfgDown.attachTimeoutSec = 0.25;
+        MusicEmeController ctrlDown(cfgDown);
+        ctrlDown.loadPlay("1536128950", 20.0, true, 1.0);
+        ctrlDown.pause();
+        assert(waitUntil([&]() {
+            return readFileText(cfgDown.stateDir + "/eme.log").find("chrome launch failed") != std::string::npos;
+        }, 3.0));
+        assert(ctrlDown.estimateDesiredPosForTesting() >= 20.0);
+        ctrlDown.warmup();
+        assert(waitUntil([&]() {
+            return readFileText(cfgDown.stateDir + "/eme.log").find("backing off") != std::string::npos;
+        }, 2.0));
+        ctrlDown.shutdown();
+        return 0;
+    }
+
+    if (strcmp(mode, "stale_preboot") == 0) {
+        assert(argc == 5);
+        std::string stateDir = argv[2];
+        std::string mockUrl = argv[3];
+        std::string newerOp = argv[4];
+
+        EmeConfig cfg;
+        cfg.stateDir = stateDir;
+        cfg.externalCdpHttp = mockUrl;
+        MusicEmeController ctrl(cfg);
+
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+        std::atomic<bool> first{true};
+        ctrl.setEnsureChromeHookForTesting([&](bool) {
+            bool exp = true;
+            if (first.compare_exchange_strong(exp, false)) {
+                entered.store(true);
+                while (!release.load()) usleep(10000);
+            }
+        });
+
+        ctrl.loadPlay("1111111111", 0.0, true, 1.0);
+        assert(waitUntil([&]() { return entered.load(); }, 3.0));
+        if (newerOp == "stop") {
+            ctrl.stop();
+        } else if (newerOp == "pause") {
+            ctrl.pause();
+        } else {
+            ctrl.loadPlay("2222222222", 0.0, false, 1.0);
+        }
+        release.store(true);
+        assert(waitUntil([&]() {
+            return readFileText(stateDir + "/eme.log").find("skipping stale pre-boot load_play") != std::string::npos;
+        }, 4.0));
+        usleep(200000);
+        ctrl.shutdown();
+        return 0;
+    }
+
+    if (strcmp(mode, "resilience") == 0) {
+        assert(argc == 5);
+        std::string sub = argv[2];
+        std::string stateDir = argv[3];
+        std::string mockUrl = argv[4];
+
+        EmeConfig cfg;
+        cfg.stateDir = stateDir;
+        cfg.externalCdpHttp = mockUrl;
+        cfg.pollEvalTimeoutSec = 0.25;
+        cfg.maxPollFailures = 2;
+        cfg.loadPendingLimitSec = 0.35;
+        MusicEmeController ctrl(cfg);
+
+        if (sub == "reattach_and_recover") {
+            ctrl.loadPlay("1536128950", 10.0, true, 1.0);
+            assert(waitUntil([&]() { return ctrl.getState().nowPlayingId == "1536128950"; }, 3.0));
+            printf("READY\n");
+            fflush(stdout);
+            char line[64];
+            if (fgets(line, sizeof(line), stdin)) {
+                // Phase 1: wait for reattach without teardown
+                assert(waitUntil([&]() {
+                    return readFileText(stateDir + "/eme.log").find("reattached devtools socket") != std::string::npos;
+                }, 4.0));
+                assert(readFileText(stateDir + "/eme.log").find("teardown chrome") == std::string::npos);
+                printf("REATTACHED\n");
+                fflush(stdout);
+            }
+            if (fgets(line, sizeof(line), stdin)) {
+                // Phase 2: repeated poll timeouts trigger teardown + auto-recovery replay
+                assert(waitUntil([&]() {
+                    return readFileText(stateDir + "/eme.log").find("replay 1536128950") != std::string::npos &&
+                           ctrl.getState().nowPlayingId == "1536128950";
+                }, 6.0));
+                printf("RECOVERED\n");
+                fflush(stdout);
+            }
+            ctrl.shutdown();
+            return 0;
+        }
+
+        if (sub == "wedged_load") {
+            ctrl.loadPlay("1536128950", 7.0, true, 1.0);
+            assert(waitUntil([&]() { return ctrl.getState().playbackState == "loading"; }, 2.0));
+            // Duplicate load_play while pending is coalesced to transport without re-running load()
+            ctrl.loadPlay("1536128950", 7.2, true, 1.0);
+            printf("PENDING\n");
+            fflush(stdout);
+            assert(waitUntil([&]() {
+                return readFileText(stateDir + "/eme.log").find("queue load 1536128950 timed out") != std::string::npos;
+            }, 4.0));
+            assert(waitUntil([&]() { return ctrl.getState().nowPlayingId == "1536128950"; }, 4.0));
+            ctrl.shutdown();
+            return 0;
+        }
+
+        if (sub == "wedged_stop") {
+            ctrl.warmup();
+            assert(waitUntil([&]() { return ctrl.getState().chromeReady; }, 3.0));
+            printf("READY\n");
+            fflush(stdout);
+            char line[32];
+            (void)fgets(line, sizeof(line), stdin);
+            ctrl.stop();
+            assert(waitUntil([&]() {
+                return readFileText(stateDir + "/eme.log").find("teardown chrome: stop timed out") != std::string::npos;
+            }, 6.0));
+            assert(!ctrl.getState().chromeReady);
+            ctrl.shutdown();
+            return 0;
+        }
+
+        if (sub == "deferred_ops_and_error") {
+            ctrl.loadPlay("1536128950", 0.0, true, 1.0);
+            assert(waitUntil([&]() { return ctrl.getState().playbackState == "loading"; }, 2.0));
+            ctrl.pause();
+            usleep(60000);
+            ctrl.seek(42.0);
+            usleep(60000);
+            ctrl.play();
+            usleep(80000);
+            printf("DEFERRED_SENT\n");
+            fflush(stdout);
+            char line[32];
+            (void)fgets(line, sizeof(line), stdin);
+            assert(waitUntil([&]() {
+                return ctrl.getState().lastError.find("MEDIA_LICENSE") != std::string::npos;
+            }, 3.0));
+            assert(ctrl.getState().lastErrorAt > 0.0);
+            ctrl.shutdown();
+            return 0;
+        }
+    }
+
+    if (strcmp(mode, "login_flow") == 0) {
+        assert(argc == 5);
+        std::string stateDir = argv[2];
+        std::string fakeChrome = argv[3];
+        std::string loginUrl = argv[4];
+
+        EmeConfig cfg;
+        cfg.stateDir = stateDir;
+        cfg.chromeBin = fakeChrome;
+        cfg.loginUrl = loginUrl;
+        cfg.attachTimeoutSec = 5.0;
+        MusicEmeController ctrl(cfg);
+        ctrl.setAppFinishedLaunching(true);
+        ctrl.loadPlay("1788255157", 5.0, true, 0.8);
+
+        // Wait until unauthorized loadPlay triggers login window launch, then login completes and switches back!
+        assert(waitUntil([&]() {
+            auto s = ctrl.getState();
+            return !s.loginWindowOpen && s.authorized && s.nowPlayingId == "1788255157" && s.playbackState == "playing";
+        }, 8.0));
+        std::string log = readFileText(stateDir + "/eme.log");
+        assert(log.find("opening login window") != std::string::npos);
+        assert(log.find("switching back to headless EME host") != std::string::npos);
+        ctrl.shutdown();
+        return 0;
+    }
+
+    if (strcmp(mode, "real_chrome_e2e") == 0) {
+        assert(argc == 6);
+        std::string stateDir = argv[2];
+        std::string chromeBin = argv[3];
+        std::string playerUrl = argv[4];
+        std::string bootstrapJs = argv[5];
+
+        // Phase A: Verify default https://beta.music.apple.com/__unixnu Fetch.fulfillRequest origin + Widevine access!
+        {
+            EmeConfig cfgOrigin;
+            cfgOrigin.stateDir = stateDir + "-origin";
+            cfgOrigin.chromeBin = chromeBin;
+            cfgOrigin.testBootstrapJs =
+                "(async () => {"
+                "  if (location.origin !== 'https://beta.music.apple.com' || !window.isSecureContext || document.visibilityState !== 'visible') {"
+                "    throw new Error('bad origin/visibility: ' + location.origin + '/' + document.visibilityState);"
+                "  }"
+                "  await navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{"
+                "    initDataTypes: ['cenc'],"
+                "    audioCapabilities: [{ contentType: 'audio/mp4;codecs=\"mp4a.40.2\"' }]"
+                "  }]);"
+                "  document.cookie = 'media-user-token=origin_probe_valid_token; path=/';"
+                "  return true;"
+                "})()";
+            MusicEmeController ctrlOrigin(cfgOrigin);
+            ctrlOrigin.setAppFinishedLaunching(true);
+            ctrlOrigin.warmup();
+            assert(waitUntil([&]() {
+                auto s = ctrlOrigin.getState();
+                return s.chromeReady && s.authorized;
+            }, 15.0));
+            pid_t originPid = ctrlOrigin.spawnedChromePidForTesting();
+            assert(originPid > 1);
+            ctrlOrigin.shutdownSyncForTermination();
+            assert(kill(originPid, 0) != 0 && errno == ESRCH);
+            ctrlOrigin.shutdown();
+        }
+
+        // Phase B: Full MSE fMP4 byte-range AAC playback + Widevine CdmServiceBroker challenge against local MockAppleCDN
+        EmeConfig cfg;
+        cfg.stateDir = stateDir;
+        cfg.chromeBin = chromeBin;
+        cfg.playerUrl = playerUrl;
+        cfg.testBootstrapJs = bootstrapJs;
+        MusicEmeController ctrl(cfg);
+        ctrl.setAppFinishedLaunching(true);
+
+        // 1. Real MSE fMP4 AAC-LC byte-range playback (muted volume=0.0 so host speakers stay silent)
+        ctrl.loadPlay("1440857781", 0.0, true, 0.0);
+        assert(waitUntil([&]() {
+            auto s = ctrl.getState();
+            return s.nowPlayingId == "1440857781" && s.playbackState == "playing" && s.currentTime > 0.25;
+        }, 20.0));
+
+        pid_t chromePid = ctrl.spawnedChromePidForTesting();
+        assert(chromePid > 1);
+        printf("CHROME_PID=%d\n", (int)chromePid);
+        fflush(stdout);
+
+        // 2. Buffered/unbuffered seek + pause + resume
+        ctrl.seek(1.4);
+        ctrl.pause();
+        assert(waitUntil([&]() {
+            auto s = ctrl.getState();
+            return s.playbackState == "paused" && s.currentTime >= 1.2;
+        }, 5.0));
+        ctrl.play();
+        assert(waitUntil([&]() {
+            auto s = ctrl.getState();
+            return s.playbackState == "playing" && s.currentTime > 1.5;
+        }, 5.0));
+
+        // 3. Real Widevine CDM (com.widevine.alpha) PSSH -> CdmServiceBroker challenge POST
+        ctrl.loadPlay("9900112233", 0.0, true, 0.0);
+        assert(waitUntil([&]() {
+            return ctrl.getState().lastError.find("MEDIA_LICENSE_STATUS_42") != std::string::npos;
+        }, 12.0));
+
+        // 4. Instant cancellation via stop() + rapid recovery to valid track (zero _deferredPlay deadlock!)
+        ctrl.stop();
+        assert(waitUntil([&]() { return ctrl.getState().playbackState == "stopped"; }, 3.0));
+        ctrl.loadPlay("1440857781", 0.5, true, 0.0);
+        assert(waitUntil([&]() {
+            auto s = ctrl.getState();
+            return s.nowPlayingId == "1440857781" && s.playbackState == "playing" && s.currentTime > 0.65;
+        }, 8.0));
+
+        // 5. Synchronous fast teardown (< 0.25 s) reaps Chrome immediately
+        struct timespec t0 {}, t1 {};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        ctrl.shutdownSyncForTermination();
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double elapsed = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
+        printf("TEARDOWN_SEC=%.4f\n", elapsed);
+        fflush(stdout);
+        assert(elapsed < 0.35);
+        assert(kill(chromePid, 0) != 0 && errno == ESRCH);
+        ctrl.shutdown();
+        return 0;
+    }
+
+    return 2;
+}
+"""
 
 
-def _log_text(state_dir: Path) -> str:
-    try:
-        return (state_dir / "sidecar.log").read_text(encoding="utf-8")
-    except OSError:
-        return ""
+def _compile_eme_driver(binary: Path) -> None:
+    sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+    src = binary.parent / "eme_driver.mm"
+    src.write_text(CPP_DRIVER_MM, encoding="utf-8")
+    subprocess.run(
+        [
+            "xcrun",
+            "--sdk",
+            "macosx",
+            "clang++",
+            "-std=c++17",
+            "-isysroot",
+            sdk,
+            "-I",
+            str(ROOT / "scripts/music-bridge"),
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fobjc-arc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-framework",
+            "Foundation",
+            "-framework",
+            "AVFoundation",
+            "-framework",
+            "CoreMedia",
+            "-framework",
+            "UniformTypeIdentifiers",
+            str(ROOT / "scripts/music-bridge/MusicEmeController.mm"),
+            str(src),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
 
 
 class MusicSidecarTests(unittest.TestCase):
-    def test_profile_seeding_copies_auth_stores_and_skips_singleton_locks(self):
+    @classmethod
+    def setUpClass(cls):
+        cls._bin_td = tempfile.TemporaryDirectory()
+        cls.driver_bin = Path(cls._bin_td.name) / "eme_driver"
+        _compile_eme_driver(cls.driver_bin)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._bin_td.cleanup()
+
+    def test_profile_seeding_flags_and_mock_cdp_end_to_end(self):
+        cdp = MockCDPServer()
+        self.addCleanup(cdp.close)
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             webapp = base / "AppleMusicWebApp"
@@ -351,1147 +996,609 @@ class MusicSidecarTests(unittest.TestCase):
             (webapp / "Default/Cookies").write_bytes(b"sqlite3-cookies")
             (webapp / "Default/Local Storage/leveldb/0001.ldb").write_bytes(b"musickit-token")
             (webapp / "Default/Local Storage/leveldb/LOCK").write_bytes(b"locked")
+            (webapp / "Default/Local Storage/leveldb/stale.lock").write_bytes(b"locked2")
+            (webapp / "SingletonLock").write_bytes(b"singleton")
 
-            sidecar_prof = base / "Sidecar/chrome-profile"
-            self.assertTrue(SIDECAR.seed_profile_from_webapp(sidecar_prof, webapp))
-            self.assertEqual((sidecar_prof / "Default/Cookies").read_bytes(), b"sqlite3-cookies")
-            self.assertEqual(
-                (sidecar_prof / "Default/Local Storage/leveldb/0001.ldb").read_bytes(),
-                b"musickit-token",
+            subprocess.run(
+                [str(self.driver_bin), "unit_and_mock", str(base), cdp.http_url],
+                check=True,
+                timeout=25.0,
             )
-            self.assertFalse((sidecar_prof / "Default/Local Storage/leveldb/LOCK").exists())
-            # Second call is idempotent
-            self.assertFalse(SIDECAR.seed_profile_from_webapp(sidecar_prof, webapp))
 
-    def test_ipc_security_and_playback_commands_end_to_end(self):
-        cdp = MockCDPServer()
-        td = tempfile.TemporaryDirectory()
-        state_dir = Path(td.name) / "sidecar-state"
-        httpd, controller, token = SIDECAR.create_server(
-            state_dir=state_dir,
-            port=0,
-            external_cdp_http=cdp.http_url,
-        )
-        srv_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        srv_thread.start()
-        port = int((state_dir / "ipc.port").read_text().strip())
-        base_url = f"http://127.0.0.1:{port}"
-
-        try:
-            # Verify 0600 file mode on ipc.token
-            mode = (state_dir / "ipc.token").stat().st_mode & 0o777
-            self.assertEqual(mode, 0o600)
-
-            # 1. Missing token -> 403
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(f"{base_url}/v1/state", timeout=2.0)
-            self.assertEqual(ctx.exception.code, 403)
-
-            # 2. Browser Origin header -> 403 even with valid token
-            req = urllib.request.Request(
-                f"{base_url}/v1/state",
-                headers={"X-UniXNU-Token": token, "Origin": "https://evil.example"},
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx2:
-                urllib.request.urlopen(req, timeout=2.0)
-            self.assertEqual(ctx2.exception.code, 403)
-
-            def post_cmd(payload: dict) -> dict:
-                r = urllib.request.Request(
-                    f"{base_url}/v1/command",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"X-UniXNU-Token": token, "Content-Type": "application/json"},
-                    method="POST",
+            with cdp.lock:
+                self.assertTrue(cdp.fetch_enabled)
+                self.assertEqual(
+                    cdp.fetch_patterns,
+                    [{"urlPattern": "https://beta.music.apple.com/__unixnu*", "requestStage": "Request"}],
                 )
-                with urllib.request.urlopen(r, timeout=2.0) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-
-            def get_state() -> dict:
-                r = urllib.request.Request(f"{base_url}/v1/state", headers={"X-UniXNU-Token": token})
-                with urllib.request.urlopen(r, timeout=2.0) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-
-            # 3. Load and play catalog track
-            post_cmd({"cmd": "load_play", "adam_id": "1440857781", "start_time": 12.5, "play": True, "volume": 0.75})
-            deadline = time.monotonic() + 3.0
-            state = {}
-            while time.monotonic() < deadline:
-                state = get_state()
-                if state.get("now_playing_id") == "1440857781" and state.get("playback_state") == "playing":
-                    break
-                time.sleep(0.05)
-            self.assertEqual(state["now_playing_id"], "1440857781")
-            self.assertEqual(state["playback_state"], "playing")
-            self.assertAlmostEqual(state["current_time"], 12.5, places=1)
-            self.assertAlmostEqual(state["volume"], 0.75, places=2)
-            self.assertGreaterEqual(cdp.pings_answered, 1)
-
-            # 4. Seek, pause, resume, volume
-            post_cmd({"cmd": "seek", "time": 88.2})
-            post_cmd({"cmd": "pause"})
-            post_cmd({"cmd": "volume", "volume": 0.4})
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                state = get_state()
-                if state.get("playback_state") == "paused" and abs(state.get("volume", 1.0) - 0.4) < 0.02:
-                    break
-                time.sleep(0.05)
-            self.assertEqual(state["playback_state"], "paused")
-            self.assertAlmostEqual(state["current_time"], 88.2, places=1)
-            self.assertAlmostEqual(state["volume"], 0.40, places=2)
-
-            post_cmd({"cmd": "play"})
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline:
-                state = get_state()
-                if state.get("playback_state") == "playing":
-                    break
-                time.sleep(0.05)
-            self.assertEqual(state["playback_state"], "playing")
-
-            # 5. Reject non-numeric adam_id injection attempts synchronously with HTTP 400
-            with self.assertRaises(urllib.error.HTTPError) as ctx3:
-                post_cmd({"cmd": "load_play", "adam_id": "123;alert(1)", "play": True})
-            self.assertEqual(ctx3.exception.code, 400)
-
-            # 6. Duplicate create_server on an already-bound port raises OSError WITHOUT overwriting ipc.token!
-            with self.assertRaises(OSError):
-                SIDECAR.create_server(state_dir=state_dir, port=port, external_cdp_http=cdp.http_url)
-            self.assertEqual((state_dir / "ipc.token").read_text().strip(), token)
-            self.assertTrue(get_state()["ok"])
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
-            controller.shutdown()
-            cdp.close()
-            td.cleanup()
-
-
-    def test_pipe_free_process_helpers_and_dead_websocket_teardown(self):
-        orig_pipe = os.pipe
-
-        def _forbid_pipe():
-            raise AssertionError("os.pipe must not be called by unixnu_music_sidecar")
-
-        os.pipe = _forbid_pipe
-        try:
-            cmdline = SIDECAR._read_pid_cmdline(os.getpid())
-            self.assertIn("python", cmdline.lower())
-
-            proc_ok = SIDECAR._SpawnedProcess(["/usr/bin/true"])
-            self.assertEqual(proc_ok.wait(timeout=2.0), 0)
-            self.assertEqual(proc_ok.poll(), 0)
-
-            proc_sleep = SIDECAR._SpawnedProcess(["/bin/sleep", "30"])
-            self.assertIsNone(proc_sleep.poll())
-            proc_sleep.terminate()
-            rc = proc_sleep.wait(timeout=2.0)
-            self.assertNotEqual(rc, 0)
-        finally:
-            os.pipe = orig_pipe
-
-        cdp = MockCDPServer()
-        td = tempfile.TemporaryDirectory()
-        state_dir = Path(td.name) / "sidecar-dead-ws"
-        httpd, controller, _ = SIDECAR.create_server(
-            state_dir=state_dir,
-            port=0,
-            external_cdp_http=cdp.http_url,
-        )
-        try:
-            self.assertTrue(controller._ensure_chrome(login_window=False))
-            self.assertTrue(controller.get_state()["chrome_ready"])
-            # Simulate Chrome renderer / CDP socket dying mid-command; _handle_command must tear down _ws.
-            controller._ws._sock.close()
-            with self.assertRaises(Exception):
-                controller._handle_command({"cmd": "pause"})
-            self.assertIsNone(controller._ws)
-            self.assertFalse(controller.get_state()["chrome_ready"])
-        finally:
-            httpd.server_close()
-            controller.shutdown()
-            cdp.close()
-            td.cleanup()
-
-    def test_child_env_drops_launchservices_identity(self):
-        env = SIDECAR._child_env({
-            "HOME": "/Users/u",
-            "PATH": "/usr/bin:/bin",
-            "LANG": "zh_CN.UTF-8",
-            "__CFBundleIdentifier": "com.apple.Music",
-            "XPC_SERVICE_NAME": "application.com.apple.Music.1152921500311889689",
-            "XPC_FLAGS": "0x0",
-            "DYLD_INSERT_LIBRARIES": "/usr/lib/libunixnu_music_bridge.dylib",
-            "MallocNanoZone": "0",
-        })
-        self.assertEqual(env, {"HOME": "/Users/u", "PATH": "/usr/bin:/bin", "LANG": "zh_CN.UTF-8"})
-        self.assertEqual(SIDECAR._child_env({"HOME": "/Users/u"})["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
-
-        # The spawned child really receives only the allow-listed environment.
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "env.txt"
-            script = Path(td) / "dump.sh"
-            script.write_text(f'#!/bin/sh\n/usr/bin/env > "{out}"\n', encoding="utf-8")
-            script.chmod(0o755)
-            saved = dict(os.environ)
-            os.environ["__CFBundleIdentifier"] = "com.apple.Music"
-            os.environ["XPC_SERVICE_NAME"] = "application.com.apple.Music.1"
-            try:
-                proc = SIDECAR._SpawnedProcess([str(script)])
-                self.assertEqual(proc.wait(timeout=5.0), 0)
-            finally:
-                os.environ.clear()
-                os.environ.update(saved)
-            names = {line.split("=", 1)[0] for line in out.read_text(encoding="utf-8").splitlines() if "=" in line}
-            self.assertNotIn("__CFBundleIdentifier", names)
-            self.assertNotIn("XPC_SERVICE_NAME", names)
-            self.assertIn("HOME", names)
-
-    def test_storefront_alignment_lifts_preview_only(self):
-        cdp = MockCDPServer()
-        td = tempfile.TemporaryDirectory()
-        state_dir = Path(td.name) / "sidecar-storefront"
-        httpd, controller, _ = SIDECAR.create_server(state_dir=state_dir, port=0, external_cdp_http=cdp.http_url)
-        try:
-            self.assertEqual(controller._launch_url(), SIDECAR.DEFAULT_URL)
-            self.assertTrue(controller._ensure_chrome(login_window=False))
-            with cdp.lock:
-                cmds = list(cdp.commands)
-                preview = cdp.preview_only
-            # /cn/home with a US subscription forces previews; the sidecar moves to /us/ once.
-            self.assertEqual(cmds, ["navigate:https://beta.music.apple.com/us/search"])
-            self.assertFalse(preview)
-            state = controller.get_state()
-            self.assertEqual(state["storefront"], "us")
-            self.assertFalse(state["preview_only"])
-            self.assertEqual((state_dir / "storefront").read_text(encoding="utf-8").strip(), "us")
-            # Next Chrome launch opens the account storefront directly instead of the GeoIP home page.
-            self.assertEqual(controller._launch_url(), "https://beta.music.apple.com/us/search")
-            controller.app_url = "https://beta.music.apple.com/jp/browse"
-            self.assertEqual(controller._launch_url(), "https://beta.music.apple.com/jp/browse")
-            controller.app_url = SIDECAR.DEFAULT_URL
-
-            # A web-player reset of previewOnly is overridden before every queue load.
-            with cdp.lock:
-                cdp.preview_only = True
-            controller._handle_command({"cmd": "load_play", "adam_id": "1799868485", "play": False})
-            with cdp.lock:
-                cmds = list(cdp.commands)
-                preview = cdp.preview_only
-            self.assertIn("preview_only:false", cmds)
-            self.assertIn("load:1799868485@0.0:paused", cmds)
-            self.assertFalse(preview)
-            # Alignment runs once per Chrome session.
-            self.assertEqual(sum(c.startswith("navigate:") for c in cmds), 1)
-        finally:
-            httpd.server_close()
-            controller.shutdown()
-            cdp.close()
-            td.cleanup()
-
-    def test_poll_prefers_media_element_clock_and_reports_sample_time(self):
-        # MusicKit rounds currentPlaybackTime to whole seconds (40.65 s reads as 41); the media element is exact.
-        self.assertEqual(SIDECAR.pick_playback_time(41, 40.65), 40.65)
-        self.assertEqual(SIDECAR.pick_playback_time(41, None), 41.0)
-        self.assertEqual(SIDECAR.pick_playback_time(41, 10.0), 41.0)
-        self.assertEqual(SIDECAR.pick_playback_time(None, None), 0.0)
-
-        cdp = MockCDPServer()
-        td = tempfile.TemporaryDirectory()
-        state_dir = Path(td.name) / "sidecar-clock"
-        httpd, controller, _ = SIDECAR.create_server(state_dir=state_dir, port=0, external_cdp_http=cdp.http_url)
-        try:
-            self.assertTrue(controller._ensure_chrome(login_window=False))
-            with cdp.lock:
-                cdp.current_time = 40.65
-                cdp.playback_state = 2
-                cdp.now_playing_id = "1536128950"
-            before = time.time()
-            controller._poll_once()
-            after = time.time()
-            state = controller.get_state()
-            self.assertAlmostEqual(state["current_time"], 40.65, places=3)
-            self.assertLessEqual(before, state["time_sampled_at"])
-            self.assertLessEqual(state["time_sampled_at"], after)
-
-            with cdp.lock:
-                cdp.media_time = None
-            controller._poll_once()
-            self.assertEqual(controller.get_state()["current_time"], 41.0)
-            with cdp.lock:
-                cdp.media_time = 10.0
-            controller._poll_once()
-            self.assertEqual(controller.get_state()["current_time"], 41.0)
-        finally:
-            httpd.server_close()
-            controller.shutdown()
-            cdp.close()
-            td.cleanup()
-
-    def _controller(self, name: str, cdp: MockCDPServer):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        state_dir = Path(td.name) / name
-        httpd, controller, _ = SIDECAR.create_server(state_dir=state_dir, port=0, external_cdp_http=cdp.http_url)
-        self.addCleanup(cdp.close)
-        self.addCleanup(controller.shutdown)
-        self.addCleanup(httpd.server_close)
-        return controller, state_dir
-
-    def test_poll_timeout_reattaches_instead_of_relaunching(self):
-        cdp = MockCDPServer()
-        controller, state_dir = self._controller("sidecar-reattach", cdp)
-        controller.POLL_EVAL_TIMEOUT = 0.3
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        with cdp.lock:
-            cdp.hang_seconds = 1.0
-            cdp.hang_evals = 1
-        # One slow renderer reply drops only the DevTools socket; the next poll reattaches to the same page.
-        self.assertTrue(_wait_until(lambda: "reattach" in _log_text(state_dir), 5.0), _log_text(state_dir))
-        self.assertTrue(_wait_until(lambda: controller.get_state()["chrome_ready"], 3.0))
-        with cdp.lock:
-            self.assertGreaterEqual(cdp.ws_connections, 2)
-        self.assertNotIn("teardown", _log_text(state_dir))
-
-        # A page that stays unresponsive is relaunched after MAX_POLL_FAILURES consecutive failures.
-        controller.MAX_POLL_FAILURES = 2
-        with cdp.lock:
-            cdp.hang_evals = 10**6
-        self.assertTrue(_wait_until(lambda: "teardown" in _log_text(state_dir), 8.0), _log_text(state_dir))
-        self.assertFalse(controller.get_state()["chrome_ready"])
-
-    def test_failed_load_from_page_is_reported_and_retryable(self):
-        cdp = MockCDPServer()
-        cdp.load_status = "pending"
-        controller, state_dir = self._controller("sidecar-load-error", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
-        self.assertEqual(controller._last_load_adam_id, "1536128950")
-        with cdp.lock:
-            cdp.load["status"] = "error"
-            cdp.load["error"] = "MEDIA_LICENSE"
-        self.assertTrue(_wait_until(lambda: "MEDIA_LICENSE" in str(controller.get_state().get("last_error")), 3.0))
-        # The page no longer holds the track, so a later play/seek or a bridge resend must load it again.
-        self.assertEqual(controller._last_load_adam_id, "")
-        time.sleep(0.6)  # several successful polls clear `error` but keep `last_error`
-        state = controller.get_state()
-        self.assertIsNone(state["error"])
-        self.assertIn("MEDIA_LICENSE", state["last_error"])
-        self.assertGreater(state["last_error_at"], 0)
-        self.assertIn("MEDIA_LICENSE", _log_text(state_dir))
-
-    def test_stale_load_token_is_ignored(self):
-        cdp = MockCDPServer()
-        controller, state_dir = self._controller("sidecar-stale-token", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
-        with cdp.lock:
-            token = cdp.load["token"]
-            cdp.load = {"token": token - 1, "id": "1", "status": "error", "error": "OLD_LOAD"}
-        time.sleep(0.6)
-        # An older load's outcome is never reported as the current one's...
-        self.assertNotIn("OLD_LOAD", str(controller.get_state().get("last_error")))
-        # ...and a page that only holds an older load never ran the current kick-off: it may be reloaded.
-        self.assertEqual(controller._last_load_adam_id, "")
-        self.assertIn("lost", _log_text(state_dir))
-
-    def test_initial_page_waits_for_document_commit(self):
-        cdp = MockCDPServer()
-        cdp.location_url = "https://beta.music.apple.com/us/search"
-        cdp.location_script = ["about:blank"] * 3
-        controller, state_dir = self._controller("sidecar-cold-attach", cdp)
-        controller.DOC_COMMIT_WAIT_SECONDS = 3.0
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        with cdp.lock:
-            self.assertGreaterEqual(cdp.location_polls, 4)
-            self.assertFalse(any(c.startswith("navigate:") for c in cdp.commands), cdp.commands)
-
-        # A page that never reaches music.apple.com is sent to the launch URL, not the GeoIP home page.
-        (state_dir / "storefront").write_text("us\n", encoding="utf-8")
-        controller.DOC_COMMIT_WAIT_SECONDS = 0.3
-        with cdp.lock:
-            cdp.location_script = ["about:blank"] * 1000
-        controller._settle_initial_page(navigate=True)
-        with cdp.lock:
-            self.assertIn("navigate:https://beta.music.apple.com/us/search", cdp.commands)
-
-    def test_play_after_session_loss_replays_desired_track(self):
-        cdp = MockCDPServer()
-        controller, state_dir = self._controller("sidecar-replay", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 12.5, "play": False})
-        controller._handle_command({"cmd": "seek", "time": 30.0})
-        # Chrome lost the page (relaunched): the new page has an empty queue.
-        controller._teardown_chrome("test: page lost")
-        with cdp.lock:
-            cdp.now_playing_id = ""
-            cdp.playback_state = 0
-            cdp.load = None
-            cdp.commands.clear()
-        controller._handle_command({"cmd": "play"})
-        with cdp.lock:
-            cmds = list(cdp.commands)
-        # The bridge only sends `play` for a track it already loaded; the sidecar loads it again itself.
-        self.assertTrue(cmds and cmds[-1] == "load:1536128950@30.0:playing", cmds)
-        self.assertNotIn("play", cmds)
-        self.assertIn("replay", _log_text(state_dir))
-        # Every transport command is logged, so a lost play shows up in sidecar.log.
-        for line in ("cmd seek 30.0", "cmd play"):
-            self.assertIn(line, _log_text(state_dir))
-
-    def test_paused_estimate_does_not_advance(self):
-        cdp = MockCDPServer()
-        # Keep the page loading so the poll does not re-anchor the estimate to the mock's frozen clock.
-        cdp.load_status = "pending"
-        controller, _ = self._controller("sidecar-estimate", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 5.0, "play": True})
-        time.sleep(0.3)
-        controller._handle_command({"cmd": "pause"})
-        paused_at = controller._estimate_desired_pos()
-        self.assertGreater(paused_at, 5.2)
-        time.sleep(0.3)
-        self.assertAlmostEqual(controller._estimate_desired_pos(), paused_at, delta=0.05)
-        controller._handle_command({"cmd": "play"})
-        time.sleep(0.3)
-        self.assertGreater(controller._estimate_desired_pos(), paused_at + 0.2)
-
-    def test_pending_load_reports_loading_and_ignores_a_duplicate_load(self):
-        cdp = MockCDPServer()
-        cdp.load_status = "pending"
-        controller, _ = self._controller("sidecar-pending", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
-        with cdp.lock:
-            cdp.playback_state = 8  # MusicKit "waiting" while the Widevine license is fetched
-            cdp.now_playing_id = "1440857781"  # still the previous track until setQueue resolves
-        # The bridge resends load_play when the track differs and the sidecar is not "loading".
-        self.assertTrue(_wait_until(lambda: controller.get_state()["playback_state"] == "loading", 2.0),
-                        controller.get_state())
-        time.sleep(0.4)
-        self.assertEqual(controller.get_state()["playback_state"], "loading")
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 3.0, "play": True})
-        with cdp.lock:
-            loads = [c for c in cdp.commands if c.startswith("load:")]
-        self.assertEqual(len(loads), 1, cdp.commands)
-
-    def test_pause_and_seek_during_a_pending_load_are_handed_to_the_page(self):
-        cdp = MockCDPServer()
-        cdp.load_status = "pending"
-        controller, _ = self._controller("sidecar-deferred", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
-        controller._handle_command({"cmd": "pause"})
-        controller._handle_command({"cmd": "seek", "time": 42.0})
-        controller._handle_command({"cmd": "play"})
-        with cdp.lock:
-            cmds = list(cdp.commands)
-        self.assertEqual(cmds[-3:], ["deferred:pause", "deferred:seek:42.0", "deferred:play"], cmds)
-        # The kick-off script reads the latest wish when setQueue settles instead of its own snapshot.
-        with cdp.lock:
-            kick = [c for c in cmds if c.startswith("load:")]
-        self.assertEqual(len(kick), 1)
-
-    def test_desired_state_is_kept_when_chrome_is_unavailable(self):
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        state_dir = Path(td.name) / "sidecar-no-chrome"
-        httpd, controller, _ = SIDECAR.create_server(
-            state_dir=state_dir, port=0, external_cdp_http="http://127.0.0.1:9"  # nothing listens there
-        )
-        self.addCleanup(controller.shutdown)
-        self.addCleanup(httpd.server_close)
-        controller.ATTACH_TIMEOUT = 0.3
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 20.0, "play": True})
-        controller._handle_command({"cmd": "pause"})
-        self.assertEqual(controller._desired_adam_id, "1536128950")
-        self.assertFalse(controller._desired_play)
-        self.assertGreaterEqual(controller._estimate_desired_pos(), 20.0)
-        # Failed launches back off instead of relaunching Chrome on every command or bridge resend.
-        t0 = time.monotonic()
-        self.assertFalse(controller._ensure_chrome(login_window=False))
-        self.assertLess(time.monotonic() - t0, 0.2)
-        self.assertIn("backing off", _log_text(state_dir))
-
-    def test_poll_reanchors_the_wanted_position_to_chrome(self):
-        cdp = MockCDPServer()
-        controller, _ = self._controller("sidecar-anchor", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 5.0, "play": True})
-        with cdp.lock:
-            cdp.current_time = 100.0  # e.g. Chrome sat buffering while the wall clock ran on
-            cdp.playback_state = 2
-        self.assertTrue(_wait_until(lambda: abs(controller._estimate_desired_pos() - 100.0) < 0.5, 2.0),
-                        controller._estimate_desired_pos())
-
-    def test_sample_time_comes_from_the_page(self):
-        cdp = MockCDPServer()
-        controller, _ = self._controller("sidecar-sample-time", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        time.sleep(0.3)
-        t0 = time.time()
-        with cdp.lock:
-            cdp.hang_seconds = 1.5
-            cdp.hang_evals = 1
-        # The first poll to finish after t0 + 1 s is the delayed one (the worker is blocked on it). Its sample
-        # is when the page read the clock, after the delay, not the round trip's midpoint (about t0 + 0.75).
-        self.assertTrue(_wait_until(lambda: controller.get_state()["updated_at"] > t0 + 1.0, 4.0))
-        sampled = controller.get_state()["time_sampled_at"]
-        self.assertGreater(sampled - t0, 1.3)
-
-    def test_teardown_clears_the_reported_track(self):
-        cdp = MockCDPServer()
-        controller, _ = self._controller("sidecar-teardown-state", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": False})
-        self.assertTrue(_wait_until(lambda: controller.get_state()["now_playing_id"] == "1536128950", 2.0))
-        controller._teardown_chrome("test")
-        # With the old track still reported, the bridge would see a match and never resend the load.
-        state = controller.get_state()
-        self.assertEqual(state["now_playing_id"], "")
-        self.assertEqual(state["playback_state"], "none")
-
-    def test_worker_recovers_the_wanted_track_after_a_teardown(self):
-        cdp = MockCDPServer()
-        controller, state_dir = self._controller("sidecar-recover", cdp)
-        controller.POLL_EVAL_TIMEOUT = 0.3
-        controller.MAX_POLL_FAILURES = 2
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 10.0, "play": True})
-        self.assertTrue(_wait_until(lambda: controller.get_state()["now_playing_id"] == "1536128950", 2.0))
-        with cdp.lock:
-            cdp.hang_seconds = 0.6
-            cdp.hang_evals = 2
-        self.assertTrue(_wait_until(lambda: "teardown" in _log_text(state_dir), 5.0), _log_text(state_dir))
-        # The worker brings Chrome back and loads the wanted track again without waiting for a command.
-        self.assertTrue(_wait_until(lambda: "recovering" in _log_text(state_dir), 5.0), _log_text(state_dir))
-        self.assertTrue(_wait_until(
-            lambda: sum(c.startswith("load:1536128950") for c in list(cdp.commands)) >= 2, 5.0), cdp.commands)
-
-    def test_worker_survives_an_exception_in_the_poll(self):
-        cdp = MockCDPServer()
-        controller, _ = self._controller("sidecar-worker", cdp)
-
-        def boom():
-            raise RuntimeError("poll exploded")
-
-        controller._poll_once = boom
-        self.assertTrue(_wait_until(lambda: "poll exploded" in str(controller.get_state().get("last_error")), 3.0))
-        time.sleep(0.3)
-        self.assertTrue(controller._worker.is_alive())
-
-    def _run_page_scripts(self, steps: list[tuple[int, str]]) -> dict:
-        """Run sidecar page scripts at the given millisecond offsets against a fake MusicKit in node."""
-        node = shutil.which("node")
-        if not node:
-            self.skipTest("node is not installed")
-        runner = r"""
-const steps = JSON.parse(process.argv[process.argv.length - 1]);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = [];
-const mk = {
-  isAuthorized: true, playbackState: 0, volume: 1, previewOnly: true, addEventListener() {},
-  async setQueue(o) { await sleep(60); log.push('setQueue:' + o.song); if (o.startPlaying) this.playbackState = 2; return { length: 1 }; },
-  async play() { await sleep(80); this.playbackState = 2; log.push('play'); },
-  async pause() { await sleep(20); this.playbackState = 3; log.push('pause'); },
-  async seekToTime(t) { await sleep(80); log.push('seek:' + t); },
-  async stop() { await sleep(20); this.playbackState = 4; log.push('stop'); },
-};
-globalThis.window = globalThis;
-window.MusicKit = { getInstance: () => mk };
-for (const [at, js] of steps) setTimeout(() => { Promise.resolve(eval(js)).catch((e) => log.push('throw:' + e)); }, at);
-setTimeout(() => {
-  console.log(JSON.stringify({ state: mk.playbackState, log, loaded: window.__unixnuLoadedSongId || '', load: window.__unixnuLoad || null }));
-}, 800);
-"""
-        out = subprocess.run([node, "-e", runner, json.dumps(steps)], capture_output=True, text=True, timeout=20)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        return json.loads(out.stdout.strip().splitlines()[-1])
-
-    def test_load_script_applies_commands_made_while_it_finishes(self):
-        # Pause arriving while the load is still awaiting its seek: the old script read the wish once.
-        load = SIDECAR.build_load_js("1536128950", 30.0, True, 1.0, 1)
-        res = self._run_page_scripts([(0, load), (90, SIDECAR.build_transport_js("pause"))])
-        self.assertEqual(res["state"], 3, res)
-        self.assertEqual(res["load"]["status"], "ok", res)
-        # Stop during the load cancels it: nothing keeps playing in the hidden page.
-        res = self._run_page_scripts([(0, load), (20, SIDECAR.STOP_JS)])
-        self.assertEqual(res["state"], 4, res)
-        self.assertNotIn("play", res["log"])
-        self.assertEqual(res["loaded"], "")
-        # A load superseded by a newer one does nothing once its setQueue settles.
-        newer = SIDECAR.build_load_js("1440857781", 0.0, True, 1.0, 2)
-        res = self._run_page_scripts([(0, load), (10, newer)])
-        self.assertEqual(res["loaded"], "1440857781", res)
-        self.assertNotIn("seek:30", res["log"])
-        self.assertEqual(res["load"]["token"], 2)
-        self.assertEqual(res["load"]["status"], "ok")
-
-    def test_recovery_needs_recent_bridge_contact_and_authorization(self):
-        cdp = MockCDPServer()
-        controller, state_dir = self._controller("sidecar-recover-guard", cdp)
-        controller.CLIENT_CONTACT_WINDOW = 0.5
-        controller.note_client_contact()
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
-        controller._teardown_chrome("test")
-        time.sleep(1.0)  # Music.app quit or crashed: no bridge has polled since
-        self.assertNotIn("recovering", _log_text(state_dir))
-        controller.note_client_contact()
-        self.assertTrue(_wait_until(lambda: "recovering" in _log_text(state_dir), 3.0), _log_text(state_dir))
-        # Not signed in (e.g. the user closed the login window): do not reopen Chrome and its window.
-        self.assertTrue(_wait_until(lambda: controller.get_state()["chrome_ready"], 3.0))
-        controller._teardown_chrome("test again")
-        controller._update_snapshot(authorized=False)
-        log_len = len(_log_text(state_dir))
-        controller.note_client_contact()
-        time.sleep(1.0)
-        self.assertNotIn("recovering", _log_text(state_dir)[log_len:])
-
-    def test_playback_pauses_when_the_bridge_goes_away(self):
-        cdp = MockCDPServer()
-        controller, _ = self._controller("sidecar-orphan", cdp)
-        controller.CLIENT_CONTACT_WINDOW = 0.5
-        controller.note_client_contact()
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
-        # Music.app stopped polling (quit or crashed) while the hidden page plays on.
-        self.assertTrue(_wait_until(lambda: "pause" in list(cdp.commands), 3.0), cdp.commands)
-        self.assertFalse(controller._desired_play)
-
-    def test_replay_skips_a_track_that_already_ended(self):
-        cdp = MockCDPServer()
-        controller, state_dir = self._controller("sidecar-ended", cdp)
-        controller._desired_adam_id = "1536128950"
-        controller._desired_duration = 212.5
-        controller._set_desired_pos(213.0, True)
-        controller._replay_desired("test")
-        self.assertFalse(controller._desired_play)
-        self.assertIn("already ended", _log_text(state_dir))
-
-    def test_lost_sessions_back_off_until_a_load_succeeds(self):
-        cdp = MockCDPServer()
-        controller, _ = self._controller("sidecar-session-backoff", cdp)
-        controller._note_session_lost()
-        self.assertLessEqual(controller._relaunch_after, time.monotonic())  # the first loss relaunches at once
-        controller._note_session_lost()
-        self.assertGreater(controller._relaunch_after, time.monotonic() + 4.0)
-        controller._load_token = 3
-        controller._last_load_adam_id = "1536128950"
-        controller._load_reported = ""
-        controller._last_load_mono = time.monotonic()
-        controller._handle_load_status({"token": 3, "id": "1536128950", "status": "ok", "error": ""})
-        self.assertEqual(controller._launch_backoff, 0.0)
-
-    def test_kickoff_timeout_adopts_the_load_the_page_started(self):
-        cdp = MockCDPServer()
-        cdp.load_status = "pending"
-        controller, _ = self._controller("sidecar-adopt", cdp)
-        controller.LOAD_KICKOFF_TIMEOUT = 0.3
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        with cdp.lock:
-            cdp.hang_match = "mk.setQueue"
-            cdp.hang_seconds = 0.8
-            cdp.hang_evals = 1
-        with self.assertRaises(Exception):
-            controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
-        # The page did start the load after the deadline; the poll adopts it instead of a stale marker.
-        self.assertTrue(_wait_until(lambda: controller._last_load_adam_id == "1536128950", 4.0))
-        self.assertTrue(_wait_until(lambda: controller.get_state()["playback_state"] == "loading", 2.0))
-
-    def test_a_page_that_lost_its_pending_load_allows_a_reload(self):
-        cdp = MockCDPServer()
-        cdp.load_status = "pending"
-        controller, state_dir = self._controller("sidecar-lost-load", cdp)
-        self.assertTrue(controller._ensure_chrome(login_window=False))
-        controller._handle_command({"cmd": "load_play", "adam_id": "1536128950", "play": True})
-        with cdp.lock:
-            cdp.load = None  # e.g. the web player reloaded itself
-        self.assertTrue(_wait_until(lambda: controller._last_load_adam_id == "", 2.0))
-        self.assertIn("lost", _log_text(state_dir))
-
-    def test_storefront_alignment_waits_for_authorization(self):
-        cdp = MockCDPServer()
-        cdp.authorized = False
-        td = tempfile.TemporaryDirectory()
-        state_dir = Path(td.name) / "sidecar-unauth"
-        httpd, controller, _ = SIDECAR.create_server(state_dir=state_dir, port=0, external_cdp_http=cdp.http_url)
-        try:
-            self.assertTrue(controller._ensure_chrome(login_window=False))
-            with cdp.lock:
-                self.assertEqual(cdp.commands, [])
-            self.assertFalse((state_dir / "storefront").exists())
-            with cdp.lock:
-                cdp.authorized = True
-            controller._align_storefront()
-            with cdp.lock:
-                self.assertEqual(cdp.commands, ["navigate:https://beta.music.apple.com/us/search"])
-        finally:
-            httpd.server_close()
-            controller.shutdown()
-            cdp.close()
-            td.cleanup()
-
-    def test_attach_timeout_default_is_35s(self):
-        self.assertEqual(SIDECAR.SidecarController.ATTACH_TIMEOUT, 35.0)
-
-    def test_startup_auto_warm_schedules_only_when_profile_default_exists(self):
-        orig_delay = SIDECAR.SidecarController.AUTO_WARM_DELAY
-        SIDECAR.SidecarController.AUTO_WARM_DELAY = 0.15
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                base = Path(td)
-                # 1. Without chrome-profile/Default -> no auto-warm timer.
-                s1 = base / "no-profile"
-                s1.mkdir()
-                c1 = SIDECAR.SidecarController(state_dir=s1, chrome_bin="/nonexistent/chrome")
-                self.addCleanup(c1.shutdown)
-                self.assertIsNone(c1._auto_warm_timer)
-
-                # 2. With chrome-profile/Default and no external_cdp_http -> auto-warm runs warmup.
-                s2 = base / "has-profile"
-                (s2 / "chrome-profile/Default").mkdir(parents=True)
-                warmed = threading.Event()
-                orig_ensure = SIDECAR.SidecarController._ensure_chrome
-
-                def stub_ensure(self_ctrl, login_window=False):
-                    if self_ctrl.state_dir == s2 and not login_window:
-                        warmed.set()
-                        return False
-                    return orig_ensure(self_ctrl, login_window=login_window)
-
-                SIDECAR.SidecarController._ensure_chrome = stub_ensure
-                try:
-                    c2 = SIDECAR.SidecarController(state_dir=s2, chrome_bin="/nonexistent/chrome")
-                    self.addCleanup(c2.shutdown)
-                    self.assertIsNotNone(c2._auto_warm_timer)
-                    self.assertTrue(warmed.wait(timeout=3.0), "auto-warm did not invoke _ensure_chrome")
-                finally:
-                    SIDECAR.SidecarController._ensure_chrome = orig_ensure
-        finally:
-            SIDECAR.SidecarController.AUTO_WARM_DELAY = orig_delay
+                self.assertIn("window.__unixnu", cdp.fulfilled_html)
+                self.assertGreaterEqual(cdp.pings_answered, 1)
+                self.assertIn("navigate:https://beta.music.apple.com/__unixnu", cdp.commands)
+                self.assertIn("load:1440857781@12.5:playing", cdp.commands)
+                self.assertIn("seek:88.2", cdp.commands)
+                self.assertIn("pause", cdp.commands)
+                self.assertIn("vol:0.40", cdp.commands)
+                self.assertIn("play", cdp.commands)
+                self.assertIn("stop", cdp.commands)
 
     def test_stale_preboot_command_skipped_when_newer_command_arrives_during_ensure_chrome(self):
-        for newer_cmd, expected_present, expected_absent in (
-            ({"cmd": "stop"}, "stop", "load:1111111111@0.0:playing"),
-            ({"cmd": "pause"}, "pause", "load:1111111111@0.0:playing"),
-            ({"cmd": "load_play", "adam_id": "2222222222", "start_time": 0.0, "play": False},
-             "load:2222222222@0.0:paused", "load:1111111111@0.0:playing"),
+        for newer_op, expected_present in (
+            ("stop", None),
+            ("pause", "pause"),
+            ("load2", "load:2222222222@0.0:paused"),
         ):
             cdp = MockCDPServer()
-            ctrl, state_dir = self._controller(f"sidecar-stale-{newer_cmd['cmd']}", cdp)
-            in_ensure = threading.Event()
-            release_ensure = threading.Event()
-            orig_ensure = ctrl._ensure_chrome
-            first_call = [True]
+            self.addCleanup(cdp.close)
+            with tempfile.TemporaryDirectory() as td:
+                subprocess.run(
+                    [str(self.driver_bin), "stale_preboot", str(Path(td) / "state"), cdp.http_url, newer_op],
+                    check=True,
+                    timeout=15.0,
+                )
+                with cdp.lock:
+                    cmds = list(cdp.commands)
+                self.assertNotIn("load:1111111111@0.0:playing", cmds, f"stale pre-boot leaked for {newer_op}: {cmds}")
+                if expected_present:
+                    self.assertIn(expected_present, cmds, f"missing {expected_present} in {cmds}")
 
-            def slow_ensure(login_window=False):
-                if first_call[0]:
-                    first_call[0] = False
-                    in_ensure.set()
-                    release_ensure.wait(timeout=5.0)
-                return orig_ensure(login_window=login_window)
+    def test_reattach_wedged_load_wedged_stop_and_deferred_commands(self):
+        # 1. Single slow poll reattaches WS without teardown; repeated timeouts tear down and auto-recover
+        cdp1 = MockCDPServer()
+        self.addCleanup(cdp1.close)
+        with tempfile.TemporaryDirectory() as td1:
+            with subprocess.Popen(
+                [str(self.driver_bin), "resilience", "reattach_and_recover", str(Path(td1) / "s1"), cdp1.http_url],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                assert proc.stdout and proc.stdin
+                self.assertEqual(proc.stdout.readline().strip(), "READY")
+                with cdp1.lock:
+                    cdp1.hang_match = "window.__unixnu.state()"
+                    cdp1.hang_seconds = 0.65
+                    cdp1.hang_evals = 1
+                proc.stdin.write("go1\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.stdout.readline().strip(), "REATTACHED")
+                with cdp1.lock:
+                    self.assertGreaterEqual(cdp1.ws_connections, 2)
+                    cdp1.hang_evals = 2
+                proc.stdin.write("go2\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.stdout.readline().strip(), "RECOVERED")
+                self.assertEqual(proc.wait(timeout=10.0), 0)
+            with cdp1.lock:
+                loads = [c for c in cdp1.commands if c.startswith("load:1536128950@")]
+            self.assertGreaterEqual(len(loads), 2, cdp1.commands)
 
-            ctrl._ensure_chrome = slow_ensure
-            ctrl.submit_command({"cmd": "load_play", "adam_id": "1111111111", "start_time": 0.0, "play": True})
-            self.assertTrue(in_ensure.wait(timeout=3.0))
-            ctrl.submit_command(newer_cmd)
-            release_ensure.set()
+        # 2. Wedged pending load exceeding loadPendingLimitSec tears down and replays automatically
+        cdp2 = MockCDPServer()
+        cdp2.load_status = "pending"
+        self.addCleanup(cdp2.close)
+        with tempfile.TemporaryDirectory() as td2:
+            with subprocess.Popen(
+                [str(self.driver_bin), "resilience", "wedged_load", str(Path(td2) / "s2"), cdp2.http_url],
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as proc2:
+                assert proc2.stdout
+                self.assertEqual(proc2.stdout.readline().strip(), "PENDING")
+                with cdp2.lock:
+                    # Duplicate load_play while pending did not start a second load before timeout
+                    self.assertEqual(sum(c.startswith("load:1536128950") for c in cdp2.commands), 1, cdp2.commands)
+                    cdp2.load_status = "ok"
+                self.assertEqual(proc2.wait(timeout=10.0), 0)
+            with cdp2.lock:
+                self.assertGreaterEqual(sum(c.startswith("load:1536128950") for c in cdp2.commands), 2, cdp2.commands)
 
-            self.assertTrue(
-                _wait_until(lambda: expected_present in list(cdp.commands), 4.0),
-                f"expected {expected_present} in {cdp.commands}; log={_log_text(state_dir)}",
+        # 3. Wedged stop() timeout tears down Chrome session cleanly
+        cdp3 = MockCDPServer()
+        self.addCleanup(cdp3.close)
+        with tempfile.TemporaryDirectory() as td3:
+            with subprocess.Popen(
+                [str(self.driver_bin), "resilience", "wedged_stop", str(Path(td3) / "s3"), cdp3.http_url],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as proc3:
+                assert proc3.stdout and proc3.stdin
+                self.assertEqual(proc3.stdout.readline().strip(), "READY")
+                with cdp3.lock:
+                    cdp3.hang_match = "window.__unixnu.stop()"
+                    cdp3.hang_seconds = 4.6
+                    cdp3.hang_evals = 1
+                proc3.stdin.write("stop\n")
+                proc3.stdin.flush()
+                self.assertEqual(proc3.wait(timeout=10.0), 0)
+
+        # 4. Deferred transport ops during pending load + error reporting
+        cdp4 = MockCDPServer()
+        cdp4.load_status = "pending"
+        self.addCleanup(cdp4.close)
+        with tempfile.TemporaryDirectory() as td4:
+            with subprocess.Popen(
+                [str(self.driver_bin), "resilience", "deferred_ops_and_error", str(Path(td4) / "s4"), cdp4.http_url],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as proc4:
+                assert proc4.stdout and proc4.stdin
+                self.assertEqual(proc4.stdout.readline().strip(), "DEFERRED_SENT")
+                with cdp4.lock:
+                    self.assertEqual(cdp4.commands[-3:], ["deferred:pause", "deferred:seek:42.0", "deferred:play"])
+                    cdp4.load["status"] = "error"
+                    cdp4.load["error"] = "MEDIA_LICENSE_DENIED"
+                proc4.stdin.write("err\n")
+                proc4.stdin.flush()
+                self.assertEqual(proc4.wait(timeout=10.0), 0)
+
+    def test_login_window_fallback_switches_back_to_headless_after_auth(self):
+        cdp = MockCDPServer()
+        cdp.authorized = False
+        cdp.login_cookie_present = False
+        self.addCleanup(cdp.close)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            fake_chrome = base / "Google Chrome"
+            # Fake Chrome proxy: reads --remote-debugging-port=<port>, proxies /json to MockCDPServer,
+            # and flips authorized=True once launched in visible login mode (--window-size=1120,760).
+            helper_py = base / "fake_chrome.py"
+            helper_py.write_text(
+                f"""#!/usr/bin/env python3
+import json, re, signal, sys, time, urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+args = " ".join(sys.argv[1:])
+m = re.search(r"--remote-debugging-port=(\\d+)", args)
+port = int(m.group(1))
+is_login = "--window-size=1120,760" in args
+ws_port = {cdp.ws_port}
+
+if is_login:
+    urllib.request.urlopen("{cdp.http_url}/mark_login").read() if False else None
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        url = "https://beta.music.apple.com/" if is_login else "about:blank"
+        body = json.dumps([{{"type": "page", "url": url, "webSocketDebuggerUrl": f"ws://127.0.0.1:{{ws_port}}/devtools/page/1"}}]).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = HTTPServer(("127.0.0.1", port), H)
+srv.timeout = 0.2
+if is_login:
+    with open(r"{base / 'login_opened.flag'}", "w") as f:
+        f.write("1\\n")
+running = True
+def _stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, _stop)
+while running:
+    srv.handle_request()
+""",
+                encoding="utf-8",
             )
+            fake_chrome.write_text(f'#!/bin/sh\nexec "{shutil.which("python3")}" "{helper_py}" "$@"\n', encoding="utf-8")
+            fake_chrome.chmod(0o755)
+
+            def simulate_user_signin():
+                flag = base / "login_opened.flag"
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not flag.exists():
+                    time.sleep(0.05)
+                time.sleep(0.15)
+                with cdp.lock:
+                    cdp.location_url = "https://beta.music.apple.com/"
+                    cdp.login_cookie_present = True
+                    cdp.authorized = True
+
+            t = threading.Thread(target=simulate_user_signin, daemon=True)
+            t.start()
+            subprocess.run(
+                [str(self.driver_bin), "login_flow", str(base / "state"), str(fake_chrome), "https://beta.music.apple.com/"],
+                check=True,
+                timeout=15.0,
+            )
+            t.join(timeout=2.0)
+            self.assertTrue((base / "login_opened.flag").is_file())
             with cdp.lock:
-                cmds = list(cdp.commands)
-            self.assertNotIn(expected_absent, cmds, f"stale pre-boot command leaked: {cmds}")
-            self.assertIn("skipping stale pre-boot load_play", _log_text(state_dir))
+                self.assertGreaterEqual(cdp.browser_closed, 1)
+                self.assertIn("load:1788255157@5.0:playing", cdp.commands)
 
-    def test_build_load_js_never_starts_playing_in_set_queue_and_guards_superseded(self):
-        js_play = SIDECAR.build_load_js("1536128950", 0.0, True, 1.0, 1)
-        self.assertIn("startPlaying: false", js_play)
-        self.assertNotIn("startPlaying: true", js_play)
-
+    def test_embedded_eme_micropage_protocol_and_cancellation_in_node(self):
         node = shutil.which("node")
         if not node:
             self.skipTest("node is not installed")
-        # 1. Verify setQueue ALWAYS gets startPlaying === false, and stop during setQueue never plays.
+        html = extract_embedded_player_html()
+        m_js = re.search(r"<script>(.*)</script>", html, re.S)
+        assert m_js
+        player_js = m_js.group(1)
+
         runner = r"""
-const steps = JSON.parse(process.argv[process.argv.length - 1]);
+const fs = require("fs");
+const playerJs = fs.readFileSync(process.argv[process.argv.length - 1], "utf8");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = [];
-const startPlayingArgs = [];
-const mk = {
-  isAuthorized: true, playbackState: 0, volume: 1, previewOnly: true, addEventListener() {},
-  async setQueue(o) {
-    startPlayingArgs.push(o.startPlaying);
-    await sleep(60);
-    log.push('setQueue:' + o.song);
-    if (o.startPlaying) this.playbackState = 2;
-    return { length: 1 };
-  },
-  async play() { await sleep(40); this.playbackState = 2; log.push('play'); },
-  async pause() { await sleep(20); this.playbackState = 3; log.push('pause'); },
-  async seekToTime(t) { await sleep(40); log.push('seek:' + t); },
-  async stop() { await sleep(20); this.playbackState = 4; log.push('stop'); },
+
+const events = [];
+class FakeAudio {
+  constructor() {
+    this.preload = "auto";
+    this.volume = 1;
+    this.currentTime = 0;
+    this.duration = 180;
+    this.paused = true;
+    this.ended = false;
+    this.src = "";
+    this.buffered = { length: 1, start: () => 0, end: () => 12 };
+  }
+  load() {}
+  async play() { await sleep(35); this.paused = false; events.push("audio.play@" + this.currentTime); }
+  pause() { this.paused = true; events.push("audio.pause"); }
+  removeAttribute() {}
+  remove() {}
+  async setMediaKeys() { events.push("setMediaKeys"); }
+}
+
+class FakeSourceBuffer {
+  constructor() { this.updating = false; this._ls = {}; }
+  addEventListener(k, fn) { (this._ls[k] = this._ls[k] || []).push(fn); }
+  removeEventListener(k, fn) { this._ls[k] = (this._ls[k] || []).filter((x) => x !== fn); }
+  appendBuffer(bytes) {
+    this.updating = true;
+    events.push("append:" + bytes.length);
+    setTimeout(() => {
+      this.updating = false;
+      for (const fn of (this._ls["updateend"] || []).slice()) fn();
+    }, 15);
+  }
+}
+
+class FakeMediaSource {
+  constructor() { this.readyState = "closed"; this._ls = {}; }
+  addEventListener(k, fn) { (this._ls[k] = this._ls[k] || []).push(fn); }
+  addSourceBuffer(mime) { events.push("addSB:" + mime); return new FakeSourceBuffer(); }
+  endOfStream() { this.readyState = "ended"; events.push("endOfStream"); }
+}
+
+const storage = new Map();
+globalThis.localStorage = {
+  get length() { return storage.size; },
+  key(i) { return Array.from(storage.keys())[i] || null; },
+  getItem(k) { return storage.has(k) ? storage.get(k) : null; },
+  setItem(k, v) { storage.set(k, String(v)); }
 };
-globalThis.window = globalThis;
-window.MusicKit = { getInstance: () => mk };
-for (const [at, js] of steps) setTimeout(() => { Promise.resolve(eval(js)).catch((e) => log.push('throw:' + e)); }, at);
-setTimeout(() => {
-  console.log(JSON.stringify({ state: mk.playbackState, log, startPlayingArgs }));
-}, 600);
-"""
-        load1 = SIDECAR.build_load_js("1536128950", 0.0, True, 1.0, 1)
-        out = subprocess.run([node, "-e", runner, json.dumps([(0, load1), (15, SIDECAR.STOP_JS)])], capture_output=True, text=True, timeout=20)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        res = json.loads(out.stdout.strip().splitlines()[-1])
-        self.assertEqual(res["startPlayingArgs"], [False], res)
-        self.assertNotIn("play", res["log"], res)
-        self.assertEqual(res["state"], 4, res)
-
-        # 2. Superseded load whose replacement wants paused/stopped defensively pauses/stops MusicKit.
-        superseded_runner = r"""
-const steps = JSON.parse(process.argv[process.argv.length - 1]);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = [];
-const mk = {
-  isAuthorized: true, playbackState: 2, volume: 1, previewOnly: true, addEventListener() {},
-  async setQueue(o) { await sleep(50); log.push('setQueue:' + o.song); this.playbackState = 2; return { length: 1 }; },
-  async play() { this.playbackState = 2; log.push('play'); },
-  async pause() { this.playbackState = 3; log.push('pause'); },
-  async seekToTime(t) { log.push('seek:' + t); },
-  async stop() { this.playbackState = 4; log.push('stop'); },
+globalThis.document = {
+  cookie: "media-user-token=mock_valid_user_token_123456",
+  body: { appendChild() {} },
+  getElementById() { return new FakeAudio(); },
+  createElement() { return new FakeAudio(); }
 };
-globalThis.window = globalThis;
-window.MusicKit = { getInstance: () => mk };
-for (const [at, js] of steps) setTimeout(() => { Promise.resolve(eval(js)).catch((e) => log.push('throw:' + e)); }, at);
-setTimeout(() => { console.log(JSON.stringify({ state: mk.playbackState, log })); }, 400);
-"""
-        load_old = SIDECAR.build_load_js("1536128950", 0.0, True, 1.0, 1)
-        supersede_paused = "window.__unixnuWant = { token: 2, play: false, pos: 0, stop: false }; window.__unixnuLoad = { token: 2, id: '2', status: 'pending', error: '' };"
-        out2 = subprocess.run([node, "-e", superseded_runner, json.dumps([(0, load_old), (10, supersede_paused)])], capture_output=True, text=True, timeout=20)
-        self.assertEqual(out2.returncode, 0, out2.stderr)
-        res2 = json.loads(out2.stdout.strip().splitlines()[-1])
-        self.assertEqual(res2["state"], 3, res2)
-        self.assertIn("pause", res2["log"], res2)
-
-        # 3. Non-zero start_time with play=True seeks AFTER mk.play() so MusicKit JS does not drop pre-play seeks.
-        seek_after_play_runner = r"""
-const js = JSON.parse(process.argv[process.argv.length - 1]);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = [];
-const mk = {
-  isAuthorized: true, playbackState: 0, currentPlaybackTime: 0, volume: 1, previewOnly: true, addEventListener() {},
-  async setQueue(o) { await sleep(30); log.push('setQueue:' + o.song + ':' + o.startPlaying); return { length: 1 }; },
-  async play() { await sleep(30); this.playbackState = 2; this.currentPlaybackTime = 0.09; log.push('play'); },
-  async pause() { this.playbackState = 3; log.push('pause'); },
-  async seekToTime(t) {
-    // Emulate real MusicKit JS: seeks before play() are dropped when playback starts.
-    if (this.playbackState === 2) { this.currentPlaybackTime = t; }
-    log.push('seek:' + t + '@' + this.playbackState);
-  },
-  async stop() { this.playbackState = 4; log.push('stop'); },
+globalThis.location = { origin: "https://beta.music.apple.com", href: "https://beta.music.apple.com/__unixnu" };
+globalThis.MediaSource = FakeMediaSource;
+globalThis.URL.createObjectURL = (ms) => {
+  setTimeout(() => { ms.readyState = "open"; for (const fn of (ms._ls["sourceopen"] || [])) fn(); }, 5);
+  return "blob:mock";
 };
-globalThis.window = globalThis;
-window.MusicKit = { getInstance: () => mk };
-eval(js);
-setTimeout(() => { console.log(JSON.stringify({ state: mk.playbackState, time: mk.currentPlaybackTime, log })); }, 400);
-"""
-        load_seek = SIDECAR.build_load_js("1788255157", 10.0, True, 1.0, 1)
-        out3 = subprocess.run([node, "-e", seek_after_play_runner, json.dumps(load_seek)], capture_output=True, text=True, timeout=20)
-        self.assertEqual(out3.returncode, 0, out3.stderr)
-        res3 = json.loads(out3.stdout.strip().splitlines()[-1])
-        self.assertEqual(res3["state"], 2, res3)
-        self.assertAlmostEqual(res3["time"], 10.0, places=2)
-        self.assertIn("play", res3["log"], res3)
-        self.assertIn("seek:10@2", res3["log"], res3)
-        self.assertLess(res3["log"].index("play"), res3["log"].index("seek:10@2"), res3)
+globalThis.URL.revokeObjectURL = () => {};
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: {
+    async requestMediaKeySystemAccess(ks, cfgs) {
+      events.push("eme:" + ks);
+      return {
+        async createMediaKeys() {
+          return {
+            async setServerCertificate(c) { events.push("cert:" + c.length); },
+            createSession() {
+              const listeners = [];
+              return {
+                addEventListener(k, fn) { if (k === "message") listeners.push(fn); },
+                async generateRequest(t, pssh) {
+                  events.push("genReq:" + t + ":" + pssh.length);
+                  setTimeout(() => {
+                    for (const fn of listeners) fn({ messageType: "license-request", message: new Uint8Array([1,2,3,4]).buffer });
+                  }, 5);
+                },
+                async update(lic) { events.push("licUpdate:" + lic.length); },
+                close() { events.push("session.close"); }
+              };
+            }
+          };
+        }
+      };
+    }
+  }
+});
 
-        # 4. STOP arriving while mk.play() is awaiting cancels immediately before seekToTime.
-        stop_during_play_runner = r"""
-const steps = JSON.parse(process.argv[process.argv.length - 1]);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = [];
-const mk = {
-  isAuthorized: true, playbackState: 0, currentPlaybackTime: 0, volume: 1, previewOnly: true, addEventListener() {},
-  async setQueue(o) { await sleep(30); log.push('setQueue:' + o.song); return { length: 1 }; },
-  async play() { await sleep(80); this.playbackState = 2; log.push('play'); },
-  async pause() { this.playbackState = 3; log.push('pause'); },
-  async seekToTime(t) { log.push('seek:' + t); },
-  async stop() { this.playbackState = 4; log.push('stop'); },
+// Build a valid unexpired JWT payload
+const jwtHdr = Buffer.from(JSON.stringify({ alg: "ES256" })).toString("base64url");
+const jwtPay = Buffer.from(JSON.stringify({ iss: "AMPWebPlay", exp: Math.floor(Date.now() / 1000) + 86400 })).toString("base64url");
+const jwtSig = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const validJwt = `${jwtHdr}.${jwtPay}.${jwtSig}`;
+
+globalThis.fetch = async (url, opts = {}) => {
+  if (opts.signal && opts.signal.aborted) throw new Error("ABORTED");
+  const u = String(url);
+  if (u === "/") {
+    return { ok: true, status: 200, async text() { return '<script src="/assets/index~abc.js"></script>'; } };
+  }
+  if (u.endsWith("index~abc.js")) {
+    return { ok: true, status: 200, async text() { return `const token = "${validJwt}";`; } };
+  }
+  if (u.includes("webPlayback")) {
+    await sleep(30);
+    if (opts.signal && opts.signal.aborted) throw new Error("ABORTED");
+    const req = JSON.parse(opts.body);
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          songList: [{
+            songId: req.salableAdamId,
+            "widevine-cert-url": "https://mock.apple/cert",
+            "hls-key-server-url": "https://mock.apple/license",
+            assets: [
+              { flavor: "32:ctrp64", URL: "https://mock.apple/low.m3u8" },
+              { flavor: "28:ctrp256", URL: "https://mock.apple/high.m3u8", metadata: { duration: 8000 } }
+            ]
+          }]
+        };
+      }
+    };
+  }
+  if (u.endsWith("high.m3u8")) {
+    const kid16 = Buffer.alloc(16, 0x42).toString("base64");
+    return {
+      ok: true,
+      status: 200,
+      async text() {
+        return [
+          "#EXTM3U",
+          '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay",KEYFORMAT="com.apple.streamingkeydelivery"',
+          `#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,${kid16}",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"`,
+          '#EXT-X-MAP:URI="audio.mp4",BYTERANGE="600@0"',
+          "#EXTINF:4.0,",
+          "#EXT-X-BYTERANGE:1000@600",
+          "audio.mp4",
+          "#EXTINF:4.0,",
+          "#EXT-X-BYTERANGE:1200",
+          "audio.mp4"
+        ].join("\n");
+      }
+    };
+  }
+  if (u.includes("/cert")) {
+    return { ok: true, status: 200, async arrayBuffer() { return new Uint8Array(64).fill(7).buffer; } };
+  }
+  if (u.includes("/license")) {
+    const licB64 = Buffer.from([9, 8, 7, 6, 5]).toString("base64");
+    return {
+      ok: true,
+      status: 200,
+      async json() { return { "streaming-response": { "streaming-keys": [{ status: 0, license: licB64 }] } }; }
+    };
+  }
+  if (u.endsWith("audio.mp4")) {
+    const r = (opts.headers && opts.headers.Range) || "";
+    events.push("range:" + r);
+    return { ok: true, status: 206, async arrayBuffer() { return new Uint8Array(32).buffer; } };
+  }
+  throw new Error("unexpected url " + u);
 };
+
 globalThis.window = globalThis;
-window.MusicKit = { getInstance: () => mk };
-for (const [at, js] of steps) setTimeout(() => { Promise.resolve(eval(js)).catch((e) => log.push('throw:' + e)); }, at);
-setTimeout(() => { console.log(JSON.stringify({ state: mk.playbackState, log })); }, 400);
+window.__UNIXNU_WATCHDOG_MS = 60000;
+eval(playerJs);
+
+(async () => {
+  const u = window.__unixnu;
+  // 1. Direct PSSH check: 16-byte KID -> 52-byte Widevine CENC PSSH box
+  const kid = new Uint8Array(16).map((_, i) => i + 1);
+  const built = u._buildPssh(kid);
+  if (built.pssh.length !== 52 || built.pssh[3] !== 52 || built.pssh[36] !== 1 || built.pssh[51] !== 16) {
+    throw new Error("bad PSSH box");
+  }
+
+  // 2. Rapid track switch + stop during load: track 1 aborted before playing, track 2 completes with deferred seek
+  u.load("1111111111", 0, true, 1.0, 1);
+  await sleep(10);
+  u.load("2222222222", 0, true, 0.8, 2);
+  u.seek(5.2); // jumps directly to segment #2 (4.0..8.0s)!
+  await sleep(220);
+  const st = u.state();
+  const stopOk = u.stop();
+  const stAfterStop = u.state();
+  console.log(JSON.stringify({ st, stopOk, stAfterStop, jwtCached: storage.get("__unixnu_dev_jwt") === validJwt, events }));
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
 """
-        load_sp = SIDECAR.build_load_js("1788255157", 10.0, True, 1.0, 1)
-        out4 = subprocess.run([node, "-e", stop_during_play_runner, json.dumps([(0, load_sp), (50, SIDECAR.STOP_JS)])], capture_output=True, text=True, timeout=20)
-        self.assertEqual(out4.returncode, 0, out4.stderr)
-        res4 = json.loads(out4.stdout.strip().splitlines()[-1])
-        self.assertEqual(res4["state"], 4, res4)
-        self.assertNotIn("seek:10", res4["log"], res4)
+        with tempfile.TemporaryDirectory() as td:
+            js_file = Path(td) / "player.js"
+            js_file.write_text(player_js, encoding="utf-8")
+            out = subprocess.run([node, "-e", runner, str(js_file)], capture_output=True, text=True, timeout=15.0)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            res = json.loads(out.stdout.strip().splitlines()[-1])
+            self.assertTrue(res["jwtCached"], res)
+            self.assertEqual(res["st"]["now_playing_id"], "2222222222", res)
+            self.assertEqual(res["st"]["playback_state"], "playing", res)
+            self.assertEqual(res["st"]["load"]["status"], "ok", res)
+            self.assertTrue(res["stopOk"])
+            self.assertEqual(res["stAfterStop"]["playback_state"], "stopped")
+            self.assertIn("genReq:cenc:52", res["events"])
+            self.assertIn("licUpdate:5", res["events"])
+            # Seek(5.2) during load skipped segment 0 (bytes=600-1599) and jumped straight to segment 1 (bytes=1600-2799)!
+            self.assertIn("range:bytes=0-599", res["events"])
+            self.assertIn("range:bytes=1600-2799", res["events"])
+            self.assertNotIn("range:bytes=600-1599", res["events"])
 
-    def test_client_pid_exit_stops_playback_immediately_and_new_pid_clears_stale_intent(self):
-        cdp = MockCDPServer()
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        state_dir = Path(td.name) / "sidecar-pid"
-        httpd, controller, token = SIDECAR.create_server(
-            state_dir=state_dir,
-            port=0,
-            external_cdp_http=cdp.http_url,
-        )
-        srv_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-        srv_thread.start()
-        self.addCleanup(cdp.close)
-        self.addCleanup(controller.shutdown)
-        self.addCleanup(httpd.server_close)
-        self.addCleanup(httpd.shutdown)
-        port = int((state_dir / "ipc.port").read_text().strip())
-        base_url = f"http://127.0.0.1:{port}"
-
-        def post_cmd(payload: dict) -> dict:
-            r = urllib.request.Request(
-                f"{base_url}/v1/command",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"X-UniXNU-Token": token, "Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(r, timeout=2.0) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-
-        def get_state(query: str = "") -> dict:
-            r = urllib.request.Request(f"{base_url}/v1/state{query}", headers={"X-UniXNU-Token": token})
-            with urllib.request.urlopen(r, timeout=2.0) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-
-        # Spawn a dummy client process whose PID we control.
-        dummy = subprocess.Popen(["/bin/sleep", "30"])
-        self.addCleanup(lambda: (dummy.kill(), dummy.wait()) if dummy.poll() is None else None)
-        post_cmd({"cmd": "load_play", "adam_id": "1440857781", "start_time": 0.0, "play": True, "client_pid": dummy.pid})
-        self.assertTrue(_wait_until(lambda: get_state(f"?client_pid={dummy.pid}").get("playback_state") == "playing", 3.0))
-        self.assertEqual(controller._client_pid, dummy.pid)
-
-        # Terminate dummy client -> ESRCH must immediately stop playback (< 2 s, NOT 30 s CLIENT_CONTACT_WINDOW).
-        dummy.terminate()
-        dummy.wait(timeout=3.0)
-        self.assertTrue(_wait_until(lambda: "stop" in list(cdp.commands), 2.5), f"cmds={cdp.commands} log={_log_text(state_dir)}")
-        self.assertFalse(controller._desired_play)
-        self.assertEqual(controller._desired_adam_id, "")
-        self.assertEqual(controller._client_pid, 0)
-        self.assertIn("exited; stopping hidden playback", _log_text(state_dir))
-
-        # New client_pid connecting while an older PID had play intent clears stale intent and stops playback.
-        dummy2 = subprocess.Popen(["/bin/sleep", "30"])
-        self.addCleanup(lambda: (dummy2.kill(), dummy2.wait()) if dummy2.poll() is None else None)
-        with cdp.lock:
-            cdp.commands.clear()
-        post_cmd({"cmd": "load_play", "adam_id": "1536128950", "start_time": 0.0, "play": True, "client_pid": dummy2.pid})
-        self.assertTrue(_wait_until(lambda: controller.get_state().get("playback_state") == "playing", 3.0))
-        # Different client PID polls /v1/state?client_pid=<new_pid>
-        new_pid = os.getpid()
-        self.assertNotEqual(new_pid, dummy2.pid)
-        get_state(f"?client_pid={new_pid}")
-        self.assertTrue(_wait_until(lambda: "stop" in list(cdp.commands), 2.5), f"cmds={cdp.commands}")
-        self.assertFalse(controller._desired_play)
-        self.assertEqual(controller._desired_adam_id, "")
-        self.assertEqual(controller._client_pid, new_pid)
-
-    def test_idle_reap_keeps_chrome_alive_while_client_pid_alive(self):
-        cdp = MockCDPServer()
-        ctrl, state_dir = self._controller("sidecar-idle-pid", cdp)
-        self.assertTrue(ctrl._ensure_chrome(login_window=False))
-        ctrl.IDLE_REAP_SECONDS = 0.05
-
-        class AliveProc:
-            pid = 999998
-
-            def poll(self):
-                return None
-
-            def terminate(self):
-                pass
-
-            def kill(self):
-                pass
-
-            def wait(self, timeout=4.0):
-                return 0
-
-        # Simulate non-external headless Chrome sitting paused past IDLE_REAP_SECONDS.
-        ctrl.external_cdp_http = None
-        ctrl._proc = AliveProc()
-        with cdp.lock:
-            cdp.playback_state = 3  # paused
-        ctrl._last_activity = time.monotonic() - 10.0
-        ctrl._client_pid = os.getpid()  # alive!
-
-        ctrl._poll_once()
-        self.assertTrue(ctrl._session_open, "Chrome must stay alive while tracked client PID is alive")
-        self.assertNotIn("teardown chrome: idle", _log_text(state_dir))
-
-        # Once client PID is gone (0), idle reap tears down Chrome.
-        ctrl._client_pid = 0
-        ctrl._last_activity = time.monotonic() - 10.0
-        ctrl._poll_once()
-        self.assertFalse(ctrl._session_open, "Chrome should be reaped once idle with no live client PID")
-        self.assertIn("teardown chrome: idle", _log_text(state_dir))
-
-    def test_chrome_launch_flags_shrink_headless_rasterization_without_touching_login_window(self):
-        spawned_argv: list[list[str]] = []
-        orig_spawn = SIDECAR._SpawnedProcess
-        orig_auto_warm = SIDECAR.SidecarController.AUTO_WARM_DELAY
-
-        class FakeSpawnedProcess:
-            pid = 424242
-
-            def __init__(self, args: list[str]):
-                spawned_argv.append(list(args))
-
-            def poll(self):
-                return 0
-
-            def terminate(self):
-                pass
-
-            def kill(self):
-                pass
-
-            def wait(self, timeout=4.0):
-                return 0
-
-        SIDECAR._SpawnedProcess = FakeSpawnedProcess
-        SIDECAR.SidecarController.AUTO_WARM_DELAY = -1.0
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                base = Path(td)
-                fake_chrome = base / "Fake Chrome"
-                fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                fake_chrome.chmod(0o755)
-                state_dir = base / "sidecar-flags"
-                ctrl = SIDECAR.SidecarController(state_dir=state_dir, chrome_bin=str(fake_chrome))
-                self.addCleanup(ctrl.shutdown)
-                ctrl.ATTACH_TIMEOUT = 0.05
-
-                self.assertFalse(ctrl._ensure_chrome(login_window=False))
-                self.assertEqual(len(spawned_argv), 1)
-                headless_args = spawned_argv[0]
-                self.assertIn("--headless=new", headless_args)
-                self.assertIn("--window-size=520,240", headless_args)
-                self.assertNotIn("--window-size=64,64", headless_args)
-                ws_arg = next(a for a in headless_args if a.startswith("--window-size="))
-                w_px, h_px = (int(x) for x in ws_arg.split("=", 1)[1].split(",", 1))
-                # Chrome 158 --headless=new top UI bar is 500x87; <= 87 px collapses innerHeight to 0 (hidden).
-                self.assertGreaterEqual(w_px, 500)
-                self.assertGreater(h_px, 120)
-                self.assertIn("--blink-settings=imagesEnabled=false", headless_args)
-                self.assertIn("--disable-backgrounding-occluded-windows", headless_args)
-                self.assertIn("--disable-renderer-backgrounding", headless_args)
-                feat_arg = next(a for a in headless_args if a.startswith("--disable-features="))
-                self.assertIn("MacWebContentsOcclusionChecker", feat_arg)
-                self.assertNotIn("--window-size=1120,760", headless_args)
-
-                ctrl._relaunch_after = 0.0
-                ctrl._launch_backoff = 0.0
-                self.assertFalse(ctrl._ensure_chrome(login_window=True))
-                self.assertEqual(len(spawned_argv), 2)
-                login_args = spawned_argv[1]
-                self.assertNotIn("--headless=new", login_args)
-                self.assertIn("--window-size=1120,760", login_args)
-                self.assertNotIn("--window-size=520,240", login_args)
-                self.assertFalse(any("imagesEnabled=false" in a for a in login_args), login_args)
-                self.assertTrue(any(a.startswith("--app=") for a in login_args), login_args)
-        finally:
-            SIDECAR._SpawnedProcess = orig_spawn
-            SIDECAR.SidecarController.AUTO_WARM_DELAY = orig_auto_warm
-
-    def test_wedged_stop_or_pending_load_timeout_tears_down_and_recovers(self):
-        # 1. STOP_JS timing out (MusicKit _deferredPlay deadlock) tears down Chrome instead of reattaching.
-        cdp = MockCDPServer()
-        ctrl, state_dir = self._controller("sidecar-wedged-stop", cdp)
-        self.assertTrue(ctrl._ensure_chrome(login_window=False))
-        with cdp.lock:
-            cdp.hang_match = ".stop()"
-            cdp.hang_seconds = 4.6
-            cdp.hang_evals = 1
-        ctrl._handle_command({"cmd": "stop"})
-        self.assertFalse(ctrl._session_open)
-        self.assertFalse(ctrl.get_state()["chrome_ready"])
-        self.assertIn("teardown chrome: stop timed out", _log_text(state_dir))
-
-        # 2. A queue load stuck in status='pending' past LOAD_PENDING_LIMIT tears down and replays automatically.
-        cdp2 = MockCDPServer()
-        cdp2.load_status = "pending"
-        ctrl2, state_dir2 = self._controller("sidecar-wedged-load", cdp2)
-        ctrl2.LOAD_PENDING_LIMIT = 0.35
-        ctrl2.note_client_contact()
-        self.assertTrue(ctrl2._ensure_chrome(login_window=False))
-        ctrl2._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 7.0, "play": True})
-        # Flip mock so the relaunched load succeeds with status='ok'.
-        with cdp2.lock:
-            cdp2.load_status = "ok"
-        self.assertTrue(
-            _wait_until(lambda: "queue load 1536128950 timed out" in _log_text(state_dir2), 3.0),
-            _log_text(state_dir2),
-        )
-        self.assertTrue(
-            _wait_until(lambda: sum(c.startswith("load:1536128950") for c in list(cdp2.commands)) >= 2, 4.0),
-            f"cmds={cdp2.commands} log={_log_text(state_dir2)}",
-        )
-
-    def test_real_headless_chrome_viewport_is_visible_and_opens_mediasource(self):
-        chrome = Path(SIDECAR.CHROME_BIN_DEFAULT)
+    def test_real_headless_chrome_fetch_injection_widevine_cdm_and_mse_fmp4_playback(self):
+        chrome = Path(CHROME_BIN_DEFAULT)
         if not chrome.is_file():
             self.skipTest(f"Chrome not installed at {chrome}")
+
         with tempfile.TemporaryDirectory() as td:
-            state_dir = Path(td) / "real-headless"
-            ctrl = SIDECAR.SidecarController(
-                state_dir=state_dir,
-                chrome_bin=str(chrome),
-                app_url="about:blank",
+            base = Path(td)
+            subprocess.run([str(self.driver_bin), "gen_fmp4", str(base)], check=True, timeout=20.0)
+            mp4_bytes = (base / "track.mp4").read_bytes()
+            ranges = json.loads((base / "ranges.json").read_text(encoding="utf-8"))
+            init_r = ranges[0]
+            media_rs = ranges[1:]
+
+            widevine_challenges: list[dict] = []
+            srv_lock = threading.Lock()
+            port_holder = [0]
+
+            class MockAppleCDN(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def log_message(self, *args):
+                    return
+
+                def _cors(self):
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Access-Control-Allow-Headers", "*")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+                def do_OPTIONS(self):  # noqa: N802
+                    self.send_response(204)
+                    self._cors()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+                def do_POST(self):  # noqa: N802
+                    ln = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(ln).decode("utf-8"))
+                    base_http = f"http://127.0.0.1:{port_holder[0]}"
+                    if self.path == "/webPlayback":
+                        song_id = body.get("salableAdamId", "0")
+                        m3u8_name = "enc.m3u8" if song_id == "9900112233" else "clear.m3u8"
+                        resp = {
+                            "songList": [{
+                                "songId": song_id,
+                                "widevine-cert-url": f"{base_http}/widevineCert",
+                                "hls-key-server-url": f"{base_http}/license",
+                                "assets": [{
+                                    "flavor": "28:ctrp256",
+                                    "URL": f"{base_http}/{m3u8_name}",
+                                    "metadata": {"duration": len(media_rs) * 1000},
+                                }],
+                            }]
+                        }
+                        raw = json.dumps(resp).encode("utf-8")
+                        self.send_response(200)
+                        self._cors()
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    if self.path == "/license":
+                        with srv_lock:
+                            widevine_challenges.append(body)
+                        raw = json.dumps({"status": 42}).encode("utf-8")
+                        self.send_response(200)
+                        self._cors()
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+
+                def do_GET(self):  # noqa: N802
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path in ("/clear.m3u8", "/enc.m3u8"):
+                        lines = ["#EXTM3U", "#EXT-X-VERSION:7"]
+                        if parsed.path == "/enc.m3u8":
+                            kid_b64 = base64.b64encode(bytes(range(1, 17))).decode("ascii")
+                            lines.append(
+                                f'#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,{kid_b64}",'
+                                'KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"'
+                            )
+                        lines.append(f'#EXT-X-MAP:URI="track.mp4",BYTERANGE="{init_r["len"]}@{init_r["off"]}"')
+                        for seg in media_rs:
+                            lines.append("#EXTINF:1.00000,")
+                            lines.append(f'#EXT-X-BYTERANGE:{seg["len"]}@{seg["off"]}')
+                            lines.append("track.mp4")
+                        lines.append("#EXT-X-ENDLIST")
+                        raw = ("\n".join(lines) + "\n").encode("utf-8")
+                        self.send_response(200)
+                        self._cors()
+                        self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    if parsed.path == "/widevineCert":
+                        # Empty 200 skips setServerCertificate so real Widevine CDM generates its signed challenge offline
+                        self.send_response(200)
+                        self._cors()
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if parsed.path == "/track.mp4":
+                        rng = self.headers.get("Range", "")
+                        m = re.match(r"bytes=(\d+)-(\d+)", rng)
+                        if m:
+                            start, end = int(m.group(1)), min(len(mp4_bytes) - 1, int(m.group(2)))
+                            chunk = mp4_bytes[start : end + 1]
+                            self.send_response(206)
+                            self._cors()
+                            self.send_header("Content-Type", "audio/mp4")
+                            self.send_header("Content-Range", f"bytes {start}-{end}/{len(mp4_bytes)}")
+                            self.send_header("Content-Length", str(len(chunk)))
+                            self.end_headers()
+                            self.wfile.write(chunk)
+                            return
+                    self.send_response(404)
+                    self.end_headers()
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), MockAppleCDN)
+            port_holder[0] = httpd.server_address[1]
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+            bootstrap_js = json.dumps({
+                "developerToken": "test_dev_jwt",
+                "userToken": "test_user_media_token_12345",
+                "webPlaybackUrl": f"http://127.0.0.1:{port_holder[0]}/webPlayback",
+            })
+            boot_expr = f"window.__UNIXNU_TEST_CFG = {bootstrap_js}; true;"
+
+            local_player_url = f"http://127.0.0.1:{port_holder[0]}/__unixnu"
+            out = subprocess.run(
+                [str(self.driver_bin), "real_chrome_e2e", str(base / "state"), str(chrome), local_player_url, boot_expr],
+                timeout=75.0,
+                capture_output=True,
+                text=True,
             )
-            self.addCleanup(ctrl.shutdown)
-            ctrl.DOC_COMMIT_WAIT_SECONDS = 0.2
-            ctrl.MUSICKIT_WAIT_SECONDS = 0.2
-            # _ensure_chrome navigates about:blank and fails waiting for MusicKit, so inspect right after launch+attach.
-            port = ctrl._pick_free_port()
-            ctrl.profile_dir.mkdir(parents=True, exist_ok=True)
-            proc = SIDECAR._SpawnedProcess(ctrl._build_chrome_args(port, login_window=False))
-            try:
-                ctrl._proc = proc
-                ctrl._cdp_http = f"http://127.0.0.1:{port}"
-                self.assertTrue(ctrl._attach_ws(10.0))
-                info = ctrl._ws.evaluate(
-                    """(async () => {
-                      const ms = new MediaSource();
-                      let opened = false;
-                      ms.addEventListener('sourceopen', () => { opened = true; });
-                      const a = document.createElement('audio');
-                      document.body.appendChild(a);
-                      a.src = URL.createObjectURL(ms);
-                      a.load();
-                      await new Promise(r => setTimeout(r, 250));
-                      return {
-                        innerW: window.innerWidth,
-                        innerH: window.innerHeight,
-                        vis: document.visibilityState,
-                        hidden: document.hidden,
-                        msReady: ms.readyState,
-                        opened
-                      };
-                    })()""",
-                    timeout=5.0,
-                )
-            finally:
-                ctrl._teardown_chrome("real-headless-test")
-            self.assertGreater(info["innerW"], 0, info)
-            self.assertGreater(info["innerH"], 0, info)
-            self.assertEqual(info["vis"], "visible", info)
-            self.assertFalse(info["hidden"], info)
-            self.assertEqual(info["msReady"], "open", info)
-            self.assertTrue(info["opened"], info)
+            eme_log = (base / "state/eme.log").read_text(encoding="utf-8") if (base / "state/eme.log").is_file() else ""
+            self.assertEqual(
+                out.returncode, 0,
+                f"stdout:\n{out.stdout}\nstderr:\n{out.stderr}\neme.log:\n{eme_log}",
+            )
+            self.assertIn("CHROME_PID=", out.stdout, out.stdout)
+            self.assertIn("TEARDOWN_SEC=", out.stdout, out.stdout)
+
+            with srv_lock:
+                challenges = list(widevine_challenges)
+            self.assertGreaterEqual(len(challenges), 1, "Expected real Chrome Widevine CdmServiceBroker challenge POST")
+            ch = challenges[0]
+            self.assertEqual(ch["key-system"], "com.widevine.alpha")
+            self.assertEqual(ch["adamId"], "9900112233")
+            self.assertEqual(ch["uri"], "data:;base64," + base64.b64encode(bytes(range(1, 17))).decode("ascii"))
+            self.assertGreater(len(base64.b64decode(ch["challenge"])), 0)
 
 
 if __name__ == "__main__":

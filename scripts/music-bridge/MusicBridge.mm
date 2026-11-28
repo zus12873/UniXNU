@@ -2,7 +2,7 @@
 // Owner runtime bridge for stock macOS Music.app on boards without Apple SEP hardware.
 // Replaces FairPlay-encrypted catalog HLS assets on ITMPAVItem with local DRM-free silent
 // PCM assets of matching duration so native lyrics, queue, and Now Playing clocks run
-// natively while actual audio playback is synchronized with unixnu-music-sidecar (Widevine L3).
+// natively while actual audio playback runs through the in-process C++17 EME+MSE controller.
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -12,33 +12,27 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-#include <arpa/inet.h>
+#include "MusicEmeController.hpp"
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
-#include <netinet/in.h>
 #include <os/lock.h>
 #include <os/log.h>
 #include <pthread.h>
-#include <pwd.h>
-#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <string>
 #include <vector>
-
-extern char **environ;
 
 namespace {
 
@@ -74,6 +68,7 @@ struct UnfairLockGuard {
 };
 
 os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
+os_unfair_lock g_emeInitLock = OS_UNFAIR_LOCK_INIT;
 int64_t g_activeAdamID = 0;
 float g_desiredVolume = 1.0f;
 bool g_lastSentPlaying = false;
@@ -84,16 +79,12 @@ double g_lastLoadSentMono = 0.0;
 // Guarded by g_lock: play-state reconciliation (see playStateAction).
 double g_playMismatchSinceMono = 0.0;
 double g_lastPlayStateResendMono = 0.0;
-double g_lastSidecarSpawnMono = 0.0;
-bool g_lastSidecarSpawnActive = false;
-pid_t g_spawnedSidecarPid = 0;
 // Set once AppKit posts NSApplicationDidFinishLaunchingNotification, i.e. after Music checked in with
 // LaunchServices and claimed the application serial number (ASN) talagentd reserved for it.
 std::atomic<bool> g_appFinishedLaunching{false};
-std::atomic<bool> g_everConnectedSidecar{false};
 std::atomic<bool> g_terminating{false};
 std::atomic<bool> g_terminationStopSent{false};
-__unsafe_unretained dispatch_queue_t g_ipcQueue = nil;
+std::atomic<unixnu::music::MusicEmeController *> g_emePtr{nullptr};
 __unsafe_unretained dispatch_queue_t g_pollQueue = nil;
 __unsafe_unretained dispatch_source_t g_pollTimer = nil;
 
@@ -379,412 +370,49 @@ double monotonicSeconds() {
     return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
 
-std::string sidecarStateDirStd() {
-    const char *env = getenv("UNIXNU_MUSIC_SIDECAR_DIR");
-    if (env && env[0] != '\0') {
-        return std::string(env);
+unixnu::music::MusicEmeController &emeController() {
+    unixnu::music::MusicEmeController *existing = g_emePtr.load(std::memory_order_acquire);
+    if (existing) {
+        return *existing;
     }
-    const char *home = getenv("HOME");
-    if (!home || home[0] == '\0') {
-        struct passwd *pw = getpwuid(getuid());
-        if (pw && pw->pw_dir && pw->pw_dir[0] != '\0') {
-            home = pw->pw_dir;
-        }
+    UnfairLockGuard guard(g_emeInitLock);
+    existing = g_emePtr.load(std::memory_order_relaxed);
+    if (existing) {
+        return *existing;
     }
-    if (!home || home[0] == '\0') {
-        return "";
+    unixnu::music::EmeConfig cfg;
+    if (const char *v = getenv("UNIXNU_MUSIC_SIDECAR_DIR"); v && v[0] != '\0') {
+        cfg.stateDir = v;
     }
-    return std::string(home) + "/Library/Application Support/UniXNUMusicSidecar";
+    if (const char *v = getenv("UNIXNU_MUSIC_WEBAPP_DIR"); v && v[0] != '\0') {
+        cfg.webappDir = v;
+    }
+    if (const char *v = getenv("UNIXNU_MUSIC_CHROME_BIN"); v && v[0] != '\0') {
+        cfg.chromeBin = v;
+    }
+    if (const char *v = getenv("UNIXNU_MUSIC_EXTERNAL_CDP_HTTP"); v && v[0] != '\0') {
+        cfg.externalCdpHttp = v;
+    }
+    if (const char *v = getenv("UNIXNU_MUSIC_LOGIN_URL"); v && v[0] != '\0') {
+        cfg.loginUrl = v;
+    } else if (const char *v2 = getenv("APPLE_MUSIC_WEB_URL"); v2 && v2[0] != '\0') {
+        cfg.loginUrl = v2;
+    }
+    if (const char *v = getenv("UNIXNU_MUSIC_PLAYER_URL"); v && v[0] != '\0') {
+        cfg.playerUrl = v;
+    }
+    if (const char *v = getenv("UNIXNU_MUSIC_TEST_BOOTSTRAP_JS"); v && v[0] != '\0') {
+        cfg.testBootstrapJs = v;
+    }
+    auto *created = new unixnu::music::MusicEmeController(std::move(cfg));
+    created->setAppFinishedLaunching(g_appFinishedLaunching.load(std::memory_order_acquire));
+    g_emePtr.store(created, std::memory_order_release);
+    return *created;
 }
 
-bool readTrimmedFilePath(const std::string &path, std::string &out) {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return false;
-    }
-    char buf[4097];
-    ssize_t total = 0;
-    while (total < 4096) {
-        ssize_t n = read(fd, buf + total, static_cast<size_t>(4096 - total));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            close(fd);
-            return false;
-        }
-        if (n == 0) {
-            break;
-        }
-        total += n;
-    }
-    char extra = 0;
-    bool tooLarge = (total == 4096 && read(fd, &extra, 1) > 0);
-    close(fd);
-    if (total <= 0 || tooLarge) {
-        return false;
-    }
-    std::string s(buf, static_cast<size_t>(total));
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) {
-        s.pop_back();
-    }
-    if (s.empty()) {
-        return false;
-    }
-    out = std::move(s);
-    return true;
-}
-
-const char *envOrDefault(const char *name, const char *fallback) {
-    const char *v = getenv(name);
-    return (v && v[0] != '\0') ? v : fallback;
-}
-
-// Minimal environment for helper processes. Music's own environment carries LaunchServices / XPC
-// identity (__CFBundleIdentifier=com.apple.Music, XPC_SERVICE_NAME=application.com.apple.Music.*)
-// that must not leak into the sidecar or the Chrome it starts.
-struct ScrubbedEnv {
-    std::vector<std::string> storage;
-    std::vector<char *> ptrs;
-
-    ScrubbedEnv() {
-        static const char *const kKeep[] = {
-            "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR",
-            "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "__CF_USER_TEXT_ENCODING",
-            "APPLE_MUSIC_WEB_URL",
-        };
-        bool hasPath = false;
-        for (char **e = environ; e && *e; ++e) {
-            const char *entry = *e;
-            const char *eq = strchr(entry, '=');
-            if (!eq) {
-                continue;
-            }
-            size_t klen = static_cast<size_t>(eq - entry);
-            bool keep = (klen > 13 && strncmp(entry, "UNIXNU_MUSIC_", 13) == 0);
-            for (const char *k : kKeep) {
-                if (strlen(k) == klen && strncmp(entry, k, klen) == 0) {
-                    keep = true;
-                    break;
-                }
-            }
-            if (!keep) {
-                continue;
-            }
-            if (klen == 4 && strncmp(entry, "PATH", 4) == 0) {
-                hasPath = true;
-            }
-            storage.emplace_back(entry);
-        }
-        if (!hasPath) {
-            storage.emplace_back("PATH=/usr/bin:/bin:/usr/sbin:/sbin");
-        }
-        for (std::string &s : storage) {
-            ptrs.push_back(s.data());
-        }
-        ptrs.push_back(nullptr);
-    }
-};
-
-pid_t spawnQuiet(const char *path, char *const argv[], char *const envp[]) {
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
-    pid_t pid = 0;
-    int rc = posix_spawn(&pid, path, &actions, &attr, argv, envp);
-    posix_spawnattr_destroy(&attr);
-    posix_spawn_file_actions_destroy(&actions);
-    return (rc == 0 && pid > 0) ? pid : -1;
-}
-
-// Ask launchd to start the sidecar LaunchAgent. The sidecar (and the Chrome it launches) then run in
-// their own launchd job instead of Music's, so LaunchServices can never match their check-in to the
-// application serial number reserved for Music during login window restoration (talagentd).
-bool kickstartSidecarAgent(const ScrubbedEnv &env) {
-    const char *launchctl = envOrDefault("UNIXNU_MUSIC_LAUNCHCTL", "/bin/launchctl");
-    const char *plist = envOrDefault("UNIXNU_MUSIC_SIDECAR_AGENT_PLIST", "/Library/LaunchAgents/org.unixnu.music-sidecar.plist");
-    if (access(launchctl, X_OK) != 0 || access(plist, R_OK) != 0) {
-        return false;
-    }
-    char target[64];
-    snprintf(target, sizeof(target), "gui/%u/org.unixnu.music-sidecar", static_cast<unsigned>(getuid()));
-    char *argv[] = {const_cast<char *>(launchctl), const_cast<char *>("kickstart"), target, nullptr};
-    pid_t pid = spawnQuiet(launchctl, argv, env.ptrs.data());
-    if (pid <= 0) {
-        return false;
-    }
-    int status = 0;
-    pid_t w = 0;
-    do {
-        w = waitpid(pid, &status, 0);
-    } while (w < 0 && errno == EINTR);
-    return w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-
-bool maybeSpawnSidecar() {
-    double now = monotonicSeconds();
-    pid_t prevPid = 0;
-    {
-        UnfairLockGuard guard(g_lock);
-        prevPid = g_spawnedSidecarPid;
-        if (g_lastSidecarSpawnMono > 0.0 && (now - g_lastSidecarSpawnMono) < 5.0) {
-            return g_lastSidecarSpawnActive;
-        }
-    }
-    if (prevPid > 0) {
-        int status = 0;
-        if (waitpid(prevPid, &status, WNOHANG) == prevPid) {
-            UnfairLockGuard guard(g_lock);
-            if (g_spawnedSidecarPid == prevPid) {
-                g_spawnedSidecarPid = 0;
-            }
-        }
-    }
-    ScrubbedEnv env;
-    if (kickstartSidecarAgent(env)) {
-        UnfairLockGuard guard(g_lock);
-        g_lastSidecarSpawnMono = now;
-        g_lastSidecarSpawnActive = true;
-        return true;
-    }
-    // A direct child stays in Music's launchd job: only start one after Music has checked in with
-    // LaunchServices, otherwise the child's Chrome can claim Music's pending ASN and talagentd leaves
-    // the restored window placeholder on screen.
-    if (!g_appFinishedLaunching.load(std::memory_order_acquire)) {
-        return false;
-    }
-    {
-        UnfairLockGuard guard(g_lock);
-        g_lastSidecarSpawnMono = now;
-        g_lastSidecarSpawnActive = false;
-    }
-    const char *script = getenv("UNIXNU_MUSIC_SIDECAR_SCRIPT");
-    if (!script || script[0] == '\0') {
-        script = "/private/var/ngpu/bin/unixnu-music-sidecar";
-    }
-    if (access(script, R_OK) != 0) {
-        return false;
-    }
-    // Never invoke /usr/bin/python3 (libxcselect stub), which pops up an interactive
-    // Command Line Developer Tools prompt when CLT is absent.
-    const char *candidates[] = {
-        getenv("UNIXNU_MUSIC_PYTHON3"),
-        "/Library/Developer/CommandLineTools/usr/bin/python3",
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3",
-    };
-    const char *python = nullptr;
-    for (const char *cand : candidates) {
-        if (cand && cand[0] != '\0' && access(cand, X_OK) == 0) {
-            python = cand;
-            break;
-        }
-    }
-    if (!python) {
-        return false;
-    }
-    char *argv[] = {const_cast<char *>(python), const_cast<char *>(script), nullptr};
-    pid_t pid = spawnQuiet(python, argv, env.ptrs.data());
-    if (pid > 0) {
-        UnfairLockGuard guard(g_lock);
-        g_spawnedSidecarPid = pid;
-        g_lastSidecarSpawnActive = true;
-        return true;
-    }
-    return false;
-}
-
-constexpr int kCommandMaxAttempts = 8;
-constexpr int kColdStartMaxAttempts = 32;  // 32 * 250ms = 8.0s for Python cold-start under post-boot load
-constexpr useconds_t kRetrySleepUsec = 250000;
-constexpr int kPollTimeoutMs = 250;
-constexpr int kCommandTimeoutMs = 1500;
-constexpr int kTerminateStopTimeoutMs = 300;
-
-struct LoopbackOptions {
-    bool allowSpawn = true;
-    int maxAttempts = kCommandMaxAttempts;
-    int coldStartMaxAttempts = kColdStartMaxAttempts;
-    int timeoutMs = kCommandTimeoutMs;
-    bool abortOnTerminate = true;
-};
-
-bool sendHttpLoopback(const char *method, const char *path, const std::string &body, std::string &responseOut,
-                      LoopbackOptions opts = {}) {
-    // Defense in depth: never sleep or spawn a helper on the UI main thread.
-    if (pthread_main_np() != 0) {
-        opts.allowSpawn = false;
-        opts.maxAttempts = 1;
-        opts.coldStartMaxAttempts = 1;
-        opts.timeoutMs = std::min(opts.timeoutMs, kTerminateStopTimeoutMs);
-    }
-    std::string dir = sidecarStateDirStd();
-    if (dir.empty()) {
-        return false;
-    }
-    std::string token;
-    int attemptLimit = std::max(1, opts.maxAttempts);
-    bool startRequested = false;
-    int authRetries = 0;
-    for (int attempt = 0; attempt < attemptLimit; ++attempt) {
-        if (opts.abortOnTerminate && g_terminating.load(std::memory_order_acquire)) {
-            return false;
-        }
-        if (attempt > 0) {
-            usleep(kRetrySleepUsec);
-            if (opts.abortOnTerminate && g_terminating.load(std::memory_order_acquire)) {
-                return false;
-            }
-        }
-        int port = 29741;
-        std::string portStr;
-        if (const char *envPort = getenv("UNIXNU_MUSIC_SIDECAR_PORT"); envPort && envPort[0] != '\0') {
-            int parsed = atoi(envPort);
-            if (parsed > 0 && parsed < 65536) {
-                port = parsed;
-            }
-        } else if (readTrimmedFilePath(dir + "/ipc.port", portStr)) {
-            int parsed = atoi(portStr.c_str());
-            if (parsed > 0 && parsed < 65536) {
-                port = parsed;
-            }
-        }
-        if (!readTrimmedFilePath(dir + "/ipc.token", token)) {
-            if (!opts.allowSpawn) {
-                return false;
-            }
-            if (!startRequested) {
-                startRequested = true;
-                bool spawned = maybeSpawnSidecar();
-                if (spawned || !g_everConnectedSidecar.load(std::memory_order_acquire)) {
-                    attemptLimit = std::max(attemptLimit, opts.coldStartMaxAttempts);
-                }
-            }
-            continue;
-        }
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
-            return false;
-        }
-        int one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-        struct timeval tv {};
-        tv.tv_sec = opts.timeoutMs / 1000;
-        tv.tv_usec = (opts.timeoutMs % 1000) * 1000;
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-        struct sockaddr_in addr {};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(static_cast<uint16_t>(port));
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-        if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-            int err = errno;
-            close(fd);
-            if (opts.allowSpawn && (err == ECONNREFUSED || err == ETIMEDOUT)) {
-                if (!startRequested) {
-                    startRequested = true;
-                    bool spawned = maybeSpawnSidecar();
-                    if (spawned || !g_everConnectedSidecar.load(std::memory_order_acquire)) {
-                        attemptLimit = std::max(attemptLimit, opts.coldStartMaxAttempts);
-                    }
-                }
-                continue;
-            }
-            return false;
-        }
-
-        std::string req = std::string(method) + " " + path + " HTTP/1.1\r\n"
-                        + "Host: 127.0.0.1:" + std::to_string(port) + "\r\n"
-                        + "Connection: close\r\n"
-                        + "X-UniXNU-Token: " + token + "\r\n";
-        if (!body.empty()) {
-            req += "Content-Type: application/json\r\n";
-            req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-        }
-        req += "\r\n";
-        req += body;
-
-        size_t sent = 0;
-        bool writeOk = true;
-        while (sent < req.size()) {
-            ssize_t n = send(fd, req.data() + sent, req.size() - sent, 0);
-            if (n <= 0) {
-                writeOk = false;
-                break;
-            }
-            sent += static_cast<size_t>(n);
-        }
-        std::string raw;
-        if (writeOk) {
-            char buf[4096];
-            while (raw.size() < 65536) {
-                ssize_t n = recv(fd, buf, sizeof(buf), 0);
-                if (n <= 0) {
-                    break;
-                }
-                raw.append(buf, static_cast<size_t>(n));
-            }
-        }
-        close(fd);
-        size_t sep = raw.find("\r\n\r\n");
-        if (sep == std::string::npos) {
-            return false;
-        }
-        std::string statusLine = raw.substr(0, raw.find("\r\n"));
-        if (statusLine.find(" 503 ") != std::string::npos && opts.allowSpawn) {
-            continue;
-        }
-        if (statusLine.find(" 403 ") != std::string::npos && opts.allowSpawn && authRetries < 2) {
-            // Sidecar may have just bound the port before publishing its fresh ipc.token.
-            ++authRetries;
-            continue;
-        }
-        if (statusLine.find(" 200 ") == std::string::npos) {
-            return false;
-        }
-        g_everConnectedSidecar.store(true, std::memory_order_release);
-        responseOut = raw.substr(sep + 4);
-        return true;
-    }
-    return false;
-}
-
-void postSidecarCommandAsync(NSDictionary *payload) {
-    if (!g_ipcQueue || !payload || g_terminating.load(std::memory_order_acquire)) {
-        return;
-    }
-    NSMutableDictionary *enriched = [payload mutableCopy];
-    enriched[@"client_pid"] = @(static_cast<long long>(getpid()));
-    NSError *err = nil;
-    NSData *json = [NSJSONSerialization dataWithJSONObject:enriched options:0 error:&err];
-    if (!json || err) {
-        return;
-    }
-    NSString *cmdObj = [payload[@"cmd"] isKindOfClass:[NSString class]] ? payload[@"cmd"] : @"";
-    std::string cmdName(cmdObj.UTF8String ? cmdObj.UTF8String : "");
-    std::string body(static_cast<const char *>(json.bytes), json.length);
-    dispatch_async(g_ipcQueue, ^{
-        if (g_terminating.load(std::memory_order_acquire)) {
-            return;
-        }
-        std::string ignored;
-        LoopbackOptions opts;
-        bool ok = sendHttpLoopback("POST", "/v1/command", body, ignored, opts);
-        if (!ok && !g_terminating.load(std::memory_order_acquire)) {
-            os_log(bridgeLog(), "sidecar command %{public}s failed", cmdName.c_str());
-        }
-    });
-}
-
-// Synchronous short-timeout stop sent on Music.app termination (NSApplicationWillTerminateNotification
-// or atexit fallback). Pure C/POSIX so it is safe inside atexit() without touching ObjC teardown state.
+// Synchronous teardown on Music.app termination (NSApplicationWillTerminateNotification or atexit).
+// Stops playback and reaps the spawned headless Chrome process group synchronously (< 100 ms) so
+// zero Chrome or helper processes survive Music.app exit.
 void sendTerminationStopOnce() {
     g_terminating.store(true, std::memory_order_release);
     bool expected = false;
@@ -799,16 +427,9 @@ void sendTerminationStopOnce() {
         g_playMismatchSinceMono = 0.0;
         clearPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked());
     }
-    char bodyBuf[96];
-    snprintf(bodyBuf, sizeof(bodyBuf), "{\"cmd\":\"stop\",\"client_pid\":%ld}", static_cast<long>(getpid()));
-    LoopbackOptions opts;
-    opts.allowSpawn = false;
-    opts.maxAttempts = 1;
-    opts.coldStartMaxAttempts = 1;
-    opts.timeoutMs = kTerminateStopTimeoutMs;
-    opts.abortOnTerminate = false;
-    std::string ignored;
-    (void)sendHttpLoopback("POST", "/v1/command", std::string(bodyBuf), ignored, opts);
+    if (unixnu::music::MusicEmeController *ctrl = g_emePtr.load(std::memory_order_acquire)) {
+        ctrl->shutdown();
+    }
 }
 
 void pruneSilenceCacheDir(const std::string &dirPath) {
@@ -1156,13 +777,9 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay, 
                               /*resetHoldTimer=*/(!isResend || !sameItem));
         vol = g_desiredVolume;
     }
-    postSidecarCommandAsync(@{
-        @"cmd": @"load_play",
-        @"adam_id": [NSString stringWithFormat:@"%lld", static_cast<long long>(adamID)],
-        @"start_time": @(startSec),
-        @"play": @(wantPlay ? YES : NO),
-        @"volume": @(vol),
-    });
+    if (!g_terminating.load(std::memory_order_acquire)) {
+        emeController().loadPlay(std::to_string(adamID), startSec, wantPlay, vol);
+    }
 }
 
 void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
@@ -1186,8 +803,8 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
                 shouldStop = true;
             }
         }
-        if (shouldStop) {
-            postSidecarCommandAsync(@{@"cmd": @"stop"});
+        if (shouldStop && !g_terminating.load(std::memory_order_acquire)) {
+            emeController().stop();
         }
         return;
     }
@@ -1220,8 +837,12 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
         }
         if (!alreadyActive) {
             activateBridgedPlayerItem(pi, adamID, wantPlay);
-        } else if (needToggle) {
-            postSidecarCommandAsync(@{@"cmd": (wantPlay ? @"play" : @"pause")});
+        } else if (needToggle && !g_terminating.load(std::memory_order_acquire)) {
+            if (wantPlay) {
+                emeController().play();
+            } else {
+                emeController().pause();
+            }
         }
     }
 }
@@ -1269,8 +890,8 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
                 shouldStop = true;
             }
         }
-        if (shouldStop) {
-            postSidecarCommandAsync(@{@"cmd": @"stop"});
+        if (shouldStop && !g_terminating.load(std::memory_order_acquire)) {
+            emeController().stop();
         }
         return;
     }
@@ -1297,8 +918,12 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
     }
     if (needLoad) {
         activateBridgedPlayerItem(cur, adamID, playing);
-    } else if (needToggle) {
-        postSidecarCommandAsync(@{@"cmd": (playing ? @"play" : @"pause")});
+    } else if (needToggle && !g_terminating.load(std::memory_order_acquire)) {
+        if (playing) {
+            emeController().play();
+        } else {
+            emeController().pause();
+        }
     }
 }
 
@@ -1331,8 +956,8 @@ void maybeStopOnObservedPlayerItemChange(AVPlayer *player, AVPlayerItem *prevIte
             shouldStop = true;
         }
     }
-    if (shouldStop) {
-        postSidecarCommandAsync(@{@"cmd": @"stop"});
+    if (shouldStop && !g_terminating.load(std::memory_order_acquire)) {
+        emeController().stop();
     }
 }
 
@@ -1394,7 +1019,9 @@ void forwardVolume(float vol) {
             return;
         }
     }
-    postSidecarCommandAsync(@{@"cmd": @"volume", @"volume": @(clamped)});
+    if (!g_terminating.load(std::memory_order_acquire)) {
+        emeController().setVolume(clamped);
+    }
 }
 
 void swz_AVPlayer_setVolume(id self, SEL _cmd, float vol) {
@@ -1451,8 +1078,8 @@ void swz_AVPlayerItem_seek(id self, SEL _cmd, CMTime time, CMTime before, CMTime
                                   g_lastSentPlaying);
         }
     }
-    if (isActive) {
-        postSidecarCommandAsync(@{@"cmd": @"seek", @"time": @(sec)});
+    if (isActive && !g_terminating.load(std::memory_order_acquire)) {
+        emeController().seek(sec);
     }
 }
 
@@ -1473,43 +1100,21 @@ void pollSidecarAndSyncClock() {
         return;
     }
 
-    char statePath[64];
-    snprintf(statePath, sizeof(statePath), "/v1/state?client_pid=%ld", static_cast<long>(getpid()));
-    LoopbackOptions pollOpts;
-    pollOpts.allowSpawn = false;
-    pollOpts.maxAttempts = 1;
-    pollOpts.coldStartMaxAttempts = 1;
-    pollOpts.timeoutMs = kPollTimeoutMs;
-    pollOpts.abortOnTerminate = true;
+    unixnu::music::EmeStateSnapshot st = emeController().getState();
+    bool stateOk = st.ok;
+    BOOL chromeReady = stateOk && st.chromeReady;
+    BOOL authorized = stateOk && st.authorized;
+    std::string playStateStd = stateOk ? st.playbackState : "none";
+    double chromeTime = stateOk ? st.currentTime : 0.0;
+    double sampledAt = stateOk ? st.timeSampledAt : 0.0;
+    std::string expectedID = std::to_string(activeAdam);
+    bool idMatch = stateOk && (st.nowPlayingId == expectedID);
+    bool sidecarLoading = stateOk && (playStateStd == "loading");
+    bool chromePlaying = stateOk && (playStateStd == "playing");
+    bool trackEnded = idMatch && (playStateStd == "ended" || playStateStd == "completed");
 
-    std::string raw;
-    bool stateOk = sendHttpLoopback("GET", statePath, "", raw, pollOpts);
-    NSDictionary *st = nil;
-    if (stateOk) {
-        NSData *data = [NSData dataWithBytes:raw.data() length:raw.size()];
-        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if ([parsed isKindOfClass:[NSDictionary class]]) {
-            st = static_cast<NSDictionary *>(parsed);
-        } else {
-            stateOk = false;
-        }
-    }
-
-    BOOL chromeReady = stateOk && [st[@"chrome_ready"] respondsToSelector:@selector(boolValue)] && [st[@"chrome_ready"] boolValue];
-    BOOL authorized = stateOk && [st[@"authorized"] respondsToSelector:@selector(boolValue)] && [st[@"authorized"] boolValue];
-    NSString *nowPlayingID = (stateOk && [st[@"now_playing_id"] isKindOfClass:[NSString class]]) ? st[@"now_playing_id"] : @"";
-    NSString *playState = (stateOk && [st[@"playback_state"] isKindOfClass:[NSString class]]) ? st[@"playback_state"] : @"none";
-    double chromeTime = (stateOk && [st[@"current_time"] respondsToSelector:@selector(doubleValue)]) ? [st[@"current_time"] doubleValue] : 0.0;
-    double sampledAt = (stateOk && [st[@"time_sampled_at"] respondsToSelector:@selector(doubleValue)]) ? [st[@"time_sampled_at"] doubleValue] : 0.0;
-    NSString *expectedID = [NSString stringWithFormat:@"%lld", static_cast<long long>(activeAdam)];
-    bool idMatch = stateOk && [nowPlayingID isEqualToString:expectedID];
-    bool sidecarLoading = stateOk && [playState isEqualToString:@"loading"];
-    bool chromePlaying = stateOk && [playState isEqualToString:@"playing"];
-    bool trackEnded = idMatch && ([playState isEqualToString:@"ended"] || [playState isEqualToString:@"completed"]);
-
-    // The sidecar lost the track (Chrome relaunched, the load failed, the sidecar restarted) while Music is
-    // playing it: ask again from the current local position. This runs even while Chrome is not ready, since
-    // the command itself makes the sidecar start Chrome.
+    // The EME page lost the track (Chrome relaunched or load failed) while Music is playing it:
+    // ask again from the current local position.
     if (stateOk) {
         bool wantPlaying = false;
         double sinceLoad = 0.0;
@@ -1525,8 +1130,6 @@ void pollSidecarAndSyncClock() {
                 }
                 AVPlayerItem *pi = nil;
                 {
-                    // Re-check on the main queue: the user may have paused, or an earlier queued block
-                    // already resent, since the poll looked.
                     UnfairLockGuard guard(g_lock);
                     if (g_activeAdamID != activeAdam || !g_lastSentPlaying ||
                         monotonicSeconds() - g_lastLoadSentMono < kLoadResendInterval) {
@@ -1535,7 +1138,7 @@ void pollSidecarAndSyncClock() {
                     pi = weakStateLocked().activePlayerItem;
                 }
                 if (pi) {
-                    os_log(bridgeLog(), "resend load_play for %lld: sidecar reports another track", (long long)activeAdam);
+                    os_log(bridgeLog(), "resend load_play for %lld: EME engine reports another track", (long long)activeAdam);
                     activateBridgedPlayerItem(pi, activeAdam, true, /*isResend=*/true);
                 }
             });
@@ -1543,12 +1146,12 @@ void pollSidecarAndSyncClock() {
         }
     }
 
-    // Music and the page disagree on play/pause for the same track: a play or pause was lost on the way.
+    // Music and the EME page disagree on play/pause for the same track: resend play or pause.
     if (stateOk && chromeReady && authorized) {
         SidecarPlayState sps = SidecarPlayState::Other;
         if (chromePlaying) {
             sps = SidecarPlayState::Playing;
-        } else if ([playState isEqualToString:@"paused"] || [playState isEqualToString:@"stopped"]) {
+        } else if (playStateStd == "paused" || playStateStd == "stopped") {
             sps = SidecarPlayState::Paused;
         }
         double now = monotonicSeconds();
@@ -1574,17 +1177,17 @@ void pollSidecarAndSyncClock() {
                 }
             }
         }
-        if (act == PlayStateAction::Play) {
-            os_log(bridgeLog(), "resend play for %lld: Music plays but the sidecar page is paused", (long long)activeAdam);
-            postSidecarCommandAsync(@{@"cmd": @"play"});
-        } else if (act == PlayStateAction::Pause) {
-            os_log(bridgeLog(), "resend pause for %lld: Music is paused but the sidecar page plays", (long long)activeAdam);
-            postSidecarCommandAsync(@{@"cmd": @"pause"});
+        if (act == PlayStateAction::Play && !g_terminating.load(std::memory_order_acquire)) {
+            os_log(bridgeLog(), "resend play for %lld: Music plays but the EME page is paused", (long long)activeAdam);
+            emeController().play();
+        } else if (act == PlayStateAction::Pause && !g_terminating.load(std::memory_order_acquire)) {
+            os_log(bridgeLog(), "resend pause for %lld: Music is paused but the EME page plays", (long long)activeAdam);
+            emeController().pause();
         }
     }
 
-    // When Chrome is not ready (or sidecar hasn't responded yet), only dispatch to the main queue if we need
-    // to pin the silent playhead during buffering or notice a mid-song Chrome drop for postPlaySyncPending.
+    // When Chrome is not ready yet, only dispatch to the main queue if we need to pin the silent playhead
+    // during buffering or notice a mid-song Chrome drop for postPlaySyncPending.
     if (!stateOk || !chromeReady || !authorized) {
         bool needMainHold = initialWantPlaying && initialHoldActive;
         if (!needMainHold) {
@@ -1602,6 +1205,7 @@ void pollSidecarAndSyncClock() {
         }
     }
 
+    NSString *playState = [NSString stringWithUTF8String:playStateStd.c_str()] ?: @"none";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_terminating.load(std::memory_order_acquire)) {
             return;
@@ -1726,12 +1330,9 @@ bool hookMethod(Class cls, SEL sel, FnPtr replacement, FnPtr *origOut) {
 void installMusicBridgeHooks() {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        static dispatch_queue_t sQueue;
         static dispatch_queue_t sPollQueue;
         static dispatch_source_t sTimer;
-        sQueue = dispatch_queue_create("org.unixnu.music-bridge.ipc", DISPATCH_QUEUE_SERIAL);
         sPollQueue = dispatch_queue_create("org.unixnu.music-bridge.poll", DISPATCH_QUEUE_SERIAL);
-        g_ipcQueue = sQueue;
         g_pollQueue = sPollQueue;
 
         Class itmpCls = objc_getClass("ITMPAVItem");
@@ -1798,7 +1399,7 @@ void installMusicBridgeHooks() {
         });
         dispatch_resume(g_pollTimer);
 
-        // Pre-warm the headless Chrome MusicKit instance only after Music finished launching: during
+        // Pre-warm the consolidated headless Chrome EME host only after Music finished launching: during
         // login window restoration talagentd waits for Music to check in and take over its restored
         // window placeholder, and nothing Music starts may compete for that check-in.
         [[NSNotificationCenter defaultCenter]
@@ -1811,9 +1412,19 @@ void installMusicBridgeHooks() {
                         if (!g_appFinishedLaunching.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
                             return;
                         }
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(1500) * NSEC_PER_MSEC),
+                        if (unixnu::music::MusicEmeController *ctrl = g_emePtr.load(std::memory_order_acquire)) {
+                            ctrl->setAppFinishedLaunching(true);
+                        }
+                        int64_t delayMs = 1500;
+                        if (const char *envDelay = getenv("UNIXNU_MUSIC_WARMUP_DELAY_MS");
+                            envDelay && envDelay[0] != '\0') {
+                            delayMs = std::max<int64_t>(0, atoll(envDelay));
+                        }
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
                                        dispatch_get_main_queue(), ^{
-                                           postSidecarCommandAsync(@{@"cmd": @"warmup"});
+                                           if (!g_terminating.load(std::memory_order_acquire)) {
+                                               emeController().warmup();
+                                           }
                                        });
                     }];
         [[NSNotificationCenter defaultCenter]
@@ -1951,13 +1562,21 @@ extern "C" __attribute__((visibility("default"))) double unixnu_music_bridge_sam
     return sampleAgeSeconds(sampledAt, nowWall);
 }
 
-extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_spawn_sidecar_for_testing(void) {
-    {
-        UnfairLockGuard guard(g_lock);
-        g_lastSidecarSpawnMono = 0.0;
-        g_lastSidecarSpawnActive = false;
+extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_warmup_for_testing(void) {
+    if (!g_terminating.load(std::memory_order_acquire)) {
+        emeController().warmup();
     }
-    (void)maybeSpawnSidecar();
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_spawned_chrome_pid_for_testing(void) {
+    if (unixnu::music::MusicEmeController *ctrl = g_emePtr.load(std::memory_order_acquire)) {
+        return static_cast<int>(ctrl->spawnedChromePidForTesting());
+    }
+    return 0;
+}
+
+extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_shutdown_for_testing(void) {
+    sendTerminationStopOnce();
 }
 
 static void unixnu_music_bridge_entry(void) {

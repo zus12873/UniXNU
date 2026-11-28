@@ -477,13 +477,13 @@ def main():
             addon = out / 'absent-addon.bin'
             candidate.replace(addon)
             (out / 'absent-service.json').write_bytes((absent / 'report.json').read_bytes())
-            # macOS: owner Music.app playback bridge (/usr/lib/libunixnu_music_bridge.dylib) and Aqua Widevine sidecar
-            # (/private/var/ngpu/bin/unixnu-music-sidecar), for catalog streaming on boards without Apple SEP hardware.
+            # macOS: owner Music.app in-process EME+MSE playback bridge (/usr/lib/libunixnu_music_bridge.dylib)
+            # and disabled LaunchAgent stub overriding legacy persistent Data org.unixnu.music-sidecar.plist.
             music = work / 'music-bridge'
             script('music-bridge/build.py', music, 'macos27')
             music_report = json.loads((music / 'report.json').read_text())
             candidate = work / 'music-addon.bin'
-            script('addon-add-dir.py', addon, candidate, 'lib', music / 'lib', 'bin', music / 'bin',
+            script('addon-add-dir.py', addon, candidate, 'lib', music / 'lib',
                    'Library/LaunchAgents', music / 'agents')
             addon = out / 'music-addon.bin'
             candidate.replace(addon)

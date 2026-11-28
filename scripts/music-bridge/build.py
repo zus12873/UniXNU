@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build and stage the macOS Music.app playback bridge dylib and Widevine sidecar."""
+"""Build and stage the macOS Music.app in-process EME+MSE playback bridge dylib."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,6 @@ import json
 from pathlib import Path
 import plistlib
 import re
-import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parent
@@ -22,7 +21,7 @@ def main() -> None:
     args = parser.parse_args()
 
     out = args.output.resolve()
-    for sub in ("lib", "bin", "agents"):
+    for sub in ("lib", "agents"):
         (out / sub).mkdir(parents=True, exist_ok=True)
 
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
@@ -59,6 +58,7 @@ def main() -> None:
             "-framework",
             "CoreMedia",
             str(ROOT / "MusicBridge.mm"),
+            str(ROOT / "MusicEmeController.mm"),
             "-o",
             str(dylib),
         ],
@@ -89,25 +89,15 @@ def main() -> None:
     if not match:
         raise SystemExit("signed Music bridge dylib has no CDHash")
 
-    sidecar_dst = out / "bin/unixnu-music-sidecar"
-    shutil.copyfile(ROOT / "unixnu_music_sidecar.py", sidecar_dst)
-    sidecar_dst.chmod(0o755)
-
+    # Stage a disabled LaunchAgent stub so persistent Data volumes that still hold the legacy
+    # cd46-cd55 org.unixnu.music-sidecar.plist overwrite it cleanly on boot instead of running Python.
     agent_plist = out / "agents/org.unixnu.music-sidecar.plist"
     agent_plist.write_bytes(
         plistlib.dumps(
             {
                 "Label": "org.unixnu.music-sidecar",
-                "LimitLoadToSessionType": "Aqua",
-                "RunAtLoad": True,
-                "KeepAlive": {"SuccessfulExit": False},
-                "ThrottleInterval": 5,
-                "ProgramArguments": [
-                    "/bin/sh",
-                    "-c",
-                    "for py in /Library/Developer/CommandLineTools/usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do "
-                    "[ -x \"$py\" ] && exec \"$py\" /private/var/ngpu/bin/unixnu-music-sidecar; done; exit 0",
-                ],
+                "RunAtLoad": False,
+                "ProgramArguments": ["/usr/bin/true"],
             },
             fmt=plistlib.FMT_XML,
         )
@@ -119,7 +109,6 @@ def main() -> None:
         "cdhash": match[1],
         "files": {
             "lib/libunixnu_music_bridge.dylib": hashlib.sha256(dylib.read_bytes()).hexdigest(),
-            "bin/unixnu-music-sidecar": hashlib.sha256(sidecar_dst.read_bytes()).hexdigest(),
             "Library/LaunchAgents/org.unixnu.music-sidecar.plist": hashlib.sha256(agent_plist.read_bytes()).hexdigest(),
         },
     }
