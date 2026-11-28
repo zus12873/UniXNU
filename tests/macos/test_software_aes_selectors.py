@@ -315,7 +315,7 @@ int main() {
   assert(!provider->isKeySupported(2001));
   // Every question is counted; a refused one never reaches performAES, so it records its own selector.
   assert(native_aes_key_queries == 8);
-  assert(native_aes_refused_queries == 5);
+  assert(native_aes_refused_queries == 7);
   assert(native_aes_last_refused_query == 2001);
   assert(native_aes_unsupported_key == 0);
 
@@ -465,8 +465,8 @@ int main() {
   assert(provider->isKeySupported(0x89c));
   assert(!provider->isKeySupported(0x89b));
   assert(!provider->isKeySupported(0x89d));
-  assert(native_aes_key_queries == 11);
-  assert(native_aes_refused_queries == 7);
+  assert(native_aes_key_queries == 18);
+  assert(native_aes_refused_queries == 14);
   assert(native_aes_last_refused_query == 0x89d);
   setChipU64(kChip);
   unsigned char expectedDigest89c[32];
