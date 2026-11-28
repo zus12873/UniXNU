@@ -121,6 +121,12 @@ def build_plugin(target):
     return ROOT / 'build' / {'ios27': 'adreno-metal-plugin27', 'macos27': 'adreno-metal-plugin-macos27'}.get(target, 'adreno-metal-plugin')
 
 
+def build_native_plugin():
+    out_dir = ROOT / 'build/native-metal-plugin-macos27'
+    script('build-native-metal-plugin.py', '--out', out_dir / 'NativeAdrenoMetal.bundle')
+    return out_dir
+
+
 def build_boot_shims(work, base=None):
     """macOS on a read-only root container: the owner apfs_boot_util (scripts/macos-boot-shims) below bootshim/ of the addon
     (BASE, or one of its own), which the kernel shows over apfs.fs/Contents/Resources with apfs-boot-shim=1."""
@@ -321,8 +327,14 @@ def main():
                     script('make-data-seed.py', mount, seed, '--gib', str(request['data_gib']),
                            '--build', request['build'], *(['--skip-setup'] if request.get('skip_setup') else []))
                 if addon is None and want_addon:
-                    prime_list = make_prime_list(request, work, mount) if request['target'] == 'macos27' else None
-                    plugin = build_plugin(request['target'])
+                    gpu_backend = request.get('gpu_backend') or ('native' if request['target'] == 'macos27' else 'm2v')
+                    if gpu_backend not in ('native', 'm2v'):
+                        raise SystemExit(f'unsupported gpu_backend: {gpu_backend}')
+                    prime_list = (make_prime_list(request, work, mount)
+                                  if request['target'] == 'macos27' and gpu_backend == 'm2v' else None)
+                    plugin = (build_native_plugin()
+                              if request['target'] == 'macos27' and gpu_backend == 'native'
+                              else build_plugin(request['target']))
                     extra = []
                     if prime_list is not None:
                         extra += ['--prime-list', prime_list]
@@ -334,6 +346,8 @@ def main():
                     # macOS: the plugin goes to /Library/GPUBundles (GPUBundles/ files; the kernel writes and protects them).
                     if request['target'] == 'macos27':
                         extra += ['--prefix', 'GPUBundles']
+                        if gpu_backend == 'native':
+                            extra += ['--allow-no-shader-cache']
                     script('make-gpu-addon.py', '--publish', '--no-daemon', *extra, candidate,
                            env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)))
                     if request.get('boot_shims'):
@@ -493,7 +507,8 @@ def main():
             jobs.mkdir()
             command = ("source='/Library/GPUBundles/Shader Cache.app'; "
                        "destination='/Applications/Shader Cache.app'; "
-                       '[ -d "$source" ] || exit 1; /bin/mkdir -p /Applications; '
+                       'if [ ! -d "$source" ]; then [ -L "$destination" ] && /bin/rm -f "$destination"; exit 0; fi; '
+                       '/bin/mkdir -p /Applications; '
                        'if [ -L "$destination" ] || [ ! -e "$destination" ]; then '
                        '/bin/ln -sfn "$source" "$destination"; fi')
             (jobs / 'org.unixnu.shader-cache.install.plist').write_bytes(plistlib.dumps(dict(

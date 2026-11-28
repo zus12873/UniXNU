@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pack the owner-built Adreno Metal plugin into a GPU addon file for the boot payload.
 
-  make-gpu-addon.py [--publish] [--no-daemon] [--prefix addons|GPUBundles] [--wallpaper DIR] [--wallpaper-floating DIR] [--prime-list FILE] [--pipeline-pack FILE] [--cache-export] OUTPUT
+  make-gpu-addon.py [--publish] [--no-daemon] [--allow-no-shader-cache] [--prefix addons|GPUBundles] [--wallpaper DIR] [--wallpaper-floating DIR] [--prime-list FILE] [--pipeline-pack FILE] [--cache-export] OUTPUT
 
 The files are the ones add-gpu-plugin-data.py stages into a Data seed, with the same paths below /private/var/ngpu and the same modes:
 addons/NativeAdrenoMetal.bundle/*, addons/NativeAdrenoMetal.publish (--publish),
@@ -37,7 +37,8 @@ def pad(data):
 
 def main():
     no_daemon = '--no-daemon' in sys.argv[1:]
-    args = [a for a in sys.argv[1:] if a not in ('--publish', '--no-daemon')]
+    allow_no_shader_cache = '--allow-no-shader-cache' in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a not in ('--publish', '--no-daemon', '--allow-no-shader-cache')]
     publish = '--publish' in sys.argv[1:]
     wallpaper = None
     floating = None
@@ -90,7 +91,8 @@ def main():
         sys.exit('Build the plugin first: python3 scripts/build-adreno-metal-plugin.py')
     files = []
     for path in sorted(p for p in BUNDLE.rglob('*') if p.is_file()):
-        mode = 0o755 if path.name in ('NativeAdrenoMetal', 'libvulkan_freedreno.dylib') else 0o644
+        is_macos_bin = path.parent.name == 'MacOS' or path.suffix == '.dylib'
+        mode = 0o755 if (path.name in ('NativeAdrenoMetal', 'libvulkan_freedreno.dylib') or is_macos_bin) else 0o644
         files.append((f'{prefix}/NativeAdrenoMetal.bundle/' + path.relative_to(BUNDLE).as_posix(), mode, path.read_bytes()))
     if publish:
         files.append((f'{prefix}/NativeAdrenoMetal.publish', 0o644, b'1\n'))
@@ -99,18 +101,24 @@ def main():
     if prefix == 'GPUBundles':
         application = PLUGIN / 'Shader Cache.app'
         if not application.is_dir():
-            sys.exit('Build the macOS Shader Cache app with the matching plugin')
-        for path in sorted(p for p in application.rglob('*') if p.is_file()):
-            mode = 0o755 if path.parent.name == 'MacOS' else 0o644
-            files.append(('Applications/Shader Cache.app/' + path.relative_to(application).as_posix(), mode, path.read_bytes()))
-        registration = application / 'Contents/MacOS/ShaderCacheRegister'
-        if not registration.is_file():
-            sys.exit('Build the Shader Cache LaunchServices registration helper with the matching app')
-        job = dict(Label='org.unixnu.ShaderCache.register', RunAtLoad=True,
-                   LimitLoadToSessionType='Aqua', ProcessType='Background',
-                   ProgramArguments=['/Applications/Shader Cache.app/Contents/MacOS/ShaderCacheRegister'])
-        files.append(('Library/LaunchAgents/org.unixnu.ShaderCache.register.plist', 0o644,
-                      plistlib.dumps(job, fmt=plistlib.FMT_XML)))
+            if not allow_no_shader_cache:
+                sys.exit('Build the macOS Shader Cache app with the matching plugin')
+            job = dict(Label='org.unixnu.ShaderCache.register', RunAtLoad=False,
+                       ProgramArguments=['/usr/bin/true'])
+            files.append(('Library/LaunchAgents/org.unixnu.ShaderCache.register.plist', 0o644,
+                          plistlib.dumps(job, fmt=plistlib.FMT_XML)))
+        else:
+            for path in sorted(p for p in application.rglob('*') if p.is_file()):
+                mode = 0o755 if path.parent.name == 'MacOS' else 0o644
+                files.append(('Applications/Shader Cache.app/' + path.relative_to(application).as_posix(), mode, path.read_bytes()))
+            registration = application / 'Contents/MacOS/ShaderCacheRegister'
+            if not registration.is_file():
+                sys.exit('Build the Shader Cache LaunchServices registration helper with the matching app')
+            job = dict(Label='org.unixnu.ShaderCache.register', RunAtLoad=True,
+                       LimitLoadToSessionType='Aqua', ProcessType='Background',
+                       ProgramArguments=['/Applications/Shader Cache.app/Contents/MacOS/ShaderCacheRegister'])
+            files.append(('Library/LaunchAgents/org.unixnu.ShaderCache.register.plist', 0o644,
+                          plistlib.dumps(job, fmt=plistlib.FMT_XML)))
     if cache_export:   # the plugin sends its cache directory to the UFS log (CacheExport.h)
         files.append((f'{prefix}/NativeAdrenoMetal.cacheexport', 0o644, b'1\n'))
     if pipeline_pack:
