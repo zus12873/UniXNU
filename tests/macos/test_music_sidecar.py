@@ -1379,9 +1379,18 @@ setTimeout(() => { console.log(JSON.stringify({ state: mk.playbackState, log }))
                 self.assertEqual(len(spawned_argv), 1)
                 headless_args = spawned_argv[0]
                 self.assertIn("--headless=new", headless_args)
-                self.assertIn("--window-size=64,64", headless_args)
+                self.assertIn("--window-size=520,240", headless_args)
+                self.assertNotIn("--window-size=64,64", headless_args)
+                ws_arg = next(a for a in headless_args if a.startswith("--window-size="))
+                w_px, h_px = (int(x) for x in ws_arg.split("=", 1)[1].split(",", 1))
+                # Chrome 158 --headless=new top UI bar is 500x87; <= 87 px collapses innerHeight to 0 (hidden).
+                self.assertGreaterEqual(w_px, 500)
+                self.assertGreater(h_px, 120)
                 self.assertIn("--blink-settings=imagesEnabled=false", headless_args)
+                self.assertIn("--disable-backgrounding-occluded-windows", headless_args)
                 self.assertIn("--disable-renderer-backgrounding", headless_args)
+                feat_arg = next(a for a in headless_args if a.startswith("--disable-features="))
+                self.assertIn("MacWebContentsOcclusionChecker", feat_arg)
                 self.assertNotIn("--window-size=1120,760", headless_args)
 
                 ctrl._relaunch_after = 0.0
@@ -1391,12 +1400,98 @@ setTimeout(() => { console.log(JSON.stringify({ state: mk.playbackState, log }))
                 login_args = spawned_argv[1]
                 self.assertNotIn("--headless=new", login_args)
                 self.assertIn("--window-size=1120,760", login_args)
-                self.assertNotIn("--window-size=64,64", login_args)
+                self.assertNotIn("--window-size=520,240", login_args)
                 self.assertFalse(any("imagesEnabled=false" in a for a in login_args), login_args)
                 self.assertTrue(any(a.startswith("--app=") for a in login_args), login_args)
         finally:
             SIDECAR._SpawnedProcess = orig_spawn
             SIDECAR.SidecarController.AUTO_WARM_DELAY = orig_auto_warm
+
+    def test_wedged_stop_or_pending_load_timeout_tears_down_and_recovers(self):
+        # 1. STOP_JS timing out (MusicKit _deferredPlay deadlock) tears down Chrome instead of reattaching.
+        cdp = MockCDPServer()
+        ctrl, state_dir = self._controller("sidecar-wedged-stop", cdp)
+        self.assertTrue(ctrl._ensure_chrome(login_window=False))
+        with cdp.lock:
+            cdp.hang_match = ".stop()"
+            cdp.hang_seconds = 4.6
+            cdp.hang_evals = 1
+        ctrl._handle_command({"cmd": "stop"})
+        self.assertFalse(ctrl._session_open)
+        self.assertFalse(ctrl.get_state()["chrome_ready"])
+        self.assertIn("teardown chrome: stop timed out", _log_text(state_dir))
+
+        # 2. A queue load stuck in status='pending' past LOAD_PENDING_LIMIT tears down and replays automatically.
+        cdp2 = MockCDPServer()
+        cdp2.load_status = "pending"
+        ctrl2, state_dir2 = self._controller("sidecar-wedged-load", cdp2)
+        ctrl2.LOAD_PENDING_LIMIT = 0.35
+        ctrl2.note_client_contact()
+        self.assertTrue(ctrl2._ensure_chrome(login_window=False))
+        ctrl2._handle_command({"cmd": "load_play", "adam_id": "1536128950", "start_time": 7.0, "play": True})
+        # Flip mock so the relaunched load succeeds with status='ok'.
+        with cdp2.lock:
+            cdp2.load_status = "ok"
+        self.assertTrue(
+            _wait_until(lambda: "queue load 1536128950 timed out" in _log_text(state_dir2), 3.0),
+            _log_text(state_dir2),
+        )
+        self.assertTrue(
+            _wait_until(lambda: sum(c.startswith("load:1536128950") for c in list(cdp2.commands)) >= 2, 4.0),
+            f"cmds={cdp2.commands} log={_log_text(state_dir2)}",
+        )
+
+    def test_real_headless_chrome_viewport_is_visible_and_opens_mediasource(self):
+        chrome = Path(SIDECAR.CHROME_BIN_DEFAULT)
+        if not chrome.is_file():
+            self.skipTest(f"Chrome not installed at {chrome}")
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "real-headless"
+            ctrl = SIDECAR.SidecarController(
+                state_dir=state_dir,
+                chrome_bin=str(chrome),
+                app_url="about:blank",
+            )
+            self.addCleanup(ctrl.shutdown)
+            ctrl.DOC_COMMIT_WAIT_SECONDS = 0.2
+            ctrl.MUSICKIT_WAIT_SECONDS = 0.2
+            # _ensure_chrome navigates about:blank and fails waiting for MusicKit, so inspect right after launch+attach.
+            port = ctrl._pick_free_port()
+            ctrl.profile_dir.mkdir(parents=True, exist_ok=True)
+            proc = SIDECAR._SpawnedProcess(ctrl._build_chrome_args(port, login_window=False))
+            try:
+                ctrl._proc = proc
+                ctrl._cdp_http = f"http://127.0.0.1:{port}"
+                self.assertTrue(ctrl._attach_ws(10.0))
+                info = ctrl._ws.evaluate(
+                    """(async () => {
+                      const ms = new MediaSource();
+                      let opened = false;
+                      ms.addEventListener('sourceopen', () => { opened = true; });
+                      const a = document.createElement('audio');
+                      document.body.appendChild(a);
+                      a.src = URL.createObjectURL(ms);
+                      a.load();
+                      await new Promise(r => setTimeout(r, 250));
+                      return {
+                        innerW: window.innerWidth,
+                        innerH: window.innerHeight,
+                        vis: document.visibilityState,
+                        hidden: document.hidden,
+                        msReady: ms.readyState,
+                        opened
+                      };
+                    })()""",
+                    timeout=5.0,
+                )
+            finally:
+                ctrl._teardown_chrome("real-headless-test")
+            self.assertGreater(info["innerW"], 0, info)
+            self.assertGreater(info["innerH"], 0, info)
+            self.assertEqual(info["vis"], "visible", info)
+            self.assertFalse(info["hidden"], info)
+            self.assertEqual(info["msReady"], "open", info)
+            self.assertTrue(info["opened"], info)
 
 
 if __name__ == "__main__":

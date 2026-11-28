@@ -721,6 +721,9 @@ class SidecarController:
         self._last_client_contact = time.monotonic()
         pid = _parse_client_pid(client_pid)
         if pid is None:
+            if not self._session_open and self._desired_adam_id and self._desired_play:
+                with self._cmd_cv:
+                    self._cmd_cv.notify()
             return
         changed_from = 0
         with self._cmd_cv:
@@ -741,6 +744,8 @@ class SidecarController:
                 self._cmd_cv.notify()
             else:
                 self._client_pid = pid
+                if not self._session_open and self._desired_adam_id and self._desired_play:
+                    self._cmd_cv.notify()
         if changed_from:
             self._log(f"client pid changed {changed_from} -> {pid}; clearing stale play intent")
 
@@ -772,6 +777,10 @@ class SidecarController:
         if self._ws is not None and not self._login_mode:
             try:
                 self._ws.evaluate(STOP_JS, timeout=4.0)
+            except (TimeoutError, socket.timeout) as exc:
+                self._teardown_chrome(f"dead-client stop timed out: {exc!r}")
+                self._note_session_lost()
+                return True
             except Exception as exc:
                 self._drop_ws(f"dead-client stop failed: {exc!r}")
             self._update_snapshot(adam_id="", playback_state="stopped", current_time=0.0)
@@ -1126,6 +1135,37 @@ class SidecarController:
             return
         self._update_snapshot(authorized=bool(st.get("authorized")), preview_only=bool(st.get("preview_only")))
 
+    def _build_chrome_args(self, port: int, login_window: bool) -> list[str]:
+        args = [
+            self.chrome_bin,
+            f"--user-data-dir={self.profile_dir}",
+            f"--remote-debugging-port={port}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--autoplay-policy=no-user-gesture-required",
+            "--disable-features=HardwareMediaKeyHandling,MediaSessionService,MacWebContentsOcclusionChecker,WebContentsOcclusionCheckerMac,NotifyCompositorOfWindowOcclusionOnMacOs",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+        ]
+        if login_window:
+            args.extend([
+                f"--app={self.app_url}",
+                "--ignore-gpu-blocklist",
+                "--use-angle=metal",
+                "--window-size=1120,760",
+            ])
+        else:
+            # Chrome --headless=new includes an 87 px top UI bar (500 px min width); anything <= 87 px tall
+            # collapses innerHeight to 0, marking the page hidden and deferring WebMediaPlayerImpl::DoLoad.
+            args.extend([
+                "--headless=new",
+                "--window-size=520,240",
+                "--blink-settings=imagesEnabled=false",
+                self._launch_url(),
+            ])
+        return args
+
     def _ensure_chrome(self, login_window: bool = False) -> bool:
         reason = ""
         if self._session_alive():
@@ -1171,31 +1211,7 @@ class SidecarController:
                     except OSError:
                         pass
             port = self._pick_free_port()
-            args = [
-                self.chrome_bin,
-                f"--user-data-dir={self.profile_dir}",
-                f"--remote-debugging-port={port}",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--autoplay-policy=no-user-gesture-required",
-                "--disable-features=HardwareMediaKeyHandling,MediaSessionService",
-                "--disable-background-timer-throttling",
-                "--disable-renderer-backgrounding",
-            ]
-            if login_window:
-                args.extend([
-                    f"--app={self.app_url}",
-                    "--ignore-gpu-blocklist",
-                    "--use-angle=metal",
-                    "--window-size=1120,760",
-                ])
-            else:
-                args.extend([
-                    "--headless=new",
-                    "--window-size=64,64",
-                    "--blink-settings=imagesEnabled=false",
-                    self._launch_url(),
-                ])
+            args = self._build_chrome_args(port, login_window)
             self._proc = _SpawnedProcess(args)
             _atomic_write_secret(self.state_dir / "chrome.pid", f"{self._proc.pid}\n")
             self._cdp_http = f"http://127.0.0.1:{port}"
@@ -1255,10 +1271,13 @@ class SidecarController:
             self._load_reported = ""
             self._log(f"load started {adam_id} at {start_time:.1f}s play={play}")
 
-    def _reconcile_page_load(self, load) -> None:
-        """Line up the sidecar's view of the current queue load with what the page holds."""
+    def _reconcile_page_load(self, load) -> bool:
+        """Line up the sidecar's view of the current queue load with what the page holds.
+
+        Returns False when a wedged queue load exceeded LOAD_PENDING_LIMIT and Chrome was torn down.
+        """
         if self._load_token == 0:
-            return
+            return True
         if isinstance(load, dict) and load.get("token") == self._load_token:
             adam_id = str(load.get("id", ""))
             if (
@@ -1273,12 +1292,26 @@ class SidecarController:
                 self._last_load_start = self._pending_start_time
                 self._last_load_mono = time.monotonic()
                 self._load_reported = ""
-            return
+                return True
+            if (
+                load.get("status") == "pending"
+                and bool(self._last_load_adam_id)
+                and self._load_reported == ""
+                and self._last_load_mono > 0.0
+                and (time.monotonic() - self._last_load_mono) >= self.LOAD_PENDING_LIMIT
+            ):
+                stuck_id = self._last_load_adam_id
+                self._set_error(f"load {stuck_id} timed out after {self.LOAD_PENDING_LIMIT:.0f}s")
+                self._teardown_chrome(f"queue load {stuck_id} timed out")
+                self._note_session_lost()
+                return False
+            return True
         if self._load_pending():
             # No load, or an older one: the page reloaded or never ran the kick-off. Allow a reload.
             self._log(f"page lost the pending load of {self._last_load_adam_id}")
             self._last_load_adam_id = ""
             self._last_load_mono = 0.0
+        return True
 
     def _handle_load_status(self, load) -> None:
         """React once to the outcome of the page's current queue load (window.__unixnuLoad)."""
@@ -1334,6 +1367,10 @@ class SidecarController:
             if self._ws:
                 try:
                     self._ws.evaluate(STOP_JS, timeout=4.0)
+                except (TimeoutError, socket.timeout) as exc:
+                    self._teardown_chrome(f"stop timed out: {exc!r}")
+                    self._note_session_lost()
+                    return
                 except Exception as exc:
                     self._drop_ws(f"stop failed: {exc!r}")
             self._update_snapshot(adam_id="", playback_state="stopped", current_time=0.0)
@@ -1505,7 +1542,8 @@ class SidecarController:
         now_playing_id = str(st.get("now_playing_id", ""))
         current_time = pick_playback_time(st.get("mk_time"), st.get("media_time"))
         load = st.get("load")
-        self._reconcile_page_load(load)
+        if not self._reconcile_page_load(load):
+            return
         reported_state = playback_state
         if (
             self._load_pending()
