@@ -43,6 +43,12 @@ MACOS27_PROFILE = ROOT / 'profiles/os/macos-27.3-26C5035r/profile.toml'
 EXPECTED_MESA_COMMIT = '85fda3b36405bcaea8bffc64aa4f2651dc90770d'
 TRIPLE = 'arm64e-apple-macos27.0'
 RUST_TRIPLE = 'arm64e-apple-darwin'
+RUST_WORKSPACE_CRATES = (
+    'native-metal-schema',
+    'metal-plan',
+    'backend-xnu-adreno',
+    'native-metal-v2-ffi',
+)
 
 # Core macOS 27 desktop compositor & UI frameworks whose static fc=0 AIR shaders are pre-seeded into
 # Contents/Resources/air-cache so WindowServer / SecurityAgent / ControlCenter hit precompiled .nmir3 on cold boot.
@@ -126,6 +132,81 @@ def clean_compiler_env(base_env=None):
     src = os.environ if base_env is None else base_env
     return {k: v for k, v in src.items()
             if not k.startswith(('IR3_', 'FD_MESA_', 'NIR_', 'MESA_SHADER_', 'TU_'))}
+
+
+def compute_rust_source_stamp(source: Path, driver_rev: str, rust_crate: str = 'native-metal-v2-ffi') -> dict:
+    """Compute a content-addressed stamp over NativeMetal Rust sources and Cargo manifests.
+
+    Switching git worktrees or restoring files whose mtimes predate a previous build's
+    cargo-target artifacts would otherwise let cargo reuse stale rlibs/staticlibs.
+    """
+    resolved_source = source.resolve()
+    tracked_files: list[Path] = []
+    for root_file in (
+        resolved_source / 'Cargo.toml',
+        resolved_source / 'Cargo.lock',
+        resolved_source / '.cargo/config.toml',
+        resolved_source / '.cargo/config',
+    ):
+        if root_file.is_file():
+            tracked_files.append(root_file)
+    for sub_rel in ('rust', 'schema/rust'):
+        sub_dir = resolved_source / sub_rel
+        if not sub_dir.is_dir():
+            continue
+        for p in sorted(sub_dir.rglob('*')):
+            if not p.is_file():
+                continue
+            rel_parts = p.relative_to(resolved_source).parts
+            if 'target' in rel_parts or '.git' in rel_parts:
+                continue
+            if p.suffix == '.rs' or p.name in ('Cargo.toml', 'Cargo.lock'):
+                tracked_files.append(p)
+
+    hasher = hashlib.sha256()
+    seen_rels: set[str] = set()
+    for p in sorted(tracked_files, key=lambda item: item.relative_to(resolved_source).as_posix()):
+        rel_posix = p.relative_to(resolved_source).as_posix()
+        if rel_posix in seen_rels:
+            continue
+        seen_rels.add(rel_posix)
+        data = p.read_bytes()
+        hasher.update(f'{rel_posix}\0{len(data)}\0'.encode())
+        hasher.update(data)
+
+    return {
+        'source': str(resolved_source),
+        'driver_rev': driver_rev,
+        'rust_triple': RUST_TRIPLE,
+        'rust_crate': rust_crate,
+        'content_sha256': hasher.hexdigest(),
+    }
+
+
+def ensure_fresh_rust_workspace(work: Path, cargo: str, rust_manifest: Path, cargo_target: Path,
+                                source: Path, driver_rev: str, rust_crate: str,
+                                cargo_env: dict) -> tuple[Path, dict]:
+    """Clean NativeMetal workspace Rust crates when source tree, revision, or Rust content changes."""
+    stamp_path = work / 'rust-source-stamp.json'
+    current_stamp = compute_rust_source_stamp(source, driver_rev, rust_crate)
+    prev_stamp = None
+    if stamp_path.is_file():
+        try:
+            prev_stamp = json.loads(stamp_path.read_text())
+        except Exception:
+            prev_stamp = None
+
+    if prev_stamp != current_stamp:
+        stamp_path.unlink(missing_ok=True)
+        if cargo_target.exists():
+            crates = list(RUST_WORKSPACE_CRATES)
+            if rust_crate not in crates:
+                crates.append(rust_crate)
+            pkg_args = [arg for pkg in crates for arg in ('-p', pkg)]
+            run([cargo, '+1.98.0', 'clean', '--release', '--target', RUST_TRIPLE,
+                 '--manifest-path', rust_manifest, '--target-dir', cargo_target, *pkg_args],
+                env=cargo_env)
+    return stamp_path, current_stamp
 
 
 def compiler_flag_sets(sdk: str, debug: bool = False):
@@ -728,15 +809,18 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
         shutil.rmtree(obj_dir)
     obj_dir.mkdir(parents=True)
 
-    # 1. Build Rust arm64e staticlib
+    # 1. Build Rust arm64e staticlib (cleaning workspace crates if source tree or content changed)
     cargo_env = dict(os.environ, RUSTC_BOOTSTRAP='1', MACOSX_DEPLOYMENT_TARGET='27.0')
     cargo_target = work / 'cargo-target'
+    stamp_path, current_stamp = ensure_fresh_rust_workspace(
+        work, tools['cargo'], rust_manifest, cargo_target, source, driver_rev, rust_crate, cargo_env)
     run([tools['cargo'], '+1.98.0', 'build', '--release', '-Z', 'build-std=std,panic_unwind',
          '--target', RUST_TRIPLE, '--manifest-path', rust_manifest, '-p', rust_crate,
          '--target-dir', cargo_target], env=cargo_env)
     lib_stem = rust_crate.replace('-', '_')
     rust_lib = cargo_target / RUST_TRIPLE / 'release' / f'lib{lib_stem}.a'
     require(rust_lib.is_file(), f'Expected Rust staticlib not found: {rust_lib}')
+    stamp_path.write_text(json.dumps(current_stamp, indent=2, sort_keys=True) + '\n')
 
     # 2. Rename C callback imports in Rust archive to PAC wrappers
     rust_lib_pac = work / f'lib{lib_stem}_pac.a'

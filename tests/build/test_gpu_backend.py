@@ -301,6 +301,73 @@ class NativeMetalPluginHardeningTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.builder.audit_post_link_macho(vk_exe, otool, nm_tool, allow_exceptions=True)
 
+    def test_rust_source_stamp_and_workspace_clean_on_worktree_or_content_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            wt_a = td_path / 'NativeMetal-wt-a'
+            wt_b = td_path / 'NativeMetal-wt-b'
+            for wt in (wt_a, wt_b):
+                (wt / 'rust/metal-plan/src').mkdir(parents=True)
+                (wt / 'schema/rust/src').mkdir(parents=True)
+                (wt / 'Cargo.toml').write_text('[workspace]\nmembers = ["schema/rust", "rust/metal-plan"]\n')
+                (wt / 'rust/metal-plan/Cargo.toml').write_text('[package]\nname = "metal-plan"\n')
+                (wt / 'rust/metal-plan/src/lib.rs').write_text('pub const SLICE: usize = 16384;\n')
+                (wt / 'schema/rust/Cargo.toml').write_text('[package]\nname = "native-metal-schema"\n')
+                (wt / 'schema/rust/src/lib.rs').write_text('pub const ABI_VER: u32 = 1;\n')
+
+            stamp_a = self.builder.compute_rust_source_stamp(wt_a, '037bb3e')
+            stamp_b_same_content = self.builder.compute_rust_source_stamp(wt_b, '037bb3e')
+            self.assertEqual(stamp_a['content_sha256'], stamp_b_same_content['content_sha256'])
+            self.assertNotEqual(stamp_a, stamp_b_same_content)
+
+            # Simulate editing a Rust file in wt_b with an OLDER mtime than wt_a's build artifacts
+            rs_b = wt_b / 'rust/metal-plan/src/lib.rs'
+            rs_b.write_text('pub const SLICE: usize = 4096;\n')
+            os.utime(rs_b, (1_700_000_000, 1_700_000_000))
+            stamp_b_edited = self.builder.compute_rust_source_stamp(wt_b, 'd5b1834')
+            self.assertNotEqual(stamp_b_same_content['content_sha256'], stamp_b_edited['content_sha256'])
+
+            work = td_path / 'work'
+            cargo_target = work / 'cargo-target'
+            cargo_target.mkdir(parents=True)
+            clean_calls = []
+
+            def fake_run(cmd, env=None, cwd=None):
+                clean_calls.append(([str(c) for c in cmd], dict(env or {})))
+
+            orig_run = self.builder.run
+            self.builder.run = fake_run
+            try:
+                # 1. Missing stamp with existing cargo-target triggers clean of the 4 workspace crates
+                stamp_path, cur = self.builder.ensure_fresh_rust_workspace(
+                    work, '/fake/cargo', wt_a / 'Cargo.toml', cargo_target,
+                    wt_a, '037bb3e', 'native-metal-v2-ffi', {'RUSTC_BOOTSTRAP': '1'},
+                )
+                self.assertEqual(len(clean_calls), 1)
+                cmd0, _ = clean_calls[0]
+                self.assertEqual(cmd0[:6], ['/fake/cargo', '+1.98.0', 'clean', '--release', '--target', 'arm64e-apple-darwin'])
+                for crate in ('native-metal-schema', 'metal-plan', 'backend-xnu-adreno', 'native-metal-v2-ffi'):
+                    self.assertIn(crate, cmd0)
+                stamp_path.write_text(json.dumps(cur, indent=2, sort_keys=True) + '\n')
+
+                # 2. Repeat build from identical source/rev/content skips clean
+                clean_calls.clear()
+                self.builder.ensure_fresh_rust_workspace(
+                    work, '/fake/cargo', wt_a / 'Cargo.toml', cargo_target,
+                    wt_a, '037bb3e', 'native-metal-v2-ffi', {'RUSTC_BOOTSTRAP': '1'},
+                )
+                self.assertEqual(len(clean_calls), 0)
+
+                # 3. Switching to wt_b (even with older .rs mtime) unlinks old stamp and triggers clean
+                stamp_path, cur_b = self.builder.ensure_fresh_rust_workspace(
+                    work, '/fake/cargo', wt_b / 'Cargo.toml', cargo_target,
+                    wt_b, 'd5b1834', 'native-metal-v2-ffi', {'RUSTC_BOOTSTRAP': '1'},
+                )
+                self.assertEqual(len(clean_calls), 1)
+                self.assertFalse(stamp_path.exists())
+            finally:
+                self.builder.run = orig_run
+
 
 if __name__ == '__main__':
     unittest.main()
