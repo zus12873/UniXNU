@@ -215,6 +215,29 @@ class NativeMetalPluginHardeningTests(unittest.TestCase):
         self.assertIn('-g', dbg_mm)
         self.assertNotIn('-fno-exceptions', dbg_cxx)
 
+    def test_seed_framework_relpaths_are_relative_and_cover_desktop_apps(self):
+        rels = self.builder.CORE_DESKTOP_FRAMEWORK_RELPATHS
+        self.assertTrue(all(not Path(r).is_absolute() for r in rels))
+        joined = '\n'.join(rels)
+        for fw in (
+            'SkyLight.framework',
+            'QuartzCore.framework',
+            'RenderBox.framework',
+            'CoreImage.framework',
+            'MediaCoreUI.framework',
+            'CoreUI.framework',
+            'IconRendering.framework',
+            'SwiftUI.framework',
+            'WebKit.framework',
+            'WebCore.framework',
+            'NeutrinoCore.framework',
+            'PhotoImaging.framework',
+            'PhotosUICore.framework',
+            'VideoToolbox.framework',
+            'CoreMedia.framework',
+        ):
+            self.assertIn(fw, joined)
+
     def test_extract_mtlb_slice_raw_fat32_and_gpu_archive_rejection(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)

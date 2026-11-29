@@ -50,8 +50,9 @@ RUST_WORKSPACE_CRATES = (
     'native-metal-v2-ffi',
 )
 
-# Core macOS 27 desktop compositor & UI frameworks whose static fc=0 AIR shaders are pre-seeded into
-# Contents/Resources/air-cache so WindowServer / SecurityAgent / ControlCenter hit precompiled .nmir3 on cold boot.
+# Core macOS 27 desktop compositor, UI, browser, photo, and media frameworks whose static fc=0 AIR shaders are
+# pre-seeded into Contents/Resources/air-cache from the IPSW OS image so WindowServer / Safari / Photos / Finder
+# hit precompiled .nmir3 on cold boot (missing directories are skipped; slices are SHA-256 deduplicated).
 CORE_DESKTOP_FRAMEWORK_RELPATHS = (
     'System/Library/PrivateFrameworks/SkyLight.framework',
     'System/Library/Frameworks/QuartzCore.framework',
@@ -59,6 +60,21 @@ CORE_DESKTOP_FRAMEWORK_RELPATHS = (
     'System/Library/Frameworks/CoreImage.framework',
     'System/Library/PrivateFrameworks/MediaCoreUI.framework',
     'System/Library/Frameworks/MediaCoreUI.framework',
+    'System/Library/PrivateFrameworks/CoreUI.framework',
+    'System/Library/PrivateFrameworks/IconRendering.framework',
+    'System/Library/Frameworks/SwiftUI.framework',
+    'System/Library/PrivateFrameworks/SwiftUI.framework',
+    'System/Library/Frameworks/WebKit.framework',
+    'System/Library/PrivateFrameworks/WebKit.framework',
+    'System/Library/Frameworks/WebCore.framework',
+    'System/Library/PrivateFrameworks/WebCore.framework',
+    'System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework',
+    'System/Cryptexes/OS/System/Library/PrivateFrameworks/WebCore.framework',
+    'System/Library/PrivateFrameworks/NeutrinoCore.framework',
+    'System/Library/PrivateFrameworks/PhotoImaging.framework',
+    'System/Library/PrivateFrameworks/PhotosUICore.framework',
+    'System/Library/Frameworks/VideoToolbox.framework',
+    'System/Library/Frameworks/CoreMedia.framework',
 )
 
 # Only Mesa compiler/IR3 static archives — strictly NO src/vulkan/** or libvulkan_freedreno.dylib!
@@ -439,7 +455,7 @@ def resolve_macos27_os_root(explicit_os_root: Path | None):
 def ensure_desktop_seed_air_cache_tar(source: Path, mesa_src: Path, mesa_host: Path,
                                       tools: dict, explicit_os_root: Path | None,
                                       seed_cache_dir: Path = DEFAULT_SEED_CACHE_DIR) -> Path | None:
-    """Build or reuse a deterministic .nmir3 seed tar.gz for the 5 core macOS 27 desktop frameworks."""
+    """Build or reuse a deterministic .nmir3 seed tar.gz for the configured macOS 27 desktop frameworks."""
     air_dir = source / 'cpp/air-to-nir'
     precomp_cpp = air_dir / 'tools/nm_air_precompile.cpp'
     air_srcs = sorted((air_dir / 'src').glob('*.cpp')) if (air_dir / 'src').is_dir() else []
