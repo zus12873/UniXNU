@@ -72,7 +72,8 @@
     "patches/mesa/turnip-darwin-runtime-capabilities.patch",
     "patches/mesa/turnip-darwin-timeline-wait-many.patch",
     "patches/mesa/turnip-skip-invisible-tiles-and-clip-render-area.patch",
-    "patches/mesa/turnip-darwin-scoped-host-imports.patch"
+    "patches/mesa/turnip-darwin-scoped-host-imports.patch",
+    "patches/mesa/nir-opt-algebraic-incremental-fp-invalidation.patch"
   ],
   "integer_fma_reference": {
     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

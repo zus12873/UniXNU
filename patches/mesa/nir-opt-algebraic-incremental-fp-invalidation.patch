@@ -1,0 +1,152 @@
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+index 25d9341..11e746e 100644
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -191,11 +191,30 @@ get_fp_key(struct analysis_query *q)
+    return ((struct fp_query *)q)->def->index;
+ }
+ 
++static void
++ensure_fp_analysis_capacity(nir_fp_analysis_state *state, uint32_t min_size)
++{
++   uint32_t needed = MAX2(state->impl->ssa_alloc, min_size);
++   if (likely(needed <= state->size))
++      return;
++
++   uint32_t new_size = needed + needed / 4u + 16u;
++   size_t old_bytes = BITSET_BYTES(state->size);
++   size_t new_bytes = BITSET_BYTES(new_size);
++
++   state->arr = realloc(state->arr, new_size * sizeof(uint16_t));
++   if (new_bytes > old_bytes) {
++      state->bitset = realloc(state->bitset, new_bytes);
++      memset((uint8_t *)state->bitset + old_bytes, 0, new_bytes - old_bytes);
++   }
++   state->size = new_size;
++}
++
+ static bool
+ fp_lookup(void *table, uint32_t key, uint32_t *value)
+ {
+    nir_fp_analysis_state *state = table;
+-   if (BITSET_TEST(state->bitset, key)) {
++   if (key < state->size && BITSET_TEST(state->bitset, key)) {
+       *value = state->arr[key];
+       return true;
+    } else {
+@@ -207,6 +226,8 @@ static void
+ fp_insert(void *table, uint32_t key, uint32_t value)
+ {
+    nir_fp_analysis_state *state = table;
++   if (unlikely(key >= state->size))
++      ensure_fp_analysis_capacity(state, key + 1);
+    BITSET_SET(state->bitset, key);
+    state->max = MAX2(state->max, (int)key);
+    state->arr[key] = value;
+@@ -1378,6 +1399,8 @@ process_fp_query(struct analysis_state *state, struct analysis_query *aq, uint32
+ fp_class_mask
+ nir_analyze_fp_class(nir_fp_analysis_state *fp_state, const nir_def *def)
+ {
++   ensure_fp_analysis_capacity(fp_state, 0);
++
+    struct fp_query query_alloc[64];
+    uint32_t result_alloc[64];
+ 
+@@ -1426,6 +1449,59 @@ nir_invalidate_fp_analysis_state(nir_fp_analysis_state *state)
+    state->max = -1;
+ }
+ 
++void
++nir_invalidate_fp_analysis_def(nir_fp_analysis_state *state, nir_def *def)
++{
++   ensure_fp_analysis_capacity(state, 0);
++
++   if (!def || state->max < 0)
++      return;
++
++   if (def->index < state->size)
++      BITSET_CLEAR(state->bitset, def->index);
++
++   nir_def *worklist_alloc[64];
++   struct util_dynarray worklist;
++   util_dynarray_init_from_stack(&worklist, worklist_alloc, sizeof(worklist_alloc));
++   util_dynarray_append_typed(&worklist, nir_def *, def);
++
++   while (worklist.size) {
++      nir_def *cur = util_dynarray_pop(&worklist, nir_def *);
++
++      nir_foreach_use(use_src, cur) {
++         nir_instr *use_instr = nir_src_use_instr(use_src);
++         nir_def *use_def = nir_instr_def(use_instr);
++         if (!use_def)
++            continue;
++
++         if (use_def->index < state->size &&
++             BITSET_TEST(state->bitset, use_def->index)) {
++            BITSET_CLEAR(state->bitset, use_def->index);
++            util_dynarray_append_typed(&worklist, nir_def *, use_def);
++         } else if (use_instr->type == nir_instr_type_alu &&
++                    nir_instr_as_alu(use_instr)->op == nir_op_fneg) {
++            /* nir_alu_srcs_negative_equal() in process_fp_query() peeks 1 hop
++             * through nir_op_fneg (e.g. fdot*(x, fneg(y))) without necessarily
++             * caching the fneg itself. Invalidate any cached direct user of an
++             * uncached fneg so equality/negation checks re-evaluate cleanly.
++             */
++            nir_foreach_use(fneg_use_src, use_def) {
++               nir_instr *fneg_use_instr = nir_src_use_instr(fneg_use_src);
++               nir_def *fneg_use_def = nir_instr_def(fneg_use_instr);
++               if (fneg_use_def &&
++                   fneg_use_def->index < state->size &&
++                   BITSET_TEST(state->bitset, fneg_use_def->index)) {
++                  BITSET_CLEAR(state->bitset, fneg_use_def->index);
++                  util_dynarray_append_typed(&worklist, nir_def *, fneg_use_def);
++               }
++            }
++         }
++      }
++   }
++
++   util_dynarray_fini(&worklist);
++}
++
+ void
+ nir_free_fp_analysis_state(nir_fp_analysis_state *state)
+ {
+diff --git a/src/compiler/nir/nir_range_analysis.h b/src/compiler/nir/nir_range_analysis.h
+index ed62d7a..52b9492 100644
+--- a/src/compiler/nir/nir_range_analysis.h
++++ b/src/compiler/nir/nir_range_analysis.h
+@@ -39,6 +39,7 @@ typedef struct {
+ 
+ nir_fp_analysis_state nir_create_fp_analysis_state(nir_function_impl *impl);
+ void nir_invalidate_fp_analysis_state(nir_fp_analysis_state *state);
++void nir_invalidate_fp_analysis_def(nir_fp_analysis_state *state, nir_def *def);
+ void nir_free_fp_analysis_state(nir_fp_analysis_state *state);
+ 
+ enum fp_class_bit {
+diff --git a/src/compiler/nir/nir_search.c b/src/compiler/nir/nir_search.c
+index 777c9c8..337c817 100644
+--- a/src/compiler/nir/nir_search.c
++++ b/src/compiler/nir/nir_search.c
+@@ -727,6 +727,12 @@ nir_replace_instr(nir_builder *build, nir_alu_instr *instr,
+                                      instr->def.bit_size,
+                                      &state, &instr->instr);
+ 
++   /* Invalidate cached fp_class entries for the replaced def and its cached
++    * transitive dependents before rewriting uses onto val (which may be a
++    * shared existing def whose unrelated users remain valid).
++    */
++   nir_invalidate_fp_analysis_def(search_state->range_ht, &instr->def);
++
+    /* Note that NIR builder will elide the MOV if it's a no-op, which may
+     * allow more work to be done in a single pass through algebraic.
+     */
+@@ -829,7 +835,7 @@ nir_algebraic_instr(nir_builder *build, nir_instr *instr,
+           nir_replace_instr(build, alu, state, states, table,
+                             &table->values[xform->search].expression,
+                             &table->values[xform->replace].value, worklist, dead_instrs)) {
+-         nir_invalidate_fp_analysis_state(state->range_ht);
++         nir_invalidate_fp_analysis_def(state->range_ht, NULL);
+          if (state->numlsb_ht->entries)
+             _mesa_hash_table_clear(state->numlsb_ht, NULL);
+          return true;
