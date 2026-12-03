@@ -488,6 +488,7 @@ def main():
             (out / 'appsync-service.json').write_bytes((appsync / 'report.json').read_bytes())
         absent_report = None
         music_report = None
+        ids_report = None
         if request.get('target') == 'macos27' and addon is not None:
             # macOS: the stand-in the kernel runs in place of a daemon on its deny-exec list (scripts/absent-service), at
             # /private/var/ngpu/bin/unixnu-absentd; its hash joins the owner trust with the addon's other executables.
@@ -510,6 +511,15 @@ def main():
             addon = out / 'music-addon.bin'
             candidate.replace(addon)
             (out / 'music-bridge.json').write_bytes((music / 'report.json').read_bytes())
+            # macOS: owner identityservicesd MessageProtection P-256 software fallback (/usr/lib/libunixnu_ids_compat.dylib).
+            ids = work / 'ids-compat'
+            script('ids-compat/build.py', ids, 'macos27')
+            ids_report = json.loads((ids / 'report.json').read_text())
+            candidate = work / 'ids-compat-addon.bin'
+            script('addon-add-dir.py', addon, candidate, 'lib', ids / 'lib')
+            addon = out / 'ids-compat-addon.bin'
+            candidate.replace(addon)
+            (out / 'ids-compat.json').write_bytes((ids / 'report.json').read_bytes())
             # macOS: .skipbuddy in the Data volume's user template (/Library/User Template/Non_localized, which createhomedir copies
             # into every new home). A new account's first login otherwise runs Setup Assistant's MiniBuddy (MiniLauncherPlugin sets
             # MiniBuddyLaunch unless the home holds .skipbuddy), which keeps loginwindow from starting the Dock and Finder; this
@@ -586,7 +596,7 @@ def main():
             addon = out / 'focus-pen-addon.bin'
             candidate.replace(addon)
         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
-                                  or absent_report is not None or music_report is not None
+                                  or absent_report is not None or music_report is not None or ids_report is not None
                                   or request.get('fingerprint') or request.get('focus_pen')):
             # Keep every original module intact. Append only absent hashes;
             # rebuilding from a previously integrated addon stays idempotent.
