@@ -308,6 +308,21 @@ def icon_cache_job():
     return dict(Label='org.unixnu.icon-cache.generation', RunAtLoad=True, ProgramArguments=['/bin/sh', '-c', command])
 
 
+def airplay_sw_encoder_prefs():
+    """System preferences enabling software H.264 AirPlay screen mirroring on macOS boards without Apple AVE.
+
+    AVConfBasedMirroringSenderAllowAllDevices=false makes APSHasUDPMirroringSenderSupport() return false so
+    AirPlayXPCHelper takes classic TCP APEndpointStreamScreen (FigVirtualDisplayProcessor 'avc1') instead of
+    AVConference UDP ('ftvh' / VCPRealtimeEncoder, which hardcodes Apple AVE hardware).
+    wirelessdisplay_enable_hw_acc=false directs FigVirtualDisplayProcessor to pass
+    EnableHardwareAcceleratedVideoEncoder=false to VideoToolbox so AppleH264SW encodes frames in software.
+    """
+    return {
+        'com.apple.airplay.plist': {'AVConfBasedMirroringSenderAllowAllDevices': False},
+        'com.apple.coremedia.plist': {'wirelessdisplay_enable_hw_acc': False},
+    }
+
+
 def build_fingerprint_runtime(request, addon, work, out):
     """Build the selected device service into the owner addon; no target installer."""
     if request.get('target') != 'macos27' or addon is None:
@@ -549,6 +564,18 @@ def main():
             script('addon-add-dir.py', addon, candidate, 'Library/User Template/Non_localized', template)
             addon = out / 'template-addon.bin'
             candidate.replace(addon)
+            # macOS: unpack AirPlay TCP + software-encoder defaults into /Library/Preferences before launchd/cfprefsd
+            # start (APSHasUDPMirroringSenderSupport caches its value via dispatch_once inside root AirPlayXPCHelper).
+            # Boards that later enable a hardware VideoToolbox encoder can opt out with runtime.airplay_sw_encoder=false.
+            if request.get('airplay_sw_encoder', True):
+                airplay_prefs = work / 'airplay-sw-prefs'
+                airplay_prefs.mkdir()
+                for pref_name, pref_body in airplay_sw_encoder_prefs().items():
+                    (airplay_prefs / pref_name).write_bytes(plistlib.dumps(pref_body, fmt=plistlib.FMT_XML))
+                candidate = work / 'airplay-sw-prefs-addon.bin'
+                script('addon-add-dir.py', addon, candidate, 'Library/Preferences', airplay_prefs)
+                addon = out / 'airplay-sw-prefs-addon.bin'
+                candidate.replace(addon)
         test_scripts = os.environ.get('UNIXNU_MACOS_TEST')
         if request.get('target') == 'macos27' and addon is not None:
             jobs = work / 'desktop-jobs'
