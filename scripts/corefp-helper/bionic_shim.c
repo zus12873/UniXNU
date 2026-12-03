@@ -2,11 +2,16 @@
 // Android Bionic AArch64 -> Darwin libSystem ABI translation & symbol resolver.
 
 #include "bionic_shim.h"
+#include "elf_loader.h"
 #include "x18_trampoline.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <limits.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
@@ -14,8 +19,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -239,7 +248,7 @@ void corefp_shim___stack_chk_fail(void) {
 // smaller Bionic structs and static zero-initialized PTHREAD_*_INITIALIZER).
 // ---------------------------------------------------------------------------
 
-#define COREFP_MAX_SYNC_ENTRIES 256u
+#define COREFP_MAX_SYNC_ENTRIES 1024u
 #define COREFP_MAX_PTHREAD_KEYS 128u
 
 typedef struct {
@@ -872,6 +881,18 @@ time_t corefp_shim_time(time_t *tloc) {
     return r;
 }
 
+time_t corefp_shim_mktime(struct tm *tm_val) {
+    if (!tm_val) {
+        set_bionic_linux_errno(EINVAL);
+        return (time_t)-1;
+    }
+    time_t r = mktime(tm_val);
+    if (r == (time_t)-1) {
+        sync_bionic_errno_from_darwin();
+    }
+    return r;
+}
+
 int corefp_shim_nanosleep(const struct timespec *req, struct timespec *rem) {
     int rc = nanosleep(req, rem);
     if (rc != 0) sync_bionic_errno_from_darwin();
@@ -882,6 +903,10 @@ int corefp_shim_usleep(useconds_t usec) {
     int rc = usleep(usec);
     if (rc != 0) sync_bionic_errno_from_darwin();
     return rc;
+}
+
+unsigned int corefp_shim_sleep(unsigned int seconds) {
+    return sleep(seconds);
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,6 +1090,12 @@ ssize_t corefp_shim_read(int fd, void *buf, size_t count) {
     return n;
 }
 
+ssize_t corefp_shim_pread(int fd, void *buf, size_t count, off_t offset) {
+    ssize_t n = pread(fd, buf, count, offset);
+    if (n < 0) sync_bionic_errno_from_darwin();
+    return n;
+}
+
 ssize_t corefp_shim_write(int fd, const void *buf, size_t count) {
     ssize_t n = write(fd, buf, count);
     if (n < 0) sync_bionic_errno_from_darwin();
@@ -1137,6 +1168,254 @@ int corefp_shim_access(const char *path, int mode) {
     return rc;
 }
 
+int corefp_shim_chmod(const char *path, mode_t mode) {
+    char translated[PATH_MAX];
+    if (corefp_bionic_translate_path(path, translated, sizeof(translated)) != 0) {
+        set_bionic_linux_errno(EACCES);
+        return -1;
+    }
+    int rc = chmod(translated, mode);
+    if (rc != 0) sync_bionic_errno_from_darwin();
+    return rc;
+}
+
+mode_t corefp_shim_umask(mode_t mask) {
+    return umask(mask);
+}
+
+int corefp_shim_flock(int fd, int operation) {
+    int rc = flock(fd, operation);
+    if (rc != 0) sync_bionic_errno_from_darwin();
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// Linux AArch64 socket() and network ioctl() translation (SIOCGIFCONF /
+// SIOCGIFFLAGS / SIOCGIFHWADDR used by Android CoreFP hardware fingerprinting).
+// ---------------------------------------------------------------------------
+
+typedef struct corefp_linux_sockaddr {
+    uint16_t l_family;
+    uint8_t l_data[14];
+} corefp_linux_sockaddr_t;
+
+typedef struct corefp_linux_ifreq {
+    char l_name[16];
+    union {
+        corefp_linux_sockaddr_t l_addr;
+        corefp_linux_sockaddr_t l_hwaddr;
+        int16_t l_flags;
+        uint8_t raw[24];
+    } u;
+} corefp_linux_ifreq_t;
+
+typedef struct corefp_linux_ifconf {
+    int32_t l_len;
+    int32_t _pad;
+    void *l_buf;
+} corefp_linux_ifconf_t;
+
+_Static_assert(sizeof(corefp_linux_sockaddr_t) == 16, "Linux sockaddr must be 16 bytes");
+_Static_assert(sizeof(corefp_linux_ifreq_t) == 40, "Linux AArch64 ifreq must be 40 bytes");
+_Static_assert(sizeof(corefp_linux_ifconf_t) == 16, "Linux AArch64 ifconf must be 16 bytes");
+
+static void query_primary_mac_and_ipv4(uint8_t out_mac[6], uint8_t out_ipv4[4]) {
+    // Deterministic fallback LAA MAC and loopback IPv4 if no active en0 interface is found.
+    static const uint8_t kFallbackMac[6] = {0x02, 0x55, 0x4e, 0x58, 0x00, 0x01};
+    static const uint8_t kFallbackIp[4] = {10, 0, 0, 2};
+    memcpy(out_mac, kFallbackMac, 6);
+    memcpy(out_ipv4, kFallbackIp, 4);
+
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) != 0 || !ifas) {
+        return;
+    }
+    bool have_mac = false;
+    bool have_ip = false;
+    for (struct ifaddrs *ifa = ifas; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr) continue;
+        bool is_en0 = (strcmp(ifa->ifa_name, "en0") == 0);
+        if (ifa->ifa_addr->sa_family == AF_LINK && (!have_mac || is_en0)) {
+            const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)(const void *)ifa->ifa_addr;
+            if (sdl->sdl_alen == 6) {
+                const uint8_t *ll = (const uint8_t *)LLADDR(sdl);
+                bool non_zero = false;
+                for (int k = 0; k < 6; ++k) {
+                    if (ll[k] != 0) non_zero = true;
+                }
+                if (non_zero) {
+                    memcpy(out_mac, ll, 6);
+                    have_mac = true;
+                }
+            }
+        } else if (ifa->ifa_addr->sa_family == AF_INET && (!have_ip || is_en0)) {
+            if ((ifa->ifa_flags & IFF_LOOPBACK) == 0) {
+                const struct sockaddr_in *sin = (const struct sockaddr_in *)(const void *)ifa->ifa_addr;
+                memcpy(out_ipv4, &sin->sin_addr.s_addr, 4);
+                have_ip = true;
+            }
+        }
+    }
+    freeifaddrs(ifas);
+}
+
+int corefp_shim_socket(int linux_domain, int linux_type, int protocol) {
+    int d_domain = linux_domain;
+    if (linux_domain == 10) {
+        d_domain = AF_INET6;
+    } else if (linux_domain == 16) {
+        // AF_NETLINK has no Darwin equivalent.
+        set_bionic_linux_errno(97); // Linux EAFNOSUPPORT
+        return -1;
+    }
+    bool nonblock = (linux_type & 0x000800) != 0;
+    bool cloexec = (linux_type & 0x080000) != 0;
+    int d_type = linux_type & 0xff;
+    int fd = socket(d_domain, d_type, protocol);
+    if (fd < 0) {
+        sync_bionic_errno_from_darwin();
+        return -1;
+    }
+    if (cloexec) {
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    if (nonblock) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    return fd;
+}
+
+int corefp_shim_ioctl(int fd, unsigned long linux_req, void *arg) {
+    (void)fd;
+    if (!arg) {
+        set_bionic_linux_errno(EFAULT);
+        return -1;
+    }
+    switch (linux_req) {
+        case 0x8912UL: { // Linux SIOCGIFCONF
+            corefp_linux_ifconf_t ifc;
+            memcpy(&ifc, arg, sizeof(ifc));
+            if (ifc.l_buf == NULL) {
+                ifc.l_len = (int32_t)sizeof(corefp_linux_ifreq_t);
+                memcpy(arg, &ifc, sizeof(ifc));
+                return 0;
+            }
+            if (ifc.l_len < (int32_t)sizeof(corefp_linux_ifreq_t)) {
+                ifc.l_len = 0;
+                memcpy(arg, &ifc, sizeof(ifc));
+                return 0;
+            }
+            uint8_t mac[6], ipv4[4];
+            query_primary_mac_and_ipv4(mac, ipv4);
+            corefp_linux_ifreq_t req;
+            memset(&req, 0, sizeof(req));
+            strlcpy(req.l_name, "wlan0", sizeof(req.l_name));
+            req.u.l_addr.l_family = 2; // Linux AF_INET
+            memcpy(req.u.l_addr.l_data + 2, ipv4, 4);
+            memcpy(ifc.l_buf, &req, sizeof(req));
+            ifc.l_len = (int32_t)sizeof(corefp_linux_ifreq_t);
+            memcpy(arg, &ifc, sizeof(ifc));
+            return 0;
+        }
+        case 0x8913UL: { // Linux SIOCGIFFLAGS
+            corefp_linux_ifreq_t req;
+            memcpy(&req, arg, sizeof(req));
+            // Linux IFF_UP(0x1) | IFF_BROADCAST(0x2) | IFF_RUNNING(0x40) | IFF_MULTICAST(0x1000)
+            req.u.l_flags = (int16_t)0x1043;
+            memcpy(arg, &req, sizeof(req));
+            return 0;
+        }
+        case 0x8927UL: { // Linux SIOCGIFHWADDR
+            uint8_t mac[6], ipv4[4];
+            query_primary_mac_and_ipv4(mac, ipv4);
+            corefp_linux_ifreq_t req;
+            memcpy(&req, arg, sizeof(req));
+            memset(&req.u.l_hwaddr, 0, sizeof(req.u.l_hwaddr));
+            req.u.l_hwaddr.l_family = 1; // Linux ARPHRD_ETHER
+            memcpy(req.u.l_hwaddr.l_data, mac, 6);
+            memcpy(arg, &req, sizeof(req));
+            return 0;
+        }
+        case 0x541BUL: { // Linux FIONREAD
+            int avail = 0;
+            if (ioctl(fd, FIONREAD, &avail) != 0) {
+                sync_bionic_errno_from_darwin();
+                return -1;
+            }
+            memcpy(arg, &avail, sizeof(avail));
+            return 0;
+        }
+        default:
+            set_bionic_linux_errno(ENOTTY);
+            return -1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bionic stdio (__sF sentinel array + fopen/fclose/fflush/fputc/fwrite).
+// ---------------------------------------------------------------------------
+
+// Bionic LP64 sizeof(struct __sFILE) == 152 bytes; __sF[0..2] = stdin/stdout/stderr.
+#define COREFP_BIONIC_FILE_SIZE 152u
+static uint8_t g_bionic_sF[3u * COREFP_BIONIC_FILE_SIZE];
+
+static FILE *translate_bionic_file(void *guest_fp) {
+    if (!guest_fp) return NULL;
+    uintptr_t p = (uintptr_t)guest_fp;
+    uintptr_t base = (uintptr_t)g_bionic_sF;
+    if (p == base) return stdin;
+    if (p == base + COREFP_BIONIC_FILE_SIZE) return stdout;
+    if (p == base + 2u * COREFP_BIONIC_FILE_SIZE) return stderr;
+    return (FILE *)guest_fp;
+}
+
+FILE *corefp_shim_fopen(const char *path, const char *mode) {
+    if (!path || !mode) {
+        set_bionic_linux_errno(EFAULT);
+        return NULL;
+    }
+    char translated[PATH_MAX];
+    if (corefp_bionic_translate_path(path, translated, sizeof(translated)) != 0) {
+        set_bionic_linux_errno(EACCES);
+        return NULL;
+    }
+    if ((strchr(mode, 'w') || strchr(mode, 'a')) && strcmp(translated, path) != 0) {
+        ensure_parent_dirs(translated);
+    }
+    FILE *fp = fopen(translated, mode);
+    if (!fp) sync_bionic_errno_from_darwin();
+    return fp;
+}
+
+int corefp_shim_fclose(void *guest_fp) {
+    FILE *fp = translate_bionic_file(guest_fp);
+    if (!fp) return EOF;
+    if (fp == stdin || fp == stdout || fp == stderr) return 0;
+    int rc = fclose(fp);
+    if (rc != 0) sync_bionic_errno_from_darwin();
+    return rc;
+}
+
+int corefp_shim_fflush(void *guest_fp) {
+    FILE *fp = guest_fp ? translate_bionic_file(guest_fp) : NULL;
+    int rc = fflush(fp);
+    if (rc != 0) sync_bionic_errno_from_darwin();
+    return rc;
+}
+
+int corefp_shim_fputc(int c, void *guest_fp) {
+    FILE *fp = translate_bionic_file(guest_fp);
+    if (!fp) return EOF;
+    return fputc(c, fp);
+}
+
+size_t corefp_shim_fwrite(const void *ptr, size_t size, size_t nmemb, void *guest_fp) {
+    FILE *fp = translate_bionic_file(guest_fp);
+    if (!fp) return 0;
+    return fwrite(ptr, size, nmemb, fp);
+}
+
 // ---------------------------------------------------------------------------
 // Memory mapping & heap shims.
 // ---------------------------------------------------------------------------
@@ -1201,6 +1480,7 @@ void *corefp_shim_memmove(void *dst, const void *src, size_t n) { return memmove
 void *corefp_shim_memset(void *dst, int c, size_t n) { return memset(dst, c, n); }
 int corefp_shim_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 void *corefp_shim_memchr(const void *s, int c, size_t n) { return memchr(s, c, n); }
+void *corefp_shim_memmem(const void *h, size_t hlen, const void *n, size_t nlen) { return memmem(h, hlen, n, nlen); }
 size_t corefp_shim_strlen(const char *s) { return strlen(s); }
 size_t corefp_shim_strnlen(const char *s, size_t maxlen) { return strnlen(s, maxlen); }
 int corefp_shim_strcmp(const char *a, const char *b) { return strcmp(a, b); }
@@ -1208,10 +1488,21 @@ int corefp_shim_strncmp(const char *a, const char *b, size_t n) { return strncmp
 char *corefp_shim_strcpy(char *dst, const char *src) { return strcpy(dst, src); }
 char *corefp_shim_strncpy(char *dst, const char *src, size_t n) { return strncpy(dst, src, n); }
 size_t corefp_shim_strlcpy(char *dst, const char *src, size_t n) { return strlcpy(dst, src, n); }
+char *corefp_shim_strcat(char *dst, const char *src) { return strcat(dst, src); }
+char *corefp_shim_strncat(char *dst, const char *src, size_t n) { return strncat(dst, src, n); }
 char *corefp_shim_strchr(const char *s, int c) { return strchr(s, c); }
 char *corefp_shim_strrchr(const char *s, int c) { return strrchr(s, c); }
 char *corefp_shim_strstr(const char *h, const char *n) { return strstr(h, n); }
 char *corefp_shim_strdup(const char *s) { return strdup(s); }
+int corefp_shim_strcoll(const char *a, const char *b) { return strcoll(a, b); }
+size_t corefp_shim_strcspn(const char *s, const char *reject) { return strcspn(s, reject); }
+size_t corefp_shim_strspn(const char *s, const char *accept) { return strspn(s, accept); }
+char *corefp_shim_strpbrk(const char *s, const char *accept) { return strpbrk(s, accept); }
+char *corefp_shim_strtok(char *s, const char *delim) { return strtok(s, delim); }
+size_t corefp_shim_strxfrm(char *dst, const char *src, size_t n) { return strxfrm(dst, src, n); }
+char *corefp_shim_strerror(int errnum) { return strerror(errnum); }
+int corefp_shim_atoi(const char *s) { return s ? atoi(s) : 0; }
+long long corefp_shim_atoll(const char *s) { return s ? atoll(s) : 0LL; }
 
 void *corefp_shim___memcpy_chk(void *dst, const void *src, size_t n, size_t dstlen) {
     if (n > dstlen) corefp_shim___stack_chk_fail();
@@ -1226,6 +1517,11 @@ void *corefp_shim___memmove_chk(void *dst, const void *src, size_t n, size_t dst
 void *corefp_shim___memset_chk(void *dst, int c, size_t n, size_t dstlen) {
     if (n > dstlen) corefp_shim___stack_chk_fail();
     return memset(dst, c, n);
+}
+
+void *corefp_shim___memchr_chk(const void *s, int c, size_t n, size_t slen) {
+    if (n > slen) corefp_shim___stack_chk_fail();
+    return memchr(s, c, n);
 }
 
 size_t corefp_shim___strlen_chk(const char *s, size_t slen) {
@@ -1513,6 +1809,126 @@ int corefp_shim___vsnprintf_chk(char *dst,
     return corefp_shim_vsnprintf(dst, maxlen, fmt, ap);
 }
 
+int corefp_shim___vsprintf_chk(char *dst,
+                               int flag,
+                               size_t slen,
+                               const char *fmt,
+                               const corefp_linux_va_list_t *ap) {
+    (void)flag;
+    if (!dst || !ap) return -1;
+    int n = corefp_shim_vsnprintf(dst, slen, fmt, ap);
+    if (n >= 0 && (size_t)n >= slen) corefp_shim___stack_chk_fail();
+    return n;
+}
+
+int corefp_shim_vasprintf(char **strp, const char *fmt, const corefp_linux_va_list_t *ap) {
+    if (!strp || !fmt || !ap) return -1;
+    *strp = NULL;
+    int needed = corefp_shim_vsnprintf(NULL, 0, fmt, ap);
+    if (needed < 0) return -1;
+    char *buf = (char *)malloc((size_t)needed + 1u);
+    if (!buf) {
+        set_bionic_linux_errno(ENOMEM);
+        return -1;
+    }
+    int n = corefp_shim_vsnprintf(buf, (size_t)needed + 1u, fmt, ap);
+    if (n < 0) {
+        free(buf);
+        return -1;
+    }
+    *strp = buf;
+    return n;
+}
+
+int corefp_shim_vfprintf(void *guest_fp, const char *fmt, const corefp_linux_va_list_t *ap) {
+    FILE *fp = translate_bionic_file(guest_fp);
+    if (!fp || !fmt || !ap) return -1;
+    char stack_buf[512];
+    int n = corefp_shim_vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+    if (n < 0) return -1;
+    if ((size_t)n < sizeof(stack_buf)) {
+        size_t w = fwrite(stack_buf, 1, (size_t)n, fp);
+        return (w == (size_t)n) ? n : -1;
+    }
+    char *heap_buf = (char *)malloc((size_t)n + 1u);
+    if (!heap_buf) return -1;
+    int n2 = corefp_shim_vsnprintf(heap_buf, (size_t)n + 1u, fmt, ap);
+    int res = -1;
+    if (n2 >= 0) {
+        size_t w = fwrite(heap_buf, 1, (size_t)n2, fp);
+        res = (w == (size_t)n2) ? n2 : -1;
+    }
+    free(heap_buf);
+    return res;
+}
+
+int corefp_shim_fprintf_va(const corefp_aapcs64_va_frame_t *frame) {
+    FILE *fp = translate_bionic_file((void *)(uintptr_t)frame->x[0]);
+    const char *fmt = (const char *)(uintptr_t)frame->x[1];
+    if (!fp || !fmt) return -1;
+    aapcs64_va_cursor_t cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.from_frame = true;
+    cur.frame = frame;
+    cur.gr_idx = 2;
+    cur.vr_idx = 0;
+    cur.stack_ptr = frame->stack_args;
+    char stack_buf[512];
+    int n = format_aapcs64(stack_buf, sizeof(stack_buf), fmt, &cur);
+    if (n < 0) return -1;
+    if ((size_t)n < sizeof(stack_buf)) {
+        size_t w = fwrite(stack_buf, 1, (size_t)n, fp);
+        return (w == (size_t)n) ? n : -1;
+    }
+    // Re-format into a heap buffer with a fresh cursor.
+    memset(&cur, 0, sizeof(cur));
+    cur.from_frame = true;
+    cur.frame = frame;
+    cur.gr_idx = 2;
+    cur.vr_idx = 0;
+    cur.stack_ptr = frame->stack_args;
+    char *heap_buf = (char *)malloc((size_t)n + 1u);
+    if (!heap_buf) return -1;
+    int n2 = format_aapcs64(heap_buf, (size_t)n + 1u, fmt, &cur);
+    int res = -1;
+    if (n2 >= 0) {
+        size_t w = fwrite(heap_buf, 1, (size_t)n2, fp);
+        res = (w == (size_t)n2) ? n2 : -1;
+    }
+    free(heap_buf);
+    return res;
+}
+
+void corefp_shim_android_set_abort_message(const char *msg) {
+    if (msg) {
+        fprintf(stderr, "unixnu-corefp-helper: guest abort: %s\n", msg);
+    }
+}
+
+void corefp_shim_openlog(const char *ident, int option, int facility) {
+    (void)ident;
+    (void)option;
+    (void)facility;
+}
+
+void corefp_shim_syslog_va(const corefp_aapcs64_va_frame_t *frame) {
+    int prio = (int)frame->x[0];
+    const char *fmt = (const char *)(uintptr_t)frame->x[1];
+    if (!fmt) return;
+    char buf[512];
+    aapcs64_va_cursor_t cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.from_frame = true;
+    cur.frame = frame;
+    cur.gr_idx = 2;
+    cur.vr_idx = 0;
+    cur.stack_ptr = frame->stack_args;
+    (void)format_aapcs64(buf, sizeof(buf), fmt, &cur);
+    fprintf(stderr, "[corefp/syslog:%d] %s\n", prio, buf);
+}
+
+void corefp_shim_closelog(void) {}
+
 int corefp_shim___android_log_write(int prio, const char *tag, const char *msg) {
     (void)prio;
     return fprintf(stderr, "[corefp/%s] %s\n", tag ? tag : "?", msg ? msg : "");
@@ -1552,6 +1968,304 @@ int corefp_shim_dl_iterate_phdr(int (*callback)(void *, size_t, void *), void *d
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Guest ELF module registry & Android dlopen/dlsym/dlclose/dlerror shims.
+// ---------------------------------------------------------------------------
+
+#define COREFP_MAX_ELF_MODULES 32u
+
+typedef struct {
+    bool in_use;
+    bool owned_by_registry;
+    char path[PATH_MAX];
+    char basename[256];
+    corefp_elf_module_t *mod;
+} elf_mod_slot_t;
+
+static pthread_mutex_t g_mod_lock = PTHREAD_MUTEX_INITIALIZER;
+static elf_mod_slot_t g_elf_modules[COREFP_MAX_ELF_MODULES];
+static char g_lib_dir[PATH_MAX] = "";
+static int g_synthetic_libc_handle = 0x4c494243;
+static _Thread_local char g_dlerror_buf[256];
+static _Thread_local bool g_dlerror_pending = false;
+
+static const char *path_basename_c(const char *p) {
+    if (!p) return "";
+    const char *slash = strrchr(p, '/');
+    return slash ? (slash + 1) : p;
+}
+
+static void set_dlerror(const char *msg) {
+    if (!msg) {
+        g_dlerror_pending = false;
+        g_dlerror_buf[0] = '\0';
+        return;
+    }
+    strlcpy(g_dlerror_buf, msg, sizeof(g_dlerror_buf));
+    g_dlerror_pending = true;
+}
+
+int corefp_bionic_set_lib_dir(const char *dir_path) {
+    if (!dir_path || dir_path[0] == '\0' || strlen(dir_path) >= sizeof(g_lib_dir)) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_mod_lock);
+    strlcpy(g_lib_dir, dir_path, sizeof(g_lib_dir));
+    size_t len = strlen(g_lib_dir);
+    while (len > 1 && g_lib_dir[len - 1] == '/') {
+        g_lib_dir[--len] = '\0';
+    }
+    pthread_mutex_unlock(&g_mod_lock);
+    return 0;
+}
+
+const char *corefp_bionic_get_lib_dir(void) {
+    return g_lib_dir;
+}
+
+int corefp_bionic_register_module(const char *path, corefp_elf_module_t *mod, bool owned_by_registry) {
+    if (!path || !mod) return -1;
+    pthread_mutex_lock(&g_mod_lock);
+    int free_idx = -1;
+    for (int i = 0; i < (int)COREFP_MAX_ELF_MODULES; ++i) {
+        if (g_elf_modules[i].in_use && g_elf_modules[i].mod == mod) {
+            pthread_mutex_unlock(&g_mod_lock);
+            return 0;
+        }
+        if (!g_elf_modules[i].in_use && free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx < 0) {
+        pthread_mutex_unlock(&g_mod_lock);
+        return -1;
+    }
+    g_elf_modules[free_idx].in_use = true;
+    g_elf_modules[free_idx].owned_by_registry = owned_by_registry;
+    strlcpy(g_elf_modules[free_idx].path, path, sizeof(g_elf_modules[free_idx].path));
+    strlcpy(g_elf_modules[free_idx].basename, path_basename_c(path), sizeof(g_elf_modules[free_idx].basename));
+    g_elf_modules[free_idx].mod = mod;
+    pthread_mutex_unlock(&g_mod_lock);
+    return 0;
+}
+
+void corefp_bionic_unregister_module(corefp_elf_module_t *mod) {
+    if (!mod) return;
+    pthread_mutex_lock(&g_mod_lock);
+    for (int i = 0; i < (int)COREFP_MAX_ELF_MODULES; ++i) {
+        if (g_elf_modules[i].in_use && g_elf_modules[i].mod == mod) {
+            memset(&g_elf_modules[i], 0, sizeof(g_elf_modules[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mod_lock);
+}
+
+void corefp_bionic_unload_dlopen_modules(void) {
+    corefp_elf_module_t *to_unload[COREFP_MAX_ELF_MODULES];
+    size_t n = 0;
+    pthread_mutex_lock(&g_mod_lock);
+    for (int i = (int)COREFP_MAX_ELF_MODULES - 1; i >= 0; --i) {
+        if (g_elf_modules[i].in_use && g_elf_modules[i].owned_by_registry) {
+            to_unload[n++] = g_elf_modules[i].mod;
+            memset(&g_elf_modules[i], 0, sizeof(g_elf_modules[i]));
+        }
+    }
+    pthread_mutex_unlock(&g_mod_lock);
+    for (size_t i = 0; i < n; ++i) {
+        corefp_elf_unload(to_unload[i]);
+    }
+}
+
+static corefp_elf_module_t *find_registered_module_by_name(const char *filename) {
+    if (!filename || filename[0] == '\0') return NULL;
+    const char *base = path_basename_c(filename);
+    corefp_elf_module_t *found = NULL;
+    pthread_mutex_lock(&g_mod_lock);
+    for (int i = 0; i < (int)COREFP_MAX_ELF_MODULES; ++i) {
+        if (!g_elf_modules[i].in_use) continue;
+        if (strcmp(g_elf_modules[i].path, filename) == 0 ||
+            strcmp(g_elf_modules[i].basename, base) == 0) {
+            found = g_elf_modules[i].mod;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mod_lock);
+    return found;
+}
+
+static bool is_registered_module_ptr(void *handle) {
+    if (!handle) return false;
+    bool found = false;
+    pthread_mutex_lock(&g_mod_lock);
+    for (int i = 0; i < (int)COREFP_MAX_ELF_MODULES; ++i) {
+        if (g_elf_modules[i].in_use && g_elf_modules[i].mod == handle) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mod_lock);
+    return found;
+}
+
+static void *lookup_in_registered_modules(const char *symbol) {
+    corefp_elf_module_t *mods[COREFP_MAX_ELF_MODULES];
+    size_t n = 0;
+    pthread_mutex_lock(&g_mod_lock);
+    for (int i = 0; i < (int)COREFP_MAX_ELF_MODULES; ++i) {
+        if (g_elf_modules[i].in_use && g_elf_modules[i].mod) {
+            mods[n++] = g_elf_modules[i].mod;
+        }
+    }
+    pthread_mutex_unlock(&g_mod_lock);
+    for (size_t i = 0; i < n; ++i) {
+        void *sym = corefp_elf_lookup_symbol(mods[i], symbol);
+        if (sym) return sym;
+    }
+    return NULL;
+}
+
+static bool is_system_bionic_soname(const char *base) {
+    return strcmp(base, "libc.so") == 0 || strcmp(base, "libdl.so") == 0 ||
+           strcmp(base, "libm.so") == 0 || strcmp(base, "liblog.so") == 0 ||
+           strcmp(base, "libz.so") == 0 || strcmp(base, "libstdc++.so") == 0 ||
+           strcmp(base, "libc++.so") == 0 || strcmp(base, "libandroid.so") == 0;
+}
+
+void *corefp_shim_dlopen(const char *filename, int flags) {
+    (void)flags;
+    set_dlerror(NULL);
+    if (!filename || filename[0] == '\0') {
+        return &g_synthetic_libc_handle;
+    }
+    const char *base = path_basename_c(filename);
+    if (is_system_bionic_soname(base)) {
+        return &g_synthetic_libc_handle;
+    }
+    corefp_elf_module_t *existing = find_registered_module_by_name(filename);
+    if (existing) {
+        return existing;
+    }
+
+    char candidate[PATH_MAX];
+    bool have_candidate = false;
+    struct stat st;
+    if (filename[0] == '/' && stat(filename, &st) == 0 && S_ISREG(st.st_mode)) {
+        strlcpy(candidate, filename, sizeof(candidate));
+        have_candidate = true;
+    } else {
+        char dir_copy[PATH_MAX];
+        pthread_mutex_lock(&g_mod_lock);
+        strlcpy(dir_copy, g_lib_dir, sizeof(dir_copy));
+        pthread_mutex_unlock(&g_mod_lock);
+        if (dir_copy[0] != '\0') {
+            int n = snprintf(candidate, sizeof(candidate), "%s/%s", dir_copy, base);
+            if (n > 0 && (size_t)n < sizeof(candidate) && stat(candidate, &st) == 0 && S_ISREG(st.st_mode)) {
+                have_candidate = true;
+            }
+        }
+    }
+    if (!have_candidate) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "dlopen: library not found: %s", filename);
+        set_dlerror(msg);
+        return NULL;
+    }
+
+    corefp_elf_module_t *mod = NULL;
+    char err_buf[256] = {0};
+    int rc = corefp_elf_load_from_file(candidate, corefp_bionic_resolve_symbol, NULL, &mod, err_buf, sizeof(err_buf));
+    if (rc != COREFP_ELF_OK || !mod) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "dlopen(%s) failed: %s", candidate, err_buf);
+        set_dlerror(msg);
+        return NULL;
+    }
+    if (corefp_bionic_register_module(candidate, mod, true) != 0) {
+        corefp_elf_unload(mod);
+        set_dlerror("dlopen: module registry full");
+        return NULL;
+    }
+    return mod;
+}
+
+static void *resolve_bionic_only(const char *name);
+
+void *corefp_shim_dlsym(void *handle, const char *symbol) {
+    set_dlerror(NULL);
+    if (!symbol || symbol[0] == '\0') {
+        set_dlerror("dlsym: invalid symbol");
+        return NULL;
+    }
+    if (handle == NULL || handle == &g_synthetic_libc_handle || handle == (void *)(intptr_t)-1) {
+        void *from_elf = lookup_in_registered_modules(symbol);
+        if (from_elf) return from_elf;
+        void *from_shim = resolve_bionic_only(symbol);
+        if (from_shim) return from_shim;
+        set_dlerror("dlsym: symbol not found");
+        return NULL;
+    }
+    if (is_registered_module_ptr(handle)) {
+        void *sym = corefp_elf_lookup_symbol((const corefp_elf_module_t *)handle, symbol);
+        if (sym) return sym;
+    }
+    set_dlerror("dlsym: symbol not found in handle");
+    return NULL;
+}
+
+int corefp_shim_dlclose(void *handle) {
+    (void)handle;
+    // Keep dlopen'd guest ELFs resident until corefp_bionic_unload_dlopen_modules() so late calls remain safe.
+    return 0;
+}
+
+char *corefp_shim_dlerror(void) {
+    if (!g_dlerror_pending) return NULL;
+    g_dlerror_pending = false;
+    return g_dlerror_buf;
+}
+
+// ---------------------------------------------------------------------------
+// Android system properties (__system_property_get) & Linux sysinfo / syscall.
+// ---------------------------------------------------------------------------
+
+int corefp_shim___system_property_get(const char *name, char *value) {
+    if (!value) return 0;
+    value[0] = '\0';
+    if (!name || name[0] == '\0') return 0;
+
+    static const struct {
+        const char *key;
+        const char *val;
+    } kProps[] = {
+        {"ro.serialno", "UXSN0000SHENG"},
+        {"ro.boot.serialno", "UXSN0000SHENG"},
+        {"ro.product.model", "24018RPACC"},
+        {"ro.product.brand", "Xiaomi"},
+        {"ro.product.manufacturer", "Xiaomi"},
+        {"ro.product.device", "sheng"},
+        {"ro.product.name", "sheng"},
+        {"ro.hardware", "qcom"},
+        {"ro.board.platform", "kalama"},
+        {"ro.build.version.release", "14"},
+        {"ro.build.version.sdk", "34"},
+        {"ro.build.id", "UKQ1.231003.002"},
+        {"ro.build.type", "user"},
+        {"ro.build.tags", "release-keys"},
+        {"ro.build.fingerprint", "Xiaomi/sheng/sheng:14/UKQ1.231003.002/V816:user/release-keys"},
+        {"ro.debuggable", "0"},
+        {"ro.secure", "1"},
+        {"persist.sys.timezone", "UTC"},
+    };
+    for (size_t i = 0; i < sizeof(kProps) / sizeof(kProps[0]); ++i) {
+        if (strcmp(name, kProps[i].key) == 0) {
+            size_t len = strlcpy(value, kProps[i].val, 92u);
+            return (int)(len < 92u ? len : 91u);
+        }
+    }
+    return 0;
+}
+
 long corefp_shim_sysconf(int linux_name) {
     // Linux AArch64 / Bionic _SC_* values differ from Darwin!
     switch (linux_name) {
@@ -1564,6 +2278,89 @@ long corefp_shim_sysconf(int linux_name) {
             return sysconf(_SC_NPROCESSORS_ONLN);
         default:
             set_bionic_linux_errno(EINVAL);
+            return -1;
+    }
+}
+
+int corefp_shim_getpagesize(void) {
+    long ps = sysconf(_SC_PAGESIZE);
+    return ps > 0 ? (int)ps : 16384;
+}
+
+typedef struct corefp_linux_sysinfo {
+    int64_t uptime;
+    uint64_t loads[3];
+    uint64_t totalram;
+    uint64_t freeram;
+    uint64_t sharedram;
+    uint64_t bufferram;
+    uint64_t totalswap;
+    uint64_t freeswap;
+    uint16_t procs;
+    uint16_t pad;
+    uint32_t _pad2;
+    uint64_t totalhigh;
+    uint64_t freehigh;
+    uint32_t mem_unit;
+    uint32_t _pad3;
+} corefp_linux_sysinfo_t;
+
+_Static_assert(sizeof(corefp_linux_sysinfo_t) == 112, "Linux AArch64 struct sysinfo must be 112 bytes");
+
+int corefp_shim_sysinfo(corefp_linux_sysinfo_t *info) {
+    if (!info) {
+        set_bionic_linux_errno(EFAULT);
+        return -1;
+    }
+    memset(info, 0, sizeof(*info));
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        info->uptime = (int64_t)ts.tv_sec;
+    }
+    uint64_t memsize = 0;
+    size_t msz = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &msz, NULL, 0) == 0 && memsize > 0) {
+        info->totalram = memsize;
+        info->freeram = memsize / 2u;
+    } else {
+        info->totalram = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        info->freeram = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    }
+    info->procs = 64;
+    info->mem_unit = 1;
+    return 0;
+}
+
+long corefp_shim_syscall(long number,
+                         uint64_t a0,
+                         uint64_t a1,
+                         uint64_t a2,
+                         uint64_t a3,
+                         uint64_t a4,
+                         uint64_t a5) {
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    switch (number) {
+        case 113: // Linux AArch64 SYS_clock_gettime
+            return (long)corefp_shim_clock_gettime((int)a0, (struct timespec *)(uintptr_t)a1);
+        case 172: // Linux AArch64 SYS_getpid
+            return (long)getpid();
+        case 178: { // Linux AArch64 SYS_gettid
+            uint64_t tid = 0;
+            (void)pthread_threadid_np(NULL, &tid);
+            return (long)(tid & 0x7fffffffu);
+        }
+        case 278: // Linux AArch64 SYS_getrandom
+            if (!a0 && a1 > 0) {
+                set_bionic_linux_errno(EFAULT);
+                return -1;
+            }
+            if (a1 > 0) arc4random_buf((void *)(uintptr_t)a0, (size_t)a1);
+            return (long)a1;
+        default:
+            (void)a2;
+            set_bionic_linux_errno(38); // Linux ENOSYS
             return -1;
     }
 }
@@ -1617,6 +2414,14 @@ char *corefp_shim_getenv(const char *name) { return name ? getenv(name) : NULL; 
 void corefp_shim_abort(void) { abort(); }
 int corefp_shim_sched_yield(void) { return sched_yield(); }
 
+int corefp_shim___register_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void), void *dso) {
+    (void)prepare;
+    (void)parent;
+    (void)child;
+    (void)dso;
+    return 0;
+}
+
 int corefp_shim___cxa_atexit(void (*func)(void *), void *arg, void *dso_handle) {
     (void)func;
     (void)arg;
@@ -1643,6 +2448,10 @@ DECL_TRAMP(__stack_chk_fail);
 DECL_TRAMP(__android_log_write);
 DECL_TRAMP(__android_log_vprint);
 DECL_TRAMP(__android_log_print);
+DECL_TRAMP(android_set_abort_message);
+DECL_TRAMP(openlog);
+DECL_TRAMP(syslog);
+DECL_TRAMP(closelog);
 DECL_TRAMP(pthread_mutex_init);
 DECL_TRAMP(pthread_mutex_destroy);
 DECL_TRAMP(pthread_mutex_lock);
@@ -1677,8 +2486,10 @@ DECL_TRAMP(pthread_rwlock_unlock);
 DECL_TRAMP(clock_gettime);
 DECL_TRAMP(gettimeofday);
 DECL_TRAMP(time);
+DECL_TRAMP(mktime);
 DECL_TRAMP(nanosleep);
 DECL_TRAMP(usleep);
+DECL_TRAMP(sleep);
 DECL_TRAMP(stat);
 DECL_TRAMP(fstat);
 DECL_TRAMP(lstat);
@@ -1686,6 +2497,7 @@ DECL_TRAMP(fstatat);
 DECL_TRAMP(open);
 DECL_TRAMP(openat);
 DECL_TRAMP(read);
+DECL_TRAMP(pread);
 DECL_TRAMP(write);
 DECL_TRAMP(close);
 DECL_TRAMP(lseek);
@@ -1694,6 +2506,18 @@ DECL_TRAMP(unlink);
 DECL_TRAMP(mkdir);
 DECL_TRAMP(rename);
 DECL_TRAMP(access);
+DECL_TRAMP(chmod);
+DECL_TRAMP(umask);
+DECL_TRAMP(flock);
+DECL_TRAMP(socket);
+DECL_TRAMP(ioctl);
+DECL_TRAMP(fopen);
+DECL_TRAMP(fclose);
+DECL_TRAMP(fflush);
+DECL_TRAMP(fputc);
+DECL_TRAMP(fwrite);
+DECL_TRAMP(fprintf);
+DECL_TRAMP(vfprintf);
 DECL_TRAMP(mmap);
 DECL_TRAMP(munmap);
 DECL_TRAMP(mprotect);
@@ -1707,6 +2531,7 @@ DECL_TRAMP(memmove);
 DECL_TRAMP(memset);
 DECL_TRAMP(memcmp);
 DECL_TRAMP(memchr);
+DECL_TRAMP(memmem);
 DECL_TRAMP(strlen);
 DECL_TRAMP(strnlen);
 DECL_TRAMP(strcmp);
@@ -1714,20 +2539,42 @@ DECL_TRAMP(strncmp);
 DECL_TRAMP(strcpy);
 DECL_TRAMP(strncpy);
 DECL_TRAMP(strlcpy);
+DECL_TRAMP(strcat);
+DECL_TRAMP(strncat);
 DECL_TRAMP(strchr);
 DECL_TRAMP(strrchr);
 DECL_TRAMP(strstr);
 DECL_TRAMP(strdup);
+DECL_TRAMP(strcoll);
+DECL_TRAMP(strcspn);
+DECL_TRAMP(strspn);
+DECL_TRAMP(strpbrk);
+DECL_TRAMP(strtok);
+DECL_TRAMP(strxfrm);
+DECL_TRAMP(strerror);
+DECL_TRAMP(atoi);
+DECL_TRAMP(atoll);
 DECL_TRAMP(snprintf);
 DECL_TRAMP(vsnprintf);
+DECL_TRAMP(vasprintf);
 DECL_TRAMP(__memcpy_chk);
 DECL_TRAMP(__memmove_chk);
 DECL_TRAMP(__memset_chk);
+DECL_TRAMP(__memchr_chk);
 DECL_TRAMP(__strlen_chk);
 DECL_TRAMP(__vsnprintf_chk);
+DECL_TRAMP(__vsprintf_chk);
 DECL_TRAMP(__snprintf_chk);
 DECL_TRAMP(dl_iterate_phdr);
+DECL_TRAMP(dlopen);
+DECL_TRAMP(dlsym);
+DECL_TRAMP(dlclose);
+DECL_TRAMP(dlerror);
+DECL_TRAMP(__system_property_get);
 DECL_TRAMP(sysconf);
+DECL_TRAMP(getpagesize);
+DECL_TRAMP(sysinfo);
+DECL_TRAMP(syscall);
 DECL_TRAMP(getauxval);
 DECL_TRAMP(arc4random);
 DECL_TRAMP(arc4random_buf);
@@ -1740,6 +2587,7 @@ DECL_TRAMP(geteuid);
 DECL_TRAMP(getenv);
 DECL_TRAMP(abort);
 DECL_TRAMP(sched_yield);
+DECL_TRAMP(__register_atfork);
 DECL_TRAMP(__cxa_atexit);
 DECL_TRAMP(__cxa_finalize);
 DECL_TRAMP(test_observe_x18);
@@ -1753,13 +2601,12 @@ typedef struct {
 
 #define SHIM_FN(sym) { #sym, (void *)(uintptr_t)corefp_tramp_##sym }
 
-void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
-    (void)user_ctx;
-    if (!name) return NULL;
-    corefp_bionic_init();
-
+static void *resolve_bionic_only(const char *name) {
     if (strcmp(name, "__stack_chk_guard") == 0) {
         return &g_bionic_stack_chk_guard;
+    }
+    if (strcmp(name, "__sF") == 0) {
+        return g_bionic_sF;
     }
 
     static const shim_entry_t kTable[] = {
@@ -1768,6 +2615,10 @@ void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
         SHIM_FN(__android_log_write),
         SHIM_FN(__android_log_vprint),
         SHIM_FN(__android_log_print),
+        SHIM_FN(android_set_abort_message),
+        SHIM_FN(openlog),
+        SHIM_FN(syslog),
+        SHIM_FN(closelog),
         SHIM_FN(pthread_mutex_init),
         SHIM_FN(pthread_mutex_destroy),
         SHIM_FN(pthread_mutex_lock),
@@ -1802,8 +2653,10 @@ void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
         SHIM_FN(clock_gettime),
         SHIM_FN(gettimeofday),
         SHIM_FN(time),
+        SHIM_FN(mktime),
         SHIM_FN(nanosleep),
         SHIM_FN(usleep),
+        SHIM_FN(sleep),
         SHIM_FN(stat),
         SHIM_FN(fstat),
         SHIM_FN(lstat),
@@ -1811,6 +2664,7 @@ void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
         SHIM_FN(open),
         SHIM_FN(openat),
         SHIM_FN(read),
+        SHIM_FN(pread),
         SHIM_FN(write),
         SHIM_FN(close),
         SHIM_FN(lseek),
@@ -1819,6 +2673,18 @@ void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
         SHIM_FN(mkdir),
         SHIM_FN(rename),
         SHIM_FN(access),
+        SHIM_FN(chmod),
+        SHIM_FN(umask),
+        SHIM_FN(flock),
+        SHIM_FN(socket),
+        SHIM_FN(ioctl),
+        SHIM_FN(fopen),
+        SHIM_FN(fclose),
+        SHIM_FN(fflush),
+        SHIM_FN(fputc),
+        SHIM_FN(fwrite),
+        SHIM_FN(fprintf),
+        SHIM_FN(vfprintf),
         SHIM_FN(mmap),
         SHIM_FN(munmap),
         SHIM_FN(mprotect),
@@ -1832,6 +2698,7 @@ void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
         SHIM_FN(memset),
         SHIM_FN(memcmp),
         SHIM_FN(memchr),
+        SHIM_FN(memmem),
         SHIM_FN(strlen),
         SHIM_FN(strnlen),
         SHIM_FN(strcmp),
@@ -1839,20 +2706,42 @@ void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
         SHIM_FN(strcpy),
         SHIM_FN(strncpy),
         SHIM_FN(strlcpy),
+        SHIM_FN(strcat),
+        SHIM_FN(strncat),
         SHIM_FN(strchr),
         SHIM_FN(strrchr),
         SHIM_FN(strstr),
         SHIM_FN(strdup),
+        SHIM_FN(strcoll),
+        SHIM_FN(strcspn),
+        SHIM_FN(strspn),
+        SHIM_FN(strpbrk),
+        SHIM_FN(strtok),
+        SHIM_FN(strxfrm),
+        SHIM_FN(strerror),
+        SHIM_FN(atoi),
+        SHIM_FN(atoll),
         SHIM_FN(snprintf),
         SHIM_FN(vsnprintf),
+        SHIM_FN(vasprintf),
         SHIM_FN(__memcpy_chk),
         SHIM_FN(__memmove_chk),
         SHIM_FN(__memset_chk),
+        SHIM_FN(__memchr_chk),
         SHIM_FN(__strlen_chk),
         SHIM_FN(__vsnprintf_chk),
+        SHIM_FN(__vsprintf_chk),
         SHIM_FN(__snprintf_chk),
         SHIM_FN(dl_iterate_phdr),
+        SHIM_FN(dlopen),
+        SHIM_FN(dlsym),
+        SHIM_FN(dlclose),
+        SHIM_FN(dlerror),
+        SHIM_FN(__system_property_get),
         SHIM_FN(sysconf),
+        SHIM_FN(getpagesize),
+        SHIM_FN(sysinfo),
+        SHIM_FN(syscall),
         SHIM_FN(getauxval),
         SHIM_FN(arc4random),
         SHIM_FN(arc4random_buf),
@@ -1865,6 +2754,7 @@ void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
         SHIM_FN(getenv),
         SHIM_FN(abort),
         SHIM_FN(sched_yield),
+        SHIM_FN(__register_atfork),
         SHIM_FN(__cxa_atexit),
         SHIM_FN(__cxa_finalize),
         { "unixnu_test_observe_x18", (void *)(uintptr_t)corefp_tramp_test_observe_x18 },
@@ -1876,6 +2766,19 @@ void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
         }
     }
     return NULL;
+}
+
+void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx) {
+    (void)user_ctx;
+    if (!name) return NULL;
+    corefp_bionic_init();
+
+    // Check registered guest ELF modules first (e.g. libFPDIFor3P.so exports needed by libstoreapi.so).
+    void *guest = lookup_in_registered_modules(name);
+    if (guest) {
+        return guest;
+    }
+    return resolve_bionic_only(name);
 }
 
 #undef SHIM_FN

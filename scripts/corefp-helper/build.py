@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 
@@ -92,6 +93,24 @@ def main() -> None:
     if not match:
         raise SystemExit("signed corefp helper has no CDHash")
 
+    daemons_dir = out / "daemons"
+    daemons_dir.mkdir(parents=True, exist_ok=True)
+    plist_path = daemons_dir / "org.unixnu.corefp-helper.plist"
+    plist_data = {
+        "Label": "org.unixnu.corefp-helper",
+        "ProgramArguments": [
+            "/private/var/ngpu/bin/unixnu-corefp-helper",
+            "--socket",
+            "/private/var/run/unixnu-corefp-helper.sock",
+            "--adi-root",
+            "/private/var/db/unixnu-corefp",
+        ],
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "StandardErrorPath": "/private/var/log/unixnu-corefp-helper.log",
+    }
+    plist_path.write_bytes(plistlib.dumps(plist_data, fmt=plistlib.FMT_XML))
+
     report = {
         "built": True,
         "target": args.target,
@@ -100,6 +119,7 @@ def main() -> None:
         "cdhash": match[1],
         "files": {
             "bin/unixnu-corefp-helper": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "daemons/org.unixnu.corefp-helper.plist": hashlib.sha256(plist_path.read_bytes()).hexdigest(),
         },
     }
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

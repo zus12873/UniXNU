@@ -71,8 +71,21 @@ const char *corefp_bionic_get_adi_root(void);
 // Returns 0 on success, -1 if rejected or out of buffer space.
 int corefp_bionic_translate_path(const char *guest_path, char *out_path, size_t out_size);
 
+// Forward declaration for guest ELF module registration (dlopen/dlsym/sibling resolution).
+typedef struct corefp_elf_module corefp_elf_module_t;
+
+// Configure directory searched when guest ELF calls dlopen("libFoo.so", ...).
+int corefp_bionic_set_lib_dir(const char *dir_path);
+const char *corefp_bionic_get_lib_dir(void);
+
+// Register/unregister a loaded guest ELF module so dlsym() and sibling ELF imports resolve to it.
+int corefp_bionic_register_module(const char *path, corefp_elf_module_t *mod, bool owned_by_registry);
+void corefp_bionic_unregister_module(corefp_elf_module_t *mod);
+void corefp_bionic_unload_dlopen_modules(void);
+
 // ELF symbol resolver matching corefp_elf_resolver_fn.
-// Returns x18-restoring trampoline entry points for functions, or data addresses for data symbols.
+// Checks registered guest ELF modules first, then returns x18-restoring trampoline entry points
+// for Bionic libc functions or data addresses for data symbols.
 void *corefp_bionic_resolve_symbol(const char *name, void *user_ctx);
 
 // Release any remaining allocated Darwin pthread sync wrappers (called on clean shutdown/unload).

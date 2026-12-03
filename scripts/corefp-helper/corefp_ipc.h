@@ -29,6 +29,12 @@ typedef enum corefp_ipc_opcode {
     COREFP_OP_NAC_SIGN = 6,
     COREFP_OP_FPS_SPC = 7,
     COREFP_OP_FPS_CKC = 8,
+    COREFP_OP_SAP_INIT = 9,
+    COREFP_OP_SAP_EXCHANGE = 10,
+    COREFP_OP_SAP_SIGN = 11,
+    COREFP_OP_SAP_TEARDOWN = 12,
+    COREFP_OP_FPDI_VERSION = 13,
+    COREFP_OP_ADI_STATUS = 14,
 } corefp_ipc_opcode_t;
 
 typedef enum corefp_ipc_status {

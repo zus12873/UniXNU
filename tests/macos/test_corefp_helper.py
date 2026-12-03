@@ -702,6 +702,22 @@ extern long sysconf(int name);
 extern unsigned long getauxval(unsigned long type);
 extern long getrandom(void *buf, size_t len, unsigned int flags);
 extern int dl_iterate_phdr(int (*cb)(void *, size_t, void *), void *data);
+extern void *dlopen(const char *filename, int flags);
+extern void *dlsym(void *handle, const char *symbol);
+extern int dlclose(void *handle);
+extern char *dlerror(void);
+extern int __system_property_get(const char *name, char *value);
+extern int socket(int domain, int type, int protocol);
+extern int ioctl(int fd, unsigned long req, void *arg);
+extern int flock(int fd, int op);
+extern unsigned int umask(unsigned int mask);
+extern int chmod(const char *path, unsigned int mode);
+extern void *fopen(const char *path, const char *mode);
+extern int fclose(void *fp);
+extern int fprintf(void *fp, const char *fmt, ...);
+extern int sysinfo(void *info);
+extern long syscall(long num, ...);
+extern uint8_t __sF[];
 
 extern int pthread_mutex_init(void *m, const void *attr);
 extern int pthread_mutex_destroy(void *m);
@@ -1018,6 +1034,62 @@ uint32_t guest_test_bionic_shims(void) {
     void *rc_cond = (void *)0;
     if (pthread_join(tc, &rc_cond) != 0 || rc_cond != (void *)0x99) return 65;
     if (pthread_cond_destroy(g_cond_var) != 0) return 66;
+
+    // 8. Android properties, dlopen/dlsym, socket/ioctl (SIOCGIFCONF/SIOCGIFFLAGS/SIOCGIFHWADDR),
+    //    flock/umask/chmod, fopen/fprintf/fclose, sysinfo, and Linux syscall numbers.
+    char prop_val[92];
+    int prop_len = __system_property_get("ro.build.version.sdk", prop_val);
+    if (prop_len <= 0 || strcmp(prop_val, "34") != 0) return 67;
+    if (__system_property_get("ro.nonexistent.prop", prop_val) != 0) return 68;
+
+    void *h_libc = dlopen("libc.so", 1);
+    if (!h_libc) return 69;
+    if (!dlsym(h_libc, "malloc")) return 70;
+    if (dlclose(h_libc) != 0) return 71;
+    if (dlopen("/nonexistent/libNope.so", 1) != (void *)0) return 72;
+    if (!dlerror()) return 73;
+
+    int sfd = socket(2, 2, 0); // AF_INET, SOCK_DGRAM
+    if (sfd < 0) return 74;
+    uint8_t ifreq_buf[40];
+    memset(ifreq_buf, 0, sizeof(ifreq_buf));
+    struct { int32_t len; int32_t pad; void *buf; } ifc;
+    ifc.len = (int32_t)sizeof(ifreq_buf);
+    ifc.pad = 0;
+    ifc.buf = ifreq_buf;
+    if (ioctl(sfd, 0x8912UL, &ifc) != 0 || ifc.len != 40) { close(sfd); return 75; }
+    if (strcmp((const char *)ifreq_buf, "wlan0") != 0) { close(sfd); return 76; }
+    if (ioctl(sfd, 0x8913UL, ifreq_buf) != 0) { close(sfd); return 77; }
+    int16_t ifflags = 0;
+    memcpy(&ifflags, ifreq_buf + 16, 2);
+    if ((ifflags & 0x0041) != 0x0041) { close(sfd); return 78; } // IFF_UP|IFF_RUNNING
+    if (ioctl(sfd, 0x8927UL, ifreq_buf) != 0) { close(sfd); return 79; }
+    uint16_t hw_fam = 0;
+    memcpy(&hw_fam, ifreq_buf + 16, 2);
+    if (hw_fam != 1) { close(sfd); return 80; } // ARPHRD_ETHER
+    close(sfd);
+
+    unsigned int old_um = umask(0077u);
+    umask(old_um);
+    void *fp = fopen("/data/data/com.apple.android.music/files/stdio.txt", "wb");
+    if (!fp) return 81;
+    if (fprintf(fp, "corefp-%d-%s", 7, "ok") != 11) { fclose(fp); return 82; }
+    if (fclose(fp) != 0) return 83;
+    if (chmod("/data/data/com.apple.android.music/files/stdio.txt", 0600u) != 0) return 84;
+    int lfd = open("/data/data/com.apple.android.music/files/stdio.txt", 0, 0);
+    if (lfd < 0) return 85;
+    if (flock(lfd, 2) != 0 || flock(lfd, 8) != 0) { close(lfd); return 86; }
+    close(lfd);
+    (void)unlink("/data/data/com.apple.android.music/files/stdio.txt");
+
+    uint8_t si[112];
+    memset(si, 0, sizeof(si));
+    if (sysinfo(si) != 0) return 87;
+    uint32_t mem_unit = 0;
+    memcpy(&mem_unit, si + 104, 4);
+    if (mem_unit != 1) return 88;
+    if (syscall(178) <= 0) return 89; // Linux SYS_gettid
+    if (__sF[0] != 0) return 90;
 
     return 0;
 }
@@ -1400,6 +1472,10 @@ class CoreFPHelperTests(unittest.TestCase):
 
             # Verify no arm64e PAC instructions exist in the helper binary.
             subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
+            plist = out / "daemons/org.unixnu.corefp-helper.plist"
+            self.assertTrue(plist.is_file())
+            self.assertIn("daemons/org.unixnu.corefp-helper.plist", report["files"])
+            self.assertIn("org.unixnu.corefp-helper", plist.read_text(encoding="utf-8"))
 
     def test_elf_loader_x18_bionic_shims_and_malformed_asan(self) -> None:
         sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()

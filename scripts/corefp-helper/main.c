@@ -62,15 +62,30 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // Attempt initial library load if --lib was supplied; absence is non-fatal (not_configured).
+    // Attempt initial library load; absence is non-fatal (not_configured).
+    // If --lib was omitted, probe persistent Data storage first, then the read-only runtime addon.
+    const char *candidates[3] = {NULL, NULL, NULL};
+    size_t candidate_count = 0;
     if (lib_path && lib_path[0] != '\0') {
+        candidates[candidate_count++] = lib_path;
+    } else {
+        candidates[candidate_count++] = "/private/var/db/unixnu-corefp/lib/libCoreFP.so";
+        candidates[candidate_count++] = COREFP_DEFAULT_LIB_PATH;
+    }
+    bool loaded = false;
+    for (size_t i = 0; i < candidate_count; ++i) {
         char err[256] = {0};
-        uint32_t st = corefp_ipc_server_load_lib(srv, lib_path, err, sizeof(err));
-        if (st == COREFP_STATUS_NOT_CONFIGURED) {
-            fprintf(stderr, "unixnu-corefp-helper: %s absent; running in not_configured state\n", lib_path);
-        } else if (st != COREFP_STATUS_OK) {
-            fprintf(stderr, "unixnu-corefp-helper: failed to load %s: %s\n", lib_path, err);
+        uint32_t st = corefp_ipc_server_load_lib(srv, candidates[i], err, sizeof(err));
+        if (st == COREFP_STATUS_OK) {
+            loaded = true;
+            break;
         }
+        if (st != COREFP_STATUS_NOT_CONFIGURED) {
+            fprintf(stderr, "unixnu-corefp-helper: failed to load %s: %s\n", candidates[i], err);
+        }
+    }
+    if (!loaded) {
+        fprintf(stderr, "unixnu-corefp-helper: libCoreFP.so absent; running in not_configured state\n");
     }
 
     int rc = corefp_ipc_server_run(srv, socket_path, max_requests, &g_stop_requested);

@@ -186,6 +186,10 @@ COREFP_SHIM_TRAMP corefp_tramp___stack_chk_fail,      corefp_shim___stack_chk_fa
 COREFP_SHIM_TRAMP corefp_tramp___android_log_write,   corefp_shim___android_log_write
 COREFP_SHIM_TRAMP corefp_tramp___android_log_vprint,  corefp_shim___android_log_vprint
 COREFP_VA_TRAMP   corefp_tramp___android_log_print,   corefp_shim___android_log_print_va
+COREFP_SHIM_TRAMP corefp_tramp_android_set_abort_message, corefp_shim_android_set_abort_message
+COREFP_SHIM_TRAMP corefp_tramp_openlog,               corefp_shim_openlog
+COREFP_VA_TRAMP   corefp_tramp_syslog,                corefp_shim_syslog_va
+COREFP_SHIM_TRAMP corefp_tramp_closelog,              corefp_shim_closelog
 
 // Threading (pthread_*)
 COREFP_SHIM_TRAMP corefp_tramp_pthread_mutex_init,        corefp_shim_pthread_mutex_init
@@ -224,10 +228,12 @@ COREFP_SHIM_TRAMP corefp_tramp_pthread_rwlock_unlock,     corefp_shim_pthread_rw
 COREFP_SHIM_TRAMP corefp_tramp_clock_gettime,             corefp_shim_clock_gettime
 COREFP_SHIM_TRAMP corefp_tramp_gettimeofday,              corefp_shim_gettimeofday
 COREFP_SHIM_TRAMP corefp_tramp_time,                      corefp_shim_time
+COREFP_SHIM_TRAMP corefp_tramp_mktime,                    corefp_shim_mktime
 COREFP_SHIM_TRAMP corefp_tramp_nanosleep,                 corefp_shim_nanosleep
 COREFP_SHIM_TRAMP corefp_tramp_usleep,                    corefp_shim_usleep
+COREFP_SHIM_TRAMP corefp_tramp_sleep,                     corefp_shim_sleep
 
-// Filesystem & stat
+// Filesystem, stdio, sockets & stat
 COREFP_SHIM_TRAMP corefp_tramp_stat,                      corefp_shim_stat
 COREFP_SHIM_TRAMP corefp_tramp_fstat,                     corefp_shim_fstat
 COREFP_SHIM_TRAMP corefp_tramp_lstat,                     corefp_shim_lstat
@@ -235,6 +241,7 @@ COREFP_SHIM_TRAMP corefp_tramp_fstatat,                   corefp_shim_fstatat
 COREFP_SHIM_TRAMP corefp_tramp_open,                      corefp_shim_open
 COREFP_SHIM_TRAMP corefp_tramp_openat,                    corefp_shim_openat
 COREFP_SHIM_TRAMP corefp_tramp_read,                      corefp_shim_read
+COREFP_SHIM_TRAMP corefp_tramp_pread,                     corefp_shim_pread
 COREFP_SHIM_TRAMP corefp_tramp_write,                     corefp_shim_write
 COREFP_SHIM_TRAMP corefp_tramp_close,                     corefp_shim_close
 COREFP_SHIM_TRAMP corefp_tramp_lseek,                     corefp_shim_lseek
@@ -243,6 +250,18 @@ COREFP_SHIM_TRAMP corefp_tramp_unlink,                    corefp_shim_unlink
 COREFP_SHIM_TRAMP corefp_tramp_mkdir,                     corefp_shim_mkdir
 COREFP_SHIM_TRAMP corefp_tramp_rename,                    corefp_shim_rename
 COREFP_SHIM_TRAMP corefp_tramp_access,                    corefp_shim_access
+COREFP_SHIM_TRAMP corefp_tramp_chmod,                     corefp_shim_chmod
+COREFP_SHIM_TRAMP corefp_tramp_umask,                     corefp_shim_umask
+COREFP_SHIM_TRAMP corefp_tramp_flock,                     corefp_shim_flock
+COREFP_SHIM_TRAMP corefp_tramp_socket,                    corefp_shim_socket
+COREFP_SHIM_TRAMP corefp_tramp_ioctl,                     corefp_shim_ioctl
+COREFP_SHIM_TRAMP corefp_tramp_fopen,                     corefp_shim_fopen
+COREFP_SHIM_TRAMP corefp_tramp_fclose,                    corefp_shim_fclose
+COREFP_SHIM_TRAMP corefp_tramp_fflush,                    corefp_shim_fflush
+COREFP_SHIM_TRAMP corefp_tramp_fputc,                     corefp_shim_fputc
+COREFP_SHIM_TRAMP corefp_tramp_fwrite,                    corefp_shim_fwrite
+COREFP_VA_TRAMP   corefp_tramp_fprintf,                   corefp_shim_fprintf_va
+COREFP_SHIM_TRAMP corefp_tramp_vfprintf,                  corefp_shim_vfprintf
 
 // Memory mapping & heap
 COREFP_SHIM_TRAMP corefp_tramp_mmap,                      corefp_shim_mmap
@@ -260,6 +279,7 @@ COREFP_SHIM_TRAMP corefp_tramp_memmove,                   corefp_shim_memmove
 COREFP_SHIM_TRAMP corefp_tramp_memset,                    corefp_shim_memset
 COREFP_SHIM_TRAMP corefp_tramp_memcmp,                    corefp_shim_memcmp
 COREFP_SHIM_TRAMP corefp_tramp_memchr,                    corefp_shim_memchr
+COREFP_SHIM_TRAMP corefp_tramp_memmem,                    corefp_shim_memmem
 COREFP_SHIM_TRAMP corefp_tramp_strlen,                    corefp_shim_strlen
 COREFP_SHIM_TRAMP corefp_tramp_strnlen,                   corefp_shim_strnlen
 COREFP_SHIM_TRAMP corefp_tramp_strcmp,                    corefp_shim_strcmp
@@ -267,22 +287,44 @@ COREFP_SHIM_TRAMP corefp_tramp_strncmp,                   corefp_shim_strncmp
 COREFP_SHIM_TRAMP corefp_tramp_strcpy,                    corefp_shim_strcpy
 COREFP_SHIM_TRAMP corefp_tramp_strncpy,                   corefp_shim_strncpy
 COREFP_SHIM_TRAMP corefp_tramp_strlcpy,                   corefp_shim_strlcpy
+COREFP_SHIM_TRAMP corefp_tramp_strcat,                    corefp_shim_strcat
+COREFP_SHIM_TRAMP corefp_tramp_strncat,                   corefp_shim_strncat
 COREFP_SHIM_TRAMP corefp_tramp_strchr,                    corefp_shim_strchr
 COREFP_SHIM_TRAMP corefp_tramp_strrchr,                   corefp_shim_strrchr
 COREFP_SHIM_TRAMP corefp_tramp_strstr,                    corefp_shim_strstr
 COREFP_SHIM_TRAMP corefp_tramp_strdup,                    corefp_shim_strdup
+COREFP_SHIM_TRAMP corefp_tramp_strcoll,                   corefp_shim_strcoll
+COREFP_SHIM_TRAMP corefp_tramp_strcspn,                   corefp_shim_strcspn
+COREFP_SHIM_TRAMP corefp_tramp_strspn,                    corefp_shim_strspn
+COREFP_SHIM_TRAMP corefp_tramp_strpbrk,                   corefp_shim_strpbrk
+COREFP_SHIM_TRAMP corefp_tramp_strtok,                    corefp_shim_strtok
+COREFP_SHIM_TRAMP corefp_tramp_strxfrm,                   corefp_shim_strxfrm
+COREFP_SHIM_TRAMP corefp_tramp_strerror,                  corefp_shim_strerror
+COREFP_SHIM_TRAMP corefp_tramp_atoi,                      corefp_shim_atoi
+COREFP_SHIM_TRAMP corefp_tramp_atoll,                     corefp_shim_atoll
 COREFP_VA_TRAMP   corefp_tramp_snprintf,                  corefp_shim_snprintf_va
 COREFP_SHIM_TRAMP corefp_tramp_vsnprintf,                 corefp_shim_vsnprintf
+COREFP_SHIM_TRAMP corefp_tramp_vasprintf,                 corefp_shim_vasprintf
 COREFP_SHIM_TRAMP corefp_tramp___memcpy_chk,              corefp_shim___memcpy_chk
 COREFP_SHIM_TRAMP corefp_tramp___memmove_chk,             corefp_shim___memmove_chk
 COREFP_SHIM_TRAMP corefp_tramp___memset_chk,              corefp_shim___memset_chk
+COREFP_SHIM_TRAMP corefp_tramp___memchr_chk,              corefp_shim___memchr_chk
 COREFP_SHIM_TRAMP corefp_tramp___strlen_chk,              corefp_shim___strlen_chk
 COREFP_SHIM_TRAMP corefp_tramp___vsnprintf_chk,           corefp_shim___vsnprintf_chk
+COREFP_SHIM_TRAMP corefp_tramp___vsprintf_chk,            corefp_shim___vsprintf_chk
 COREFP_VA_TRAMP   corefp_tramp___snprintf_chk,            corefp_shim___snprintf_chk_va
 
 // Runtime / system / entropy / dynamic linker stubs
 COREFP_SHIM_TRAMP corefp_tramp_dl_iterate_phdr,           corefp_shim_dl_iterate_phdr
+COREFP_SHIM_TRAMP corefp_tramp_dlopen,                    corefp_shim_dlopen
+COREFP_SHIM_TRAMP corefp_tramp_dlsym,                     corefp_shim_dlsym
+COREFP_SHIM_TRAMP corefp_tramp_dlclose,                   corefp_shim_dlclose
+COREFP_SHIM_TRAMP corefp_tramp_dlerror,                   corefp_shim_dlerror
+COREFP_SHIM_TRAMP corefp_tramp___system_property_get,     corefp_shim___system_property_get
 COREFP_SHIM_TRAMP corefp_tramp_sysconf,                   corefp_shim_sysconf
+COREFP_SHIM_TRAMP corefp_tramp_getpagesize,               corefp_shim_getpagesize
+COREFP_SHIM_TRAMP corefp_tramp_sysinfo,                   corefp_shim_sysinfo
+COREFP_SHIM_TRAMP corefp_tramp_syscall,                   corefp_shim_syscall
 COREFP_SHIM_TRAMP corefp_tramp_getauxval,                 corefp_shim_getauxval
 COREFP_SHIM_TRAMP corefp_tramp_arc4random,                corefp_shim_arc4random
 COREFP_SHIM_TRAMP corefp_tramp_arc4random_buf,            corefp_shim_arc4random_buf
@@ -295,6 +337,7 @@ COREFP_SHIM_TRAMP corefp_tramp_geteuid,                   corefp_shim_geteuid
 COREFP_SHIM_TRAMP corefp_tramp_getenv,                    corefp_shim_getenv
 COREFP_SHIM_TRAMP corefp_tramp_abort,                     corefp_shim_abort
 COREFP_SHIM_TRAMP corefp_tramp_sched_yield,               corefp_shim_sched_yield
+COREFP_SHIM_TRAMP corefp_tramp___register_atfork,         corefp_shim___register_atfork
 COREFP_SHIM_TRAMP corefp_tramp___cxa_atexit,              corefp_shim___cxa_atexit
 COREFP_SHIM_TRAMP corefp_tramp___cxa_finalize,            corefp_shim___cxa_finalize
 COREFP_SHIM_TRAMP corefp_tramp_test_observe_x18,          corefp_shim_test_observe_x18

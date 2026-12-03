@@ -489,6 +489,7 @@ def main():
         absent_report = None
         music_report = None
         ids_report = None
+        corefp_report = None
         if request.get('target') == 'macos27' and addon is not None:
             # macOS: the stand-in the kernel runs in place of a daemon on its deny-exec list (scripts/absent-service), at
             # /private/var/ngpu/bin/unixnu-absentd; its hash joins the owner trust with the addon's other executables.
@@ -520,6 +521,21 @@ def main():
             addon = out / 'ids-compat-addon.bin'
             candidate.replace(addon)
             (out / 'ids-compat.json').write_bytes((ids / 'report.json').read_bytes())
+            # macOS: pure-arm64 (non-arm64e) software FairPlay helper daemon (/private/var/ngpu/bin/unixnu-corefp-helper)
+            # + LaunchDaemon. Proprietary libCoreFP.so is never bundled by default; helper runs in not_configured state
+            # until the user stages local blobs to /private/var/db/unixnu-corefp/lib/ (or sets UNIXNU_COREFP_LOCAL_DIR).
+            corefp = work / 'corefp-helper'
+            script('corefp-helper/build.py', corefp, 'macos27')
+            corefp_report = json.loads((corefp / 'report.json').read_text())
+            corefp_args = ['bin', corefp / 'bin', 'Library/LaunchDaemons', corefp / 'daemons']
+            local_corefp_dir = os.environ.get('UNIXNU_COREFP_LOCAL_DIR')
+            if local_corefp_dir and (Path(local_corefp_dir) / 'libCoreFP.so').is_file():
+                corefp_args += ['lib/corefp', Path(local_corefp_dir)]
+            candidate = work / 'corefp-helper-addon.bin'
+            script('addon-add-dir.py', addon, candidate, *corefp_args)
+            addon = out / 'corefp-helper-addon.bin'
+            candidate.replace(addon)
+            (out / 'corefp-helper.json').write_bytes((corefp / 'report.json').read_bytes())
             # macOS: .skipbuddy in the Data volume's user template (/Library/User Template/Non_localized, which createhomedir copies
             # into every new home). A new account's first login otherwise runs Setup Assistant's MiniBuddy (MiniLauncherPlugin sets
             # MiniBuddyLaunch unless the home holds .skipbuddy), which keeps loginwindow from starting the Dock and Finder; this
@@ -597,6 +613,7 @@ def main():
             candidate.replace(addon)
         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
                                   or absent_report is not None or music_report is not None or ids_report is not None
+                                  or corefp_report is not None
                                   or request.get('fingerprint') or request.get('focus_pen')):
             # Keep every original module intact. Append only absent hashes;
             # rebuilding from a previously integrated addon stays idempotent.
