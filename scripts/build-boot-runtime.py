@@ -573,8 +573,21 @@ def main():
             candidate.replace(addon)
         if request.get('fingerprint'):
             addon = build_fingerprint_runtime(request, addon, work, out)
+        if request.get('focus_pen'):
+            if request.get('target') != 'macos27' or addon is None:
+                raise ValueError('Focus Pen needs the sheng macOS owner addon')
+            pen = work / 'focus-pen'
+            run(sys.executable, Path(request['device']) / 'scripts/build-focus-pen.py', '--out', pen)
+            (out / 'focus-pen-service.json').write_bytes((pen / 'manifest.json').read_bytes())
+            candidate = work / 'focus-pen-addon.bin'
+            script('addon-add-dir.py', addon, candidate, 'bin', pen / 'bin',
+                   'Applications', pen / 'Applications', 'Library/LaunchDaemons', pen / 'Library/LaunchDaemons',
+                   'Library/LaunchAgents', pen / 'Library/LaunchAgents')
+            addon = out / 'focus-pen-addon.bin'
+            candidate.replace(addon)
         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
-                                  or absent_report is not None or music_report is not None or request.get('fingerprint')):
+                                  or absent_report is not None or music_report is not None
+                                  or request.get('fingerprint') or request.get('focus_pen')):
             # Keep every original module intact. Append only absent hashes;
             # rebuilding from a previously integrated addon stays idempotent.
             hashes = addon_hashes(addon, work / 'signed-addon', request.get('audio_system_plugins', ()),
