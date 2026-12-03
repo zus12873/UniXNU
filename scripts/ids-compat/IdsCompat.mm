@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Owner runtime compatibility dylib for Apple's signed identityservicesd on macOS
-// boards without Apple SEP hardware. Provides a software-backed Security.framework
-// P-256 fallback inside MessageProtection's SecKeyP256Private when SEP key generation
-// returns nil, enabling NGMFullDeviceIdentity, NGMFullPrekey, SigningKey, and DHKey
-// creation, serialization, signing, and ECDH key agreement.
+// boards without Apple SEP hardware. Provides software-backed fallbacks inside
+// MessageProtection when SEP key generation is unavailable:
+//   1. SecKeyP256Private -> Security.framework software P-256 (canonical Y <= (p-1)/2)
+//   2. Kyber1024ObjC / Kyber1024ObjCPrivateKey -> libcorecrypto cckem_kyber1024()
+//      passed to Apple's native -[Kyber1024ObjCPrivateKey initWithApKeyBytes:error:]
+// enabling NGMFullDeviceIdentity, NGMFullPrekey, SigningKey, DHKey, and PQ3 Tetra keys.
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -20,6 +22,7 @@
 #include <string.h>
 
 #include <atomic>
+#include <vector>
 
 namespace {
 
@@ -27,6 +30,9 @@ constexpr size_t kSwP256MagicSize = 8;
 constexpr size_t kX963PrivateKeySize = 97;  // 0x04 || X[32] || Y[32] || d[32]
 constexpr size_t kSwP256BlobSize = kSwP256MagicSize + kX963PrivateKeySize;
 constexpr uint8_t kSwP256Magic[kSwP256MagicSize] = {'U', 'X', 'S', 'W', 'P', '2', '5', '6'};
+constexpr size_t kKyber1024PrivSize = 3168;
+constexpr size_t kKyber1024PubSize = 1568;
+constexpr size_t kKyber1024ApKeySize = kKyber1024PrivSize + kKyber1024PubSize;  // 4736
 // NIST P-256 (p - 1) / 2 in big-endian: Apple's compact P-256 point representation encodes only the 32-byte X
 // coordinate and always recovers the canonical root Y <= (p - 1) / 2. Generating keys whose public point satisfies
 // Y <= (p - 1) / 2 guarantees signatures verify after SecKeyP256Public dataRepresentation -> initWithData:error:.
@@ -39,11 +45,13 @@ using GenerateFn = id (*)(id, SEL);
 using GenerateWithACFn = id (*)(id, SEL, id);
 typedef NS_RETURNS_RETAINED id (*InitWithDataFn)(__attribute__((ns_consumed)) id, SEL, NSData *, NSError **);
 typedef NS_RETURNS_RETAINED id (*InitWithSecKeyFn)(__attribute__((ns_consumed)) id, SEL, SecKeyRef);
+typedef NS_RETURNS_RETAINED id (*InitNoArgFn)(__attribute__((ns_consumed)) id, SEL);
 using GetPrivRefFn = id (*)(id, SEL, NSError **);
 using KeychainDataFn = NSData *(*)(id, SEL);
 
 Class g_privCls = Nil;
 Class g_pubCls = Nil;
+Class g_kyberPrivCls = Nil;
 Ivar g_ivarPrivateKey = nullptr;
 Ivar g_ivarPrivateKeyBlob = nullptr;
 Ivar g_ivarPublicKey = nullptr;
@@ -54,11 +62,14 @@ GenerateWithACFn g_origCompactWithAC = nullptr;
 InitWithDataFn g_origInitWithData = nullptr;
 GetPrivRefFn g_origGetPrivateKeyRef = nullptr;
 KeychainDataFn g_origKeychainData = nullptr;
+GenerateFn g_origKyberKeyGen = nullptr;
+InitNoArgFn g_origKyberPrivInit = nullptr;
 
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_forceSoftwareFallback{false};
 std::atomic<uint32_t> g_swKeysGenerated{0};
 std::atomic<uint32_t> g_swKeysImported{0};
+std::atomic<uint32_t> g_swKyberGenerated{0};
 
 os_log_t compatLog(void) {
     static os_log_t log = nullptr;
@@ -334,6 +345,158 @@ NSData *swizzled_keychainData(id self, SEL _cmd) {
     return g_origKeychainData ? g_origKeychainData(self, _cmd) : nil;
 }
 
+bool isSepUnavailable(void) {
+    if (g_forceSoftwareFallback.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    if (g_swKeysGenerated.load(std::memory_order_relaxed) > 0) {
+        return true;
+    }
+    static bool sepUnavailable = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSDictionary *attrs = @{
+            (__bridge id)kSecAttrKeyType : (__bridge id)kSecAttrKeyTypeECSECPrimeRandom,
+            (__bridge id)kSecAttrKeySizeInBits : @256,
+            (__bridge id)kSecAttrTokenID : (__bridge id)kSecAttrTokenIDSecureEnclave,
+        };
+        CFErrorRef cfErr = nullptr;
+        SecKeyRef probe = SecKeyCreateRandomKey((__bridge CFDictionaryRef)attrs, &cfErr);
+        if (probe) {
+            CFRelease(probe);
+            sepUnavailable = false;
+        } else {
+            if (cfErr) {
+                CFRelease(cfErr);
+            }
+            sepUnavailable = true;
+        }
+    });
+    return sepUnavailable;
+}
+
+struct CoreCryptoKemApi {
+    const void *(*kyber1024)(void) = nullptr;
+    size_t (*sizeofFullCtx)(const void *) = nullptr;
+    void (*fullCtxInit)(void *, const void *) = nullptr;
+    void *(*ccrng)(int *) = nullptr;
+    int (*generateKey)(void *, void *) = nullptr;
+    int (*exportPriv)(const void *, size_t *, void *) = nullptr;
+    int (*exportPub)(const void *, size_t *, void *) = nullptr;
+    bool ready = false;
+};
+
+const CoreCryptoKemApi &kemApi(void) {
+    static CoreCryptoKemApi api;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *cc = dlopen("/usr/lib/system/libcorecrypto.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (!cc) {
+            return;
+        }
+        api.kyber1024 = reinterpret_cast<const void *(*)(void)>(dlsym(cc, "cckem_kyber1024"));
+        api.sizeofFullCtx = reinterpret_cast<size_t (*)(const void *)>(dlsym(cc, "cckem_sizeof_full_ctx"));
+        api.fullCtxInit = reinterpret_cast<void (*)(void *, const void *)>(dlsym(cc, "cckem_full_ctx_init"));
+        api.ccrng = reinterpret_cast<void *(*)(int *)>(dlsym(cc, "ccrng"));
+        api.generateKey = reinterpret_cast<int (*)(void *, void *)>(dlsym(cc, "cckem_generate_key"));
+        api.exportPriv = reinterpret_cast<int (*)(const void *, size_t *, void *)>(dlsym(cc, "cckem_export_privkey"));
+        api.exportPub = reinterpret_cast<int (*)(const void *, size_t *, void *)>(dlsym(cc, "cckem_export_pubkey"));
+        api.ready = (api.kyber1024 && api.sizeofFullCtx && api.fullCtxInit && api.ccrng && api.generateKey &&
+                     api.exportPriv && api.exportPub);
+    });
+    return api;
+}
+
+void secureZero(void *ptr, size_t len) {
+    volatile auto *p = static_cast<volatile uint8_t *>(ptr);
+    for (size_t i = 0; i < len; ++i) {
+        p[i] = 0;
+    }
+}
+
+NSData *generateSoftwareKyber1024ApBytes(void) {
+    const CoreCryptoKemApi &api = kemApi();
+    if (!api.ready) {
+        os_log_error(compatLog(), "libcorecrypto cckem_kyber1024 symbols unavailable");
+        return nil;
+    }
+    const void *info = api.kyber1024();
+    if (!info) {
+        return nil;
+    }
+    int rngErr = 0;
+    void *rng = api.ccrng(&rngErr);
+    if (!rng) {
+        os_log_error(compatLog(), "libcorecrypto ccrng failed: %{public}d", rngErr);
+        return nil;
+    }
+    size_t ctxSize = api.sizeofFullCtx(info);
+    if (ctxSize == 0 || ctxSize > 65536) {
+        return nil;
+    }
+    std::vector<uint8_t> ctx(ctxSize, 0);
+    api.fullCtxInit(ctx.data(), info);
+    int rc = api.generateKey(ctx.data(), rng);
+    if (rc != 0) {
+        secureZero(ctx.data(), ctx.size());
+        os_log_error(compatLog(), "cckem_generate_key failed: %{public}d", rc);
+        return nil;
+    }
+    uint8_t blob[kKyber1024ApKeySize];
+    size_t privLen = kKyber1024PrivSize;
+    size_t pubLen = kKyber1024PubSize;
+    int rcPriv = api.exportPriv(ctx.data(), &privLen, blob);
+    int rcPub = api.exportPub(ctx.data(), &pubLen, blob + kKyber1024PrivSize);
+    secureZero(ctx.data(), ctx.size());
+    if (rcPriv != 0 || rcPub != 0 || privLen != kKyber1024PrivSize || pubLen != kKyber1024PubSize) {
+        secureZero(blob, sizeof(blob));
+        os_log_error(compatLog(), "cckem export failed: priv=%{public}d(%zu) pub=%{public}d(%zu)", rcPriv, privLen,
+                     rcPub, pubLen);
+        return nil;
+    }
+    NSData *data = [NSData dataWithBytes:blob length:sizeof(blob)];
+    secureZero(blob, sizeof(blob));
+    return data;
+}
+
+id initKyber1024WithSoftwareApBytes(__attribute__((ns_consumed)) id allocated) NS_RETURNS_RETAINED {
+    if (!allocated) {
+        return nil;
+    }
+    NSData *apBytes = generateSoftwareKyber1024ApBytes();
+    if (!apBytes) {
+        return nil;
+    }
+    SEL initApSel = @selector(initWithApKeyBytes:error:);
+    NSError *err = nil;
+    auto initFn = reinterpret_cast<InitWithDataFn>(objc_msgSend);
+    id key = initFn(allocated, initApSel, apBytes, &err);
+    if (!key) {
+        os_log_error(compatLog(), "Kyber1024ObjCPrivateKey initWithApKeyBytes failed: %{public}ld",
+                     static_cast<long>(err ? err.code : -1));
+        return nil;
+    }
+    uint32_t count = g_swKyberGenerated.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count == 1) {
+        os_log_info(compatLog(), "generated software AP Kyber1024 key fallback");
+    }
+    return key;
+}
+
+id swizzled_kyberKeyGen(id self, SEL _cmd) {
+    if (isSepUnavailable() && g_kyberPrivCls) {
+        return initKyber1024WithSoftwareApBytes([g_kyberPrivCls alloc]);
+    }
+    return g_origKyberKeyGen ? g_origKyberKeyGen(self, _cmd) : nil;
+}
+
+id swizzled_kyberPrivInit(__attribute__((ns_consumed)) id self, SEL _cmd) NS_RETURNS_RETAINED {
+    if (isSepUnavailable()) {
+        return initKyber1024WithSoftwareApBytes(self);
+    }
+    return g_origKyberPrivInit ? g_origKyberPrivInit(self, _cmd) : nil;
+}
+
 template <typename Fn>
 bool swizzleMethod(Class cls, SEL sel, Fn replacement, Fn *outOriginal) {
     Method m = class_getInstanceMethod(cls, sel);
@@ -386,6 +549,21 @@ bool installIdsCompatHooks(void) {
         ok = swizzleMethod(privCls, @selector(getPrivateKeyRefWithError:), swizzled_getPrivateKeyRef,
                            &g_origGetPrivateKeyRef) && ok;
         (void)swizzleMethod(privCls, @selector(keychainData), swizzled_keychainData, &g_origKeychainData);
+
+        Class kyberCls = objc_getClass("MessageProtection.Kyber1024ObjC");
+        Class kyberPrivCls = objc_getClass("MessageProtection.Kyber1024ObjCPrivateKey");
+        if (!kyberPrivCls) {
+            kyberPrivCls = objc_getClass("_TtC17MessageProtection23Kyber1024ObjCPrivateKey");
+        }
+        if (kyberCls && kyberPrivCls && [kyberPrivCls instancesRespondToSelector:@selector(initWithApKeyBytes:error:)]) {
+            g_kyberPrivCls = kyberPrivCls;
+            Class kyberMeta = object_getClass(kyberCls);
+            bool kOk = swizzleMethod(kyberMeta, @selector(KeyGen), swizzled_kyberKeyGen, &g_origKyberKeyGen);
+            (void)swizzleMethod(kyberPrivCls, @selector(init), swizzled_kyberPrivInit, &g_origKyberPrivInit);
+            if (kOk) {
+                os_log_info(compatLog(), "installed Kyber1024 AP software fallback");
+            }
+        }
         if (ok) {
             g_hooksInstalled.store(true, std::memory_order_release);
             os_log_info(compatLog(), "installed SecKeyP256Private software fallback");
@@ -451,6 +629,10 @@ extern "C" __attribute__((visibility("default"))) uint32_t unixnu_ids_compat_gen
 
 extern "C" __attribute__((visibility("default"))) uint32_t unixnu_ids_compat_imported_count_for_testing(void) {
     return g_swKeysImported.load(std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) uint32_t unixnu_ids_compat_kyber_count_for_testing(void) {
+    return g_swKyberGenerated.load(std::memory_order_relaxed);
 }
 
 @interface UniXNUIdsCompatBootstrap : NSObject

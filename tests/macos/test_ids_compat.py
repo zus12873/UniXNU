@@ -30,6 +30,7 @@ HARNESS_MM = r"""
 extern "C" int unixnu_ids_compat_install_for_testing(int force_software);
 extern "C" uint32_t unixnu_ids_compat_generated_count_for_testing(void);
 extern "C" uint32_t unixnu_ids_compat_imported_count_for_testing(void);
+extern "C" uint32_t unixnu_ids_compat_kyber_count_for_testing(void);
 
 static id msg0(id target, const char *selName) {
     return ((id (*)(id, SEL))objc_msgSend)(target, sel_registerName(selName));
@@ -176,7 +177,7 @@ int main(void) {
         NSData *ngmSig2 = (NSData *)msgSignForType(ngmRestored, "sign:forType:error:", payload, 0, &err);
         assert(ngmSig2 != nil && ngmSig2.length > 0 && err == nil);
 
-        // 6b. Key rolling ticket (exercises NGMFullPrekey + compactPrivateKeyWithAccessControl: + DHKey + Kyber1024)
+        // 6b. Key rolling ticket (exercises NGMFullPrekey + compactPrivateKeyWithAccessControl: + DHKey + software Kyber1024)
         err = nil;
         id ticket = msg1Err(ngmRestored, "keyRollingTicketWithError:", &err);
         assert(ticket != nil && err == nil);
@@ -184,6 +185,24 @@ int main(void) {
         BOOL rolled = ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(
             ngmRestored, sel_registerName("updateWithRegisteredTicket:error:"), ticket, &err);
         assert(rolled == YES && err == nil);
+        assert(unixnu_ids_compat_kyber_count_for_testing() >= 2);
+
+        // 6c. Direct Kyber1024ObjC +KeyGen and Kyber1024ObjCPrivateKey -init + protobuf round-trip
+        Class kyberCls = objc_getClass("MessageProtection.Kyber1024ObjC");
+        Class kyberPrivCls = objc_getClass("MessageProtection.Kyber1024ObjCPrivateKey");
+        assert(kyberCls != Nil && kyberPrivCls != Nil);
+        id ky1 = msg0(kyberCls, "KeyGen");
+        id ky2 = [[kyberPrivCls alloc] init];
+        assert(ky1 != nil && ky2 != nil);
+        NSData *ky1Pub = (NSData *)msg0(msg0(ky1, "publicKey"), "dataRepresentation");
+        NSData *ky1Pb = (NSData *)msg0(ky1, "protobufData");
+        assert(ky1Pub != nil && ky1Pub.length == 1568);
+        assert(ky1Pb != nil && ky1Pb.length == 4743);
+        err = nil;
+        id ky1Restored = msgInit2Err([kyberPrivCls alloc], "initWithProtoBufData:error:", ky1Pb, &err);
+        assert(ky1Restored != nil && err == nil);
+        NSData *ky1RestoredPub = (NSData *)msg0(msg0(ky1Restored, "publicKey"), "dataRepresentation");
+        assert([ky1RestoredPub isEqualToData:ky1Pub]);
 
         // 7. ARC retain/release stress test under ASan/UBSan
         for (int i = 0; i < 64; ++i) {
@@ -196,9 +215,9 @@ int main(void) {
             }
         }
 
-        printf("PASS: ids-compat P-256 + NGMFullDeviceIdentity generated=%u imported=%u ngm_bytes=%zu\n",
+        printf("PASS: ids-compat P-256 + Kyber1024 + NGMFullDeviceIdentity generated=%u imported=%u kyber=%u ngm_bytes=%zu\n",
                unixnu_ids_compat_generated_count_for_testing(), unixnu_ids_compat_imported_count_for_testing(),
-               static_cast<size_t>(ngmData.length));
+               unixnu_ids_compat_kyber_count_for_testing(), static_cast<size_t>(ngmData.length));
     }
     return 0;
 }
@@ -318,7 +337,7 @@ class IdsCompatTests(unittest.TestCase):
             env["UNIXNU_IDS_COMPAT_DISABLE"] = "1"
             res = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=30.0)
             self.assertEqual(res.returncode, 0, f"rc={res.returncode}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}")
-            self.assertIn("PASS: ids-compat P-256 + NGMFullDeviceIdentity", res.stdout, res.stdout)
+            self.assertIn("PASS: ids-compat P-256 + Kyber1024 + NGMFullDeviceIdentity", res.stdout, res.stdout)
 
 
 if __name__ == "__main__":
