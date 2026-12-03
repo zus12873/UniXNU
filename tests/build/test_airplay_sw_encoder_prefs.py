@@ -22,7 +22,14 @@ class AirPlaySwEncoderPrefsTest(unittest.TestCase):
         prefs = RUNTIME.airplay_sw_encoder_prefs()
         self.assertEqual(set(prefs.keys()), {'com.apple.airplay.plist', 'com.apple.coremedia.plist'})
         self.assertIs(prefs['com.apple.airplay.plist']['AVConfBasedMirroringSenderAllowAllDevices'], False)
-        self.assertIs(prefs['com.apple.coremedia.plist']['wirelessdisplay_enable_hw_acc'], False)
+        cm = prefs['com.apple.coremedia.plist']
+        self.assertIs(cm['wirelessdisplay_enable_hw_acc'], False)
+        self.assertEqual(cm['wirelessdisplay_encoder_codec_type'], 'avc1')
+        self.assertEqual(cm['wirelessdisplay_encoder_input_pixel_format'], '420f')
+        self.assertEqual(cm['wirelessdisplay_writeback_pixel_format'], '420f')
+        self.assertEqual(cm['wirelessdisplay_encoderusage'], 'facetime')
+        self.assertIs(type(cm['wirelessdisplay_encodermaxframes']), int)
+        self.assertEqual(cm['wirelessdisplay_encodermaxframes'], 8)
 
     def test_addon_packing_roundtrip_under_library_preferences(self):
         with tempfile.TemporaryDirectory() as td:

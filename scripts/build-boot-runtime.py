@@ -309,17 +309,29 @@ def icon_cache_job():
 
 
 def airplay_sw_encoder_prefs():
-    """System preferences enabling software H.264 AirPlay screen mirroring on macOS boards without Apple AVE.
+    """System preferences enabling real-time software H.264 AirPlay mirroring on macOS boards without Apple AVE.
 
     AVConfBasedMirroringSenderAllowAllDevices=false makes APSHasUDPMirroringSenderSupport() return false so
-    AirPlayXPCHelper takes classic TCP APEndpointStreamScreen (FigVirtualDisplayProcessor 'avc1') instead of
-    AVConference UDP ('ftvh' / VCPRealtimeEncoder, which hardcodes Apple AVE hardware).
-    wirelessdisplay_enable_hw_acc=false directs FigVirtualDisplayProcessor to pass
-    EnableHardwareAcceleratedVideoEncoder=false to VideoToolbox so AppleH264SW encodes frames in software.
+    AirPlayXPCHelper takes classic TCP APEndpointStreamScreen (FigVirtualDisplayProcessor) instead of
+    AVConference UDP (VCPRealtimeEncoder, which hardcodes Apple AVE hardware).
+    In FigVirtualDisplayProcessor (fvdp_initFromPrefs):
+    - wirelessdisplay_enable_hw_acc=false passes EnableHardwareAcceleratedVideoEncoder=false to VideoToolbox.
+    - wirelessdisplay_encoder_codec_type='avc1' and input/writeback '420f' select AppleH264SW 4:2:0 H.264 instead of
+      HEVC 'ftvh' / 4:4:4 '444f' (which have no software encoder in VideoToolbox).
+    - wirelessdisplay_encoderusage='facetime' maps to EncoderUsage=1 (zero-lookahead real-time mode in AppleH264SW;
+      the default 'airplay'=20 buffers 13 frames before emitting frame 0 and deadlocks against fvdp's pending limit).
+    - wirelessdisplay_encodermaxframes=8 provides headroom over fvdp's default 3-frame pending cap.
     """
     return {
         'com.apple.airplay.plist': {'AVConfBasedMirroringSenderAllowAllDevices': False},
-        'com.apple.coremedia.plist': {'wirelessdisplay_enable_hw_acc': False},
+        'com.apple.coremedia.plist': {
+            'wirelessdisplay_enable_hw_acc': False,
+            'wirelessdisplay_encoder_codec_type': 'avc1',
+            'wirelessdisplay_encoder_input_pixel_format': '420f',
+            'wirelessdisplay_writeback_pixel_format': '420f',
+            'wirelessdisplay_encoderusage': 'facetime',
+            'wirelessdisplay_encodermaxframes': 8,
+        },
     }
 
 
