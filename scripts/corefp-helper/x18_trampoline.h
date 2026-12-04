@@ -114,6 +114,17 @@ static inline uint64_t corefp_x18_call6(void *fn,
     return corefp_x18_call8(fn, a0, a1, a2, a3, a4, a5, 0, 0);
 }
 
+static inline uint64_t corefp_x18_call7(void *fn,
+                                        uint64_t a0,
+                                        uint64_t a1,
+                                        uint64_t a2,
+                                        uint64_t a3,
+                                        uint64_t a4,
+                                        uint64_t a5,
+                                        uint64_t a6) {
+    return corefp_x18_call8(fn, a0, a1, a2, a3, a4, a5, a6, 0);
+}
+
 #ifdef __cplusplus
 }
 #endif

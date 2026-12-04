@@ -10,10 +10,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 IDS_COMPAT_DIR = ROOT / "scripts/ids-compat"
+COREFP_HELPER_BUILD = ROOT / "scripts/corefp-helper/build.py"
 PATCH = ROOT / "profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-music-bridge-inject.patch"
 
 HARNESS_MM = r"""
@@ -31,9 +33,16 @@ extern "C" int unixnu_ids_compat_install_for_testing(int force_software);
 extern "C" uint32_t unixnu_ids_compat_generated_count_for_testing(void);
 extern "C" uint32_t unixnu_ids_compat_imported_count_for_testing(void);
 extern "C" uint32_t unixnu_ids_compat_kyber_count_for_testing(void);
+extern "C" uint32_t unixnu_ids_compat_baa_suppressed_count_for_testing(void);
+extern "C" int unixnu_ids_compat_probe_corefp_helper_for_testing(const char *socket_path,
+                                                                 char *out_json,
+                                                                 size_t out_cap);
 
 static id msg0(id target, const char *selName) {
     return ((id (*)(id, SEL))objc_msgSend)(target, sel_registerName(selName));
+}
+static BOOL msgBool0(id target, const char *selName) {
+    return ((BOOL (*)(id, SEL))objc_msgSend)(target, sel_registerName(selName));
 }
 static id msg1(id target, const char *selName, id a1) {
     return ((id (*)(id, SEL, id))objc_msgSend)(target, sel_registerName(selName), a1);
@@ -57,11 +66,16 @@ static id msgSignForType(id target, const char *selName, id a1, int64_t typeVal,
                                                                      err);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
         void *mp = dlopen("/System/Library/PrivateFrameworks/MessageProtection.framework/MessageProtection",
                           RTLD_NOW | RTLD_LOCAL);
         assert(mp != nullptr);
+        void *ids = dlopen("/System/Library/PrivateFrameworks/IDS.framework/IDS", RTLD_NOW | RTLD_LOCAL);
+        void *idsf = dlopen("/System/Library/PrivateFrameworks/IDSFoundation.framework/IDSFoundation",
+                            RTLD_NOW | RTLD_LOCAL);
+        void *fts = dlopen("/System/Library/PrivateFrameworks/FTServices.framework/FTServices", RTLD_NOW | RTLD_LOCAL);
+        assert(ids != nullptr && idsf != nullptr && fts != nullptr);
 
         assert(unixnu_ids_compat_install_for_testing(1) == 1);
 
@@ -215,9 +229,54 @@ int main(void) {
             }
         }
 
-        printf("PASS: ids-compat P-256 + Kyber1024 + NGMFullDeviceIdentity generated=%u imported=%u kyber=%u ngm_bytes=%zu\n",
+        // 8. SEP-absent BAA graceful degradation hooks (IDSBAASigner + FTIDSMessage + IDSBaseMessage)
+        const char *baaEnv = getenv("UNIXNU_IDS_COMPAT_BAA_COMPAT");
+        bool baaDisabled = (baaEnv != nullptr && strcmp(baaEnv, "0") == 0);
+        Class baaSignerCls = objc_getClass("IDSBAASigner");
+        Class ftIdsMsgCls = objc_getClass("FTIDSMessage");
+        Class idsBaseMsgCls = objc_getClass("IDSBaseMessage");
+        assert(baaSignerCls != Nil && ftIdsMsgCls != Nil && idsBaseMsgCls != Nil);
+
+        dispatch_queue_t q = dispatch_queue_create("org.unixnu.test.baa", DISPATCH_QUEUE_SERIAL);
+        id baaSigner = ((id (*)(id, SEL, dispatch_queue_t))objc_msgSend)(
+            [baaSignerCls alloc], sel_registerName("initWithQueue:"), q);
+        assert(baaSigner != nil);
+        id ftMsg = [[ftIdsMsgCls alloc] init];
+        id baseMsg = [[idsBaseMsgCls alloc] init];
+        assert(ftMsg != nil && baseMsg != nil);
+
+        BOOL devIdSup = msgBool0(baaSigner, "isDeviceIdentitySupported");
+        NSString *hdrVal = (NSString *)msg0(baaSigner, "isBAASupportedHeaderValue");
+        BOOL ftWantsBaa = msgBool0(ftMsg, "wantsBAASigning");
+        BOOL baseWantsBaa = msgBool0(baseMsg, "wantsBAASigning");
+        if (!baaDisabled) {
+            assert(devIdSup == NO);
+            assert([hdrVal isEqualToString:@"0"]);
+            assert(ftWantsBaa == NO);
+            assert(baseWantsBaa == NO);
+            assert(unixnu_ids_compat_baa_suppressed_count_for_testing() >= 4);
+        } else {
+            assert(ftWantsBaa == YES);
+            assert(unixnu_ids_compat_baa_suppressed_count_for_testing() == 0);
+        }
+
+        // 9. Non-blocking unixnu-corefp-helper IPC probe (absent socket + optional live socket argv[1])
+        char statusBuf[1024];
+        memset(statusBuf, 0x55, sizeof(statusBuf));
+        assert(unixnu_ids_compat_probe_corefp_helper_for_testing("/nonexistent/unixnu-corefp.sock", statusBuf,
+                                                                 sizeof(statusBuf)) == -1);
+        assert(statusBuf[0] == '\0');
+        if (argc >= 2 && argv[1][0] != '\0') {
+            int prc = unixnu_ids_compat_probe_corefp_helper_for_testing(argv[1], statusBuf, sizeof(statusBuf));
+            assert(prc == 0);
+            assert(strstr(statusBuf, "\"arch\":\"arm64\"") != nullptr);
+            printf("COREFP_PROBE=%s\n", statusBuf);
+        }
+
+        printf("PASS: ids-compat P-256 + Kyber1024 + NGMFullDeviceIdentity + BAA generated=%u imported=%u kyber=%u baa_sup=%u ngm_bytes=%zu\n",
                unixnu_ids_compat_generated_count_for_testing(), unixnu_ids_compat_imported_count_for_testing(),
-               unixnu_ids_compat_kyber_count_for_testing(), static_cast<size_t>(ngmData.length));
+               unixnu_ids_compat_kyber_count_for_testing(), unixnu_ids_compat_baa_suppressed_count_for_testing(),
+               static_cast<size_t>(ngmData.length));
     }
     return 0;
 }
@@ -337,7 +396,68 @@ class IdsCompatTests(unittest.TestCase):
             env["UNIXNU_IDS_COMPAT_DISABLE"] = "1"
             res = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=30.0)
             self.assertEqual(res.returncode, 0, f"rc={res.returncode}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}")
-            self.assertIn("PASS: ids-compat P-256 + Kyber1024 + NGMFullDeviceIdentity", res.stdout, res.stdout)
+            self.assertIn("PASS: ids-compat P-256 + Kyber1024 + NGMFullDeviceIdentity + BAA", res.stdout, res.stdout)
+
+            # Verify UNIXNU_IDS_COMPAT_BAA_COMPAT=0 kill switch preserves native BAA behavior
+            env_kill = dict(env)
+            env_kill["UNIXNU_IDS_COMPAT_BAA_COMPAT"] = "0"
+            res_kill = subprocess.run([str(exe)], env=env_kill, capture_output=True, text=True, timeout=30.0)
+            self.assertEqual(
+                res_kill.returncode,
+                0,
+                f"kill-switch rc={res_kill.returncode}\nstdout:\n{res_kill.stdout}\nstderr:\n{res_kill.stderr}",
+            )
+            self.assertIn("baa_sup=0", res_kill.stdout, res_kill.stdout)
+
+            # Cross-process arm64e ids-compat <-> pure-arm64 unixnu-corefp-helper IPC round-trip
+            helper_staged = base / "helper-asan"
+            subprocess.run(
+                [sys.executable, str(COREFP_HELPER_BUILD), str(helper_staged), "host", "--asan"],
+                check=True,
+            )
+            helper_bin = helper_staged / "bin/unixnu-corefp-helper"
+            sock_path = base / "corefp.sock"
+            adi_root = base / "adi"
+            proc = subprocess.Popen(
+                [
+                    str(helper_bin),
+                    "--socket",
+                    str(sock_path),
+                    "--lib",
+                    str(base / "absent.so"),
+                    "--adi-root",
+                    str(adi_root),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not sock_path.exists():
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"helper exited early: {proc.stderr.read()}")
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("timed out waiting for corefp helper socket")
+                    time.sleep(0.02)
+                res_ipc = subprocess.run(
+                    [str(exe), str(sock_path)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                )
+                self.assertEqual(
+                    res_ipc.returncode,
+                    0,
+                    f"ipc rc={res_ipc.returncode}\nstdout:\n{res_ipc.stdout}\nstderr:\n{res_ipc.stderr}",
+                )
+                self.assertIn("COREFP_PROBE=", res_ipc.stdout, res_ipc.stdout)
+                self.assertIn('"socket_mode":"0666"', res_ipc.stdout, res_ipc.stdout)
+            finally:
+                proc.terminate()
+                h_out, h_err = proc.communicate(timeout=10.0)
+            self.assertEqual(proc.returncode, 0, f"helper rc={proc.returncode}\nstdout:\n{h_out}\nstderr:\n{h_err}")
 
 
 if __name__ == "__main__":

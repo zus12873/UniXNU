@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Owner runtime compatibility dylib for Apple's signed identityservicesd on macOS
-// boards without Apple SEP hardware. Provides software-backed fallbacks inside
-// MessageProtection when SEP key generation is unavailable:
-//   1. SecKeyP256Private -> Security.framework software P-256 (canonical Y <= (p-1)/2)
-//   2. Kyber1024ObjC / Kyber1024ObjCPrivateKey -> libcorecrypto cckem_kyber1024()
-//      passed to Apple's native -[Kyber1024ObjCPrivateKey initWithApKeyBytes:error:]
-// enabling NGMFullDeviceIdentity, NGMFullPrekey, SigningKey, DHKey, and PQ3 Tetra keys.
+// boards without Apple SEP hardware. Provides:
+//   1. MessageProtection software fallbacks when SEP key generation is unavailable:
+//      - SecKeyP256Private -> Security.framework software P-256 (canonical Y <= (p-1)/2)
+//      - Kyber1024ObjC / Kyber1024ObjCPrivateKey -> libcorecrypto cckem_kyber1024()
+//        passed to Apple's native -[Kyber1024ObjCPrivateKey initWithApKeyBytes:error:]
+//   2. SEP-absent BAA graceful degradation (matching non-T2 Macs):
+//      - IDSBAASigner -isDeviceIdentitySupported -> NO when SEP is unavailable
+//      - FTIDSMessage / IDSBaseMessage / IDSInitializeValidationMessage -wantsBAASigning -> NO
+//        (eliminating guaranteed-to-fail sepk BAA XPC errors and x-apple-baa-error leakage)
+//   3. Non-blocking unixnu-corefp-helper Unix-domain socket readiness probe.
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -17,9 +21,14 @@
 #import <os/log.h>
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <vector>
@@ -48,6 +57,7 @@ typedef NS_RETURNS_RETAINED id (*InitWithSecKeyFn)(__attribute__((ns_consumed)) 
 typedef NS_RETURNS_RETAINED id (*InitNoArgFn)(__attribute__((ns_consumed)) id, SEL);
 using GetPrivRefFn = id (*)(id, SEL, NSError **);
 using KeychainDataFn = NSData *(*)(id, SEL);
+using BoolNoArgFn = BOOL (*)(id, SEL);
 
 Class g_privCls = Nil;
 Class g_pubCls = Nil;
@@ -64,12 +74,18 @@ GetPrivRefFn g_origGetPrivateKeyRef = nullptr;
 KeychainDataFn g_origKeychainData = nullptr;
 GenerateFn g_origKyberKeyGen = nullptr;
 InitNoArgFn g_origKyberPrivInit = nullptr;
+BoolNoArgFn g_origBaaIsDeviceIdentitySupported = nullptr;
+BoolNoArgFn g_origFtIdsWantsBaaSigning = nullptr;
+BoolNoArgFn g_origIdsBaseWantsBaaSigning = nullptr;
+BoolNoArgFn g_origInitValWantsBaaSigning = nullptr;
 
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_forceSoftwareFallback{false};
+std::atomic<bool> g_baaCompatDisabled{false};
 std::atomic<uint32_t> g_swKeysGenerated{0};
 std::atomic<uint32_t> g_swKeysImported{0};
 std::atomic<uint32_t> g_swKyberGenerated{0};
+std::atomic<uint32_t> g_baaSuppressedCount{0};
 
 os_log_t compatLog(void) {
     static os_log_t log = nullptr;
@@ -497,6 +513,154 @@ id swizzled_kyberPrivInit(__attribute__((ns_consumed)) id self, SEL _cmd) NS_RET
     return g_origKyberPrivInit ? g_origKyberPrivInit(self, _cmd) : nil;
 }
 
+bool isBaaCompatActive(void) {
+    return !g_baaCompatDisabled.load(std::memory_order_relaxed) && isSepUnavailable();
+}
+
+BOOL swizzled_baaIsDeviceIdentitySupported(id self, SEL _cmd) {
+    if (isBaaCompatActive()) {
+        uint32_t count = g_baaSuppressedCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count == 1) {
+            os_log_info(compatLog(), "SEP unavailable: reporting IDSBAASigner isDeviceIdentitySupported=NO");
+        }
+        return NO;
+    }
+    return g_origBaaIsDeviceIdentitySupported ? g_origBaaIsDeviceIdentitySupported(self, _cmd) : NO;
+}
+
+BOOL swizzled_ftIdsWantsBaaSigning(id self, SEL _cmd) {
+    if (isBaaCompatActive()) {
+        g_baaSuppressedCount.fetch_add(1, std::memory_order_relaxed);
+        return NO;
+    }
+    return g_origFtIdsWantsBaaSigning ? g_origFtIdsWantsBaaSigning(self, _cmd) : NO;
+}
+
+BOOL swizzled_idsBaseWantsBaaSigning(id self, SEL _cmd) {
+    if (isBaaCompatActive()) {
+        g_baaSuppressedCount.fetch_add(1, std::memory_order_relaxed);
+        return NO;
+    }
+    return g_origIdsBaseWantsBaaSigning ? g_origIdsBaseWantsBaaSigning(self, _cmd) : NO;
+}
+
+BOOL swizzled_initValWantsBaaSigning(id self, SEL _cmd) {
+    if (isBaaCompatActive()) {
+        g_baaSuppressedCount.fetch_add(1, std::memory_order_relaxed);
+        return NO;
+    }
+    return g_origInitValWantsBaaSigning ? g_origInitValWantsBaaSigning(self, _cmd) : NO;
+}
+
+// Framed CFP1 wire header matching scripts/corefp-helper/corefp_ipc.h.
+constexpr uint32_t kCoreFpIpcMagic = 0x43465031u;
+constexpr uint16_t kCoreFpIpcVersion = 1u;
+constexpr uint16_t kCoreFpOpStatus = 2u;
+constexpr uint32_t kCoreFpMaxStatusLen = 64u * 1024u;
+constexpr char kCoreFpDefaultSocketPath[] = "/private/var/run/unixnu-corefp-helper.sock";
+
+struct CoreFpIpcHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t opcode;
+    uint32_t status;
+    uint32_t session_id;
+    uint32_t payload_len;
+    uint32_t reserved;
+};
+static_assert(sizeof(CoreFpIpcHeader) == 24, "CoreFpIpcHeader must be 24 bytes");
+
+bool writeAllFd(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool readAllFd(int fd, uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+// Non-blocking (bounded 500 ms timeout) status probe of pure-arm64 unixnu-corefp-helper.
+int probeCoreFpHelperStatus(const char *socketPath, char *outJson, size_t outCap) {
+    if (!socketPath || socketPath[0] == '\0' || !outJson || outCap == 0) {
+        return -1;
+    }
+    outJson[0] = '\0';
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (strlen(socketPath) >= sizeof(addr.sun_path)) {
+        return -1;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 500000;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    addr.sun_family = AF_UNIX;
+    strlcpy(addr.sun_path, socketPath, sizeof(addr.sun_path));
+    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    CoreFpIpcHeader req;
+    memset(&req, 0, sizeof(req));
+    req.magic = kCoreFpIpcMagic;
+    req.version = kCoreFpIpcVersion;
+    req.opcode = kCoreFpOpStatus;
+
+    if (!writeAllFd(fd, reinterpret_cast<const uint8_t *>(&req), sizeof(req))) {
+        close(fd);
+        return -1;
+    }
+    CoreFpIpcHeader resp;
+    if (!readAllFd(fd, reinterpret_cast<uint8_t *>(&resp), sizeof(resp))) {
+        close(fd);
+        return -1;
+    }
+    if (resp.magic != kCoreFpIpcMagic || resp.version != kCoreFpIpcVersion || resp.status != 0 ||
+        resp.payload_len == 0 || resp.payload_len > kCoreFpMaxStatusLen) {
+        close(fd);
+        return -1;
+    }
+    std::vector<uint8_t> body(resp.payload_len + 1u, 0);
+    if (!readAllFd(fd, body.data(), resp.payload_len)) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    body[resp.payload_len] = '\0';
+    size_t copyLen = resp.payload_len < (outCap - 1u) ? resp.payload_len : (outCap - 1u);
+    memcpy(outJson, body.data(), copyLen);
+    outJson[copyLen] = '\0';
+    return 0;
+}
+
 template <typename Fn>
 bool swizzleMethod(Class cls, SEL sel, Fn replacement, Fn *outOriginal) {
     Method m = class_getInstanceMethod(cls, sel);
@@ -508,6 +672,74 @@ bool swizzleMethod(Class cls, SEL sel, Fn replacement, Fn *outOriginal) {
         *outOriginal = reinterpret_cast<Fn>(prev);
     }
     return prev != nullptr;
+}
+
+void installBaaCompatHooks(void) {
+    Class baaSignerCls = objc_getClass("IDSBAASigner");
+    if (!baaSignerCls) {
+        (void)dlopen("/System/Library/PrivateFrameworks/IDS.framework/IDS", RTLD_LAZY | RTLD_LOCAL);
+        baaSignerCls = objc_getClass("IDSBAASigner");
+    }
+    bool installedAny = false;
+    if (baaSignerCls) {
+        if (swizzleMethod(baaSignerCls, @selector(isDeviceIdentitySupported),
+                          swizzled_baaIsDeviceIdentitySupported, &g_origBaaIsDeviceIdentitySupported)) {
+            installedAny = true;
+        }
+    }
+
+    Class ftIdsMsgCls = objc_getClass("FTIDSMessage");
+    if (!ftIdsMsgCls) {
+        (void)dlopen("/System/Library/PrivateFrameworks/FTServices.framework/FTServices", RTLD_LAZY | RTLD_LOCAL);
+        ftIdsMsgCls = objc_getClass("FTIDSMessage");
+    }
+    if (ftIdsMsgCls) {
+        if (swizzleMethod(ftIdsMsgCls, @selector(wantsBAASigning), swizzled_ftIdsWantsBaaSigning,
+                          &g_origFtIdsWantsBaaSigning)) {
+            installedAny = true;
+        }
+    }
+
+    Class idsBaseMsgCls = objc_getClass("IDSBaseMessage");
+    if (!idsBaseMsgCls) {
+        (void)dlopen("/System/Library/PrivateFrameworks/IDSFoundation.framework/IDSFoundation",
+                     RTLD_LAZY | RTLD_LOCAL);
+        idsBaseMsgCls = objc_getClass("IDSBaseMessage");
+    }
+    if (idsBaseMsgCls) {
+        if (swizzleMethod(idsBaseMsgCls, @selector(wantsBAASigning), swizzled_idsBaseWantsBaaSigning,
+                          &g_origIdsBaseWantsBaaSigning)) {
+            installedAny = true;
+        }
+    }
+
+    Class initValMsgCls = objc_getClass("IDSInitializeValidationMessage");
+    if (initValMsgCls) {
+        if (swizzleMethod(initValMsgCls, @selector(wantsBAASigning), swizzled_initValWantsBaaSigning,
+                          &g_origInitValWantsBaaSigning)) {
+            installedAny = true;
+        }
+    }
+
+    if (installedAny) {
+        os_log_info(compatLog(), "installed SEP-absent BAA graceful degradation hooks");
+    }
+}
+
+void scheduleCoreFpHelperProbe(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+            char statusBuf[1024];
+            if (probeCoreFpHelperStatus(kCoreFpDefaultSocketPath, statusBuf, sizeof(statusBuf)) == 0) {
+                bool loaded = (strstr(statusBuf, "\"lib_loaded\":true") != nullptr);
+                os_log_info(compatLog(), "unixnu-corefp-helper reachable (lib_loaded=%{public}s)",
+                            loaded ? "true" : "false");
+            } else {
+                os_log_info(compatLog(), "unixnu-corefp-helper not reachable (non-fatal)");
+            }
+        });
+    });
 }
 
 bool installIdsCompatHooks(void) {
@@ -565,6 +797,7 @@ bool installIdsCompatHooks(void) {
             }
         }
         if (ok) {
+            installBaaCompatHooks();
             g_hooksInstalled.store(true, std::memory_order_release);
             os_log_info(compatLog(), "installed SecKeyP256Private software fallback");
         } else {
@@ -610,16 +843,24 @@ void unixnu_ids_compat_entry(void) {
     if (forceSw && strcmp(forceSw, "1") == 0) {
         g_forceSoftwareFallback.store(true, std::memory_order_relaxed);
     }
+    const char *baaCompat = getenv("UNIXNU_IDS_COMPAT_BAA_COMPAT");
+    if (baaCompat && strcmp(baaCompat, "0") == 0) {
+        g_baaCompatDisabled.store(true, std::memory_order_relaxed);
+    }
     if (!isIdentityServicesProcess()) {
         return;
     }
-    (void)installIdsCompatHooks();
+    if (installIdsCompatHooks()) {
+        scheduleCoreFpHelperProbe();
+    }
 }
 
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) int unixnu_ids_compat_install_for_testing(int force_software) {
     g_forceSoftwareFallback.store(force_software != 0, std::memory_order_relaxed);
+    const char *baaCompat = getenv("UNIXNU_IDS_COMPAT_BAA_COMPAT");
+    g_baaCompatDisabled.store(baaCompat && strcmp(baaCompat, "0") == 0, std::memory_order_relaxed);
     return installIdsCompatHooks() ? 1 : 0;
 }
 
@@ -633,6 +874,17 @@ extern "C" __attribute__((visibility("default"))) uint32_t unixnu_ids_compat_imp
 
 extern "C" __attribute__((visibility("default"))) uint32_t unixnu_ids_compat_kyber_count_for_testing(void) {
     return g_swKyberGenerated.load(std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) uint32_t unixnu_ids_compat_baa_suppressed_count_for_testing(void) {
+    return g_baaSuppressedCount.load(std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_ids_compat_probe_corefp_helper_for_testing(
+    const char *socket_path,
+    char *out_json,
+    size_t out_cap) {
+    return probeCoreFpHelperStatus(socket_path, out_json, out_cap);
 }
 
 @interface UniXNUIdsCompatBootstrap : NSObject

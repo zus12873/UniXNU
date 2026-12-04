@@ -6,6 +6,8 @@
 #include "elf_loader.h"
 #include "x18_trampoline.h"
 
+#include <CommonCrypto/CommonDigest.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -17,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define COREFP_MAX_SESSIONS 64u
@@ -27,6 +30,8 @@ typedef enum {
     SESSION_NAC = 1,
     SESSION_FPS = 2,
     SESSION_SAP = 3,
+    SESSION_ADI_PROV = 4,
+    SESSION_FPDI = 5,
 } session_kind_t;
 
 // Apple FairPlayHWInfo_ (24 bytes: uint32_t IDLength + uint8_t ID[20]).
@@ -76,6 +81,8 @@ struct corefp_ipc_server {
     void *fn_sap_exchange;
     void *fn_sap_sign;
     void *fn_sap_teardown;
+    void *fn_sap_prime;
+    void *fn_sap_process_resp;
     void *fn_fp_dispose_storage;
 
     // Real Apple CoreADI wrappers (via libstoreapi.so -> libCoreADI.so).
@@ -83,13 +90,41 @@ struct corefp_ipc_server {
     void *fn_adi_set_android_id;
     void *fn_adi_set_prov_path;
     void *fn_adi_is_provisioned;
+    void *fn_adi_prov_start;
+    void *fn_adi_prov_end;
+    void *fn_adi_prov_destroy;
+    void *fn_adi_otp_request;
+    void *fn_adi_sync;
+    void *fn_adi_erase;
+    void *fn_adi_dispose;
+    void *fn_adi_get_routing;
+    void *fn_adi_set_routing;
+    void *fn_adi_teardown;
 
     // Real Apple FPDI exports (libFPDIFor3P.so).
     void *fn_fpdi_get_version;
+    void *fn_fpdi_attr_init;
+    void *fn_fpdi_attr_set_privacy;
+    void *fn_fpdi_attr_set_attest;
+    void *fn_fpdi_attr_set_prime;
+    void *fn_fpdi_attr_destroy;
+    void *fn_fpdi_create;
+    void *fn_fpdi_init;
+    void *fn_fpdi_setup;
+    void *fn_fpdi_sign;
+    void *fn_fpdi_destroy;
+    void *fn_fpdi_data_destroy;
 
     // Real Apple KD/FPS exports (libstoreapi.so -> libCoreLSKD.so).
     void *fn_kd_gen_spc;
     void *fn_kd_proc_ckc;
+
+    // Socket permissions and deterministic per-device FairPlay/ADI identity.
+    mode_t socket_mode;
+    char device_id_override[128];
+    const char *device_id_source;
+    char android_id[17];
+    corefp_hw_info_t default_hw_info;
 
     corefp_session_t sessions[COREFP_MAX_SESSIONS];
     uint32_t next_session_id;
@@ -178,6 +213,13 @@ static void clear_sessions(corefp_ipc_server_t *srv) {
             (void)corefp_x18_call1(srv->fn_fps_dispose, srv->sessions[i].guest_ctx);
         } else if (srv->sessions[i].kind == SESSION_SAP && srv->fn_sap_teardown && srv->sessions[i].guest_ctx != 0) {
             (void)corefp_x18_call1(srv->fn_sap_teardown, srv->sessions[i].guest_ctx);
+        } else if (srv->sessions[i].kind == SESSION_ADI_PROV && srv->fn_adi_prov_destroy &&
+                   srv->sessions[i].guest_ctx != 0) {
+            (void)corefp_x18_call1(srv->fn_adi_prov_destroy, (uint32_t)srv->sessions[i].guest_ctx);
+        } else if (srv->sessions[i].kind == SESSION_FPDI && srv->fn_fpdi_destroy &&
+                   srv->sessions[i].guest_ctx != 0) {
+            void *fpdi_ctx = (void *)(uintptr_t)srv->sessions[i].guest_ctx;
+            (void)corefp_x18_call1(srv->fn_fpdi_destroy, (uintptr_t)&fpdi_ctx);
         }
         memset(&srv->sessions[i], 0, sizeof(srv->sessions[i]));
     }
@@ -244,12 +286,35 @@ static void unload_current_module(corefp_ipc_server_t *srv) {
     srv->fn_sap_exchange = NULL;
     srv->fn_sap_sign = NULL;
     srv->fn_sap_teardown = NULL;
+    srv->fn_sap_prime = NULL;
+    srv->fn_sap_process_resp = NULL;
     srv->fn_fp_dispose_storage = NULL;
     srv->fn_adi_load_lib = NULL;
     srv->fn_adi_set_android_id = NULL;
     srv->fn_adi_set_prov_path = NULL;
     srv->fn_adi_is_provisioned = NULL;
+    srv->fn_adi_prov_start = NULL;
+    srv->fn_adi_prov_end = NULL;
+    srv->fn_adi_prov_destroy = NULL;
+    srv->fn_adi_otp_request = NULL;
+    srv->fn_adi_sync = NULL;
+    srv->fn_adi_erase = NULL;
+    srv->fn_adi_dispose = NULL;
+    srv->fn_adi_get_routing = NULL;
+    srv->fn_adi_set_routing = NULL;
+    srv->fn_adi_teardown = NULL;
     srv->fn_fpdi_get_version = NULL;
+    srv->fn_fpdi_attr_init = NULL;
+    srv->fn_fpdi_attr_set_privacy = NULL;
+    srv->fn_fpdi_attr_set_attest = NULL;
+    srv->fn_fpdi_attr_set_prime = NULL;
+    srv->fn_fpdi_attr_destroy = NULL;
+    srv->fn_fpdi_create = NULL;
+    srv->fn_fpdi_init = NULL;
+    srv->fn_fpdi_setup = NULL;
+    srv->fn_fpdi_sign = NULL;
+    srv->fn_fpdi_destroy = NULL;
+    srv->fn_fpdi_data_destroy = NULL;
     srv->fn_kd_gen_spc = NULL;
     srv->fn_kd_proc_ckc = NULL;
 }
@@ -275,12 +340,181 @@ static corefp_elf_module_t *try_load_sibling(const char *dir, const char *soname
     return sib;
 }
 
-static void derive_default_hw_info(corefp_hw_info_t *out) {
+static int mkdir_p(const char *path, mode_t mode) {
+    if (!path || path[0] == '\0') return -1;
+    char tmp[PATH_MAX];
+    size_t len = strlcpy(tmp, path, sizeof(tmp));
+    if (len == 0 || len >= sizeof(tmp)) return -1;
+    while (len > 1 && tmp[len - 1] == '/') {
+        tmp[--len] = '\0';
+    }
+    for (char *p = tmp + 1; *p != '\0'; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return 0;
+}
+
+static bool read_iokit_chosen_identity(uint8_t out_seed[32]) {
+    void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
+    if (!io || !cf) {
+        if (io) dlclose(io);
+        if (cf) dlclose(cf);
+        return false;
+    }
+
+    typedef uint32_t (*entry_from_path_fn)(uint32_t, const char *);
+    typedef const void *(*create_prop_fn)(uint32_t, const void *, const void *, uint32_t);
+    typedef int (*obj_release_fn)(uint32_t);
+    typedef const void *(*cfstr_create_fn)(const void *, const char *, uint32_t);
+    typedef unsigned long (*cf_typeid_fn)(const void *);
+    typedef unsigned long (*cf_data_tid_fn)(void);
+    typedef long (*cf_data_len_fn)(const void *);
+    typedef const uint8_t *(*cf_data_ptr_fn)(const void *);
+    typedef void (*cf_release_fn)(const void *);
+
+    entry_from_path_fn fn_entry = (entry_from_path_fn)dlsym(io, "IORegistryEntryFromPath");
+    create_prop_fn fn_prop = (create_prop_fn)dlsym(io, "IORegistryEntryCreateCFProperty");
+    obj_release_fn fn_rel_io = (obj_release_fn)dlsym(io, "IOObjectRelease");
+    cfstr_create_fn fn_cfstr = (cfstr_create_fn)dlsym(cf, "CFStringCreateWithCString");
+    cf_typeid_fn fn_tid = (cf_typeid_fn)dlsym(cf, "CFGetTypeID");
+    cf_data_tid_fn fn_dtid = (cf_data_tid_fn)dlsym(cf, "CFDataGetTypeID");
+    cf_data_len_fn fn_dlen = (cf_data_len_fn)dlsym(cf, "CFDataGetLength");
+    cf_data_ptr_fn fn_dptr = (cf_data_ptr_fn)dlsym(cf, "CFDataGetBytePtr");
+    cf_release_fn fn_cfrel = (cf_release_fn)dlsym(cf, "CFRelease");
+
+    bool ok = false;
+    if (fn_entry && fn_prop && fn_rel_io && fn_cfstr && fn_tid && fn_dtid && fn_dlen && fn_dptr && fn_cfrel) {
+        uint32_t chosen = fn_entry(0u, "IODeviceTree:/chosen");
+        if (chosen != 0u) {
+            CC_SHA256_CTX ctx;
+            CC_SHA256_Init(&ctx);
+            static const char kDomain[] = "unixnu.corefp.iokit.v1:";
+            CC_SHA256_Update(&ctx, kDomain, (CC_LONG)(sizeof(kDomain) - 1u));
+            unsigned long data_tid = fn_dtid();
+            static const char *const kKeys[] = {"unique-chip-id", "mac-address-wifi0"};
+            size_t found = 0;
+            for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
+                const void *key = fn_cfstr(NULL, kKeys[i], 0x08000100u);
+                if (!key) continue;
+                const void *val = fn_prop(chosen, key, NULL, 0u);
+                fn_cfrel(key);
+                if (val) {
+                    if (fn_tid(val) == data_tid) {
+                        long n = fn_dlen(val);
+                        const uint8_t *p = fn_dptr(val);
+                        if (n > 0 && n <= 256 && p) {
+                            CC_SHA256_Update(&ctx, kKeys[i], (CC_LONG)strlen(kKeys[i]));
+                            CC_SHA256_Update(&ctx, p, (CC_LONG)n);
+                            found++;
+                        }
+                    }
+                    fn_cfrel(val);
+                }
+            }
+            fn_rel_io(chosen);
+            if (found > 0) {
+                CC_SHA256_Final(out_seed, &ctx);
+                ok = true;
+            }
+        }
+    }
+    dlclose(io);
+    dlclose(cf);
+    return ok;
+}
+
+static void derive_device_identity(corefp_ipc_server_t *srv) {
+    uint8_t seed[CC_SHA256_DIGEST_LENGTH];
+    memset(seed, 0, sizeof(seed));
+
+    if (srv->device_id_override[0] != '\0') {
+        CC_SHA256(srv->device_id_override, (CC_LONG)strlen(srv->device_id_override), seed);
+        srv->device_id_source = "override";
+    } else if (read_iokit_chosen_identity(seed)) {
+        srv->device_id_source = "iokit";
+    } else {
+        unsigned char host_uuid[16];
+        struct timespec wait_ts = {0, 0};
+        if (gethostuuid(host_uuid, &wait_ts) == 0) {
+            CC_SHA256(host_uuid, (CC_LONG)sizeof(host_uuid), seed);
+            srv->device_id_source = "hostuuid";
+        } else {
+            static const char kFallback[] = "unixnu-sheng-corefp-default";
+            CC_SHA256(kFallback, (CC_LONG)(sizeof(kFallback) - 1u), seed);
+            srv->device_id_source = "fallback";
+        }
+    }
+
+    // Domain-separated 16 lowercase hex chars for Android ID (SAP + ADI).
+    uint8_t aid_hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX aid_ctx;
+    CC_SHA256_Init(&aid_ctx);
+    static const char kAidDom[] = "unixnu.corefp.android_id:";
+    CC_SHA256_Update(&aid_ctx, kAidDom, (CC_LONG)(sizeof(kAidDom) - 1u));
+    CC_SHA256_Update(&aid_ctx, seed, (CC_LONG)sizeof(seed));
+    CC_SHA256_Final(aid_hash, &aid_ctx);
+    static const char kHex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 8u; ++i) {
+        srv->android_id[i * 2u] = kHex[(aid_hash[i] >> 4) & 0x0fu];
+        srv->android_id[i * 2u + 1u] = kHex[aid_hash[i] & 0x0fu];
+    }
+    srv->android_id[16] = '\0';
+
+    // Domain-separated 6-byte locally administered unicast hardware ID for FairPlayHWInfo_.
+    uint8_t hw_hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX hw_ctx;
+    CC_SHA256_Init(&hw_ctx);
+    static const char kHwDom[] = "unixnu.corefp.hw_info:";
+    CC_SHA256_Update(&hw_ctx, kHwDom, (CC_LONG)(sizeof(kHwDom) - 1u));
+    CC_SHA256_Update(&hw_ctx, seed, (CC_LONG)sizeof(seed));
+    CC_SHA256_Final(hw_hash, &hw_ctx);
+    memset(&srv->default_hw_info, 0, sizeof(srv->default_hw_info));
+    srv->default_hw_info.id_length = 6u;
+    srv->default_hw_info.id[0] = (uint8_t)((hw_hash[0] & 0xfeu) | 0x02u);
+    memcpy(&srv->default_hw_info.id[1], &hw_hash[1], 5u);
+}
+
+static void derive_default_hw_info(const corefp_ipc_server_t *srv, corefp_hw_info_t *out) {
+    if (srv && srv->default_hw_info.id_length > 0) {
+        *out = srv->default_hw_info;
+        return;
+    }
     memset(out, 0, sizeof(*out));
     out->id_length = 6u;
-    // Deterministic 6-byte hardware ID (stable across helper restarts).
     static const uint8_t kDefaultId[6] = {0x02, 0x55, 0x4e, 0x58, 0x73, 0x68};
     memcpy(out->id, kDefaultId, 6u);
+}
+
+void corefp_ipc_server_set_socket_mode(corefp_ipc_server_t *srv, uint32_t mode) {
+    if (!srv) return;
+    uint32_t masked = mode & 0777u;
+    srv->socket_mode = (mode_t)(masked != 0u ? masked : COREFP_DEFAULT_SOCKET_MODE);
+}
+
+void corefp_ipc_server_set_device_id(corefp_ipc_server_t *srv, const char *device_id) {
+    if (!srv) return;
+    if (device_id && device_id[0] != '\0') {
+        strlcpy(srv->device_id_override, device_id, sizeof(srv->device_id_override));
+    } else {
+        srv->device_id_override[0] = '\0';
+    }
+    derive_device_identity(srv);
+    if (srv->fn_fp_set_android_id) {
+        (void)corefp_x18_call2(srv->fn_fp_set_android_id, (uintptr_t)srv->android_id, 16u);
+    }
+    if (srv->fn_adi_set_android_id) {
+        (void)corefp_x18_call2(srv->fn_adi_set_android_id, (uintptr_t)srv->android_id, 16u);
+    }
 }
 
 corefp_ipc_server_t *corefp_ipc_server_create(const char *adi_root) {
@@ -289,8 +523,12 @@ corefp_ipc_server_t *corefp_ipc_server_create(const char *adi_root) {
         if (corefp_bionic_set_adi_root(adi_root) != 0) {
             return NULL;
         }
+        (void)mkdir_p(adi_root, 0755);
     }
     corefp_ipc_server_t *srv = (corefp_ipc_server_t *)calloc(1, sizeof(*srv));
+    if (!srv) return NULL;
+    srv->socket_mode = (mode_t)COREFP_DEFAULT_SOCKET_MODE;
+    derive_device_identity(srv);
     return srv;
 }
 
@@ -368,6 +606,17 @@ uint32_t corefp_ipc_server_load_lib(corefp_ipc_server_t *srv,
 
         if (srv->mod_fpdi) {
             srv->fn_fpdi_get_version = corefp_elf_lookup_symbol(srv->mod_fpdi, "mgEO6xAoal");
+            srv->fn_fpdi_attr_init = corefp_elf_lookup_symbol(srv->mod_fpdi, "jsf09djfs0df");
+            srv->fn_fpdi_attr_set_privacy = corefp_elf_lookup_symbol(srv->mod_fpdi, "gh876ew23");
+            srv->fn_fpdi_attr_set_attest = corefp_elf_lookup_symbol(srv->mod_fpdi, "RXm4IJLE3xR");
+            srv->fn_fpdi_attr_set_prime = corefp_elf_lookup_symbol(srv->mod_fpdi, "FPDIAttrSetPrimeMode");
+            srv->fn_fpdi_attr_destroy = corefp_elf_lookup_symbol(srv->mod_fpdi, "fdf324tt5");
+            srv->fn_fpdi_create = corefp_elf_lookup_symbol(srv->mod_fpdi, "d2234hmbdf");
+            srv->fn_fpdi_init = corefp_elf_lookup_symbol(srv->mod_fpdi, "g9000sds9");
+            srv->fn_fpdi_setup = corefp_elf_lookup_symbol(srv->mod_fpdi, "fsmklk123");
+            srv->fn_fpdi_sign = corefp_elf_lookup_symbol(srv->mod_fpdi, "sdfspp103e9rf");
+            srv->fn_fpdi_destroy = corefp_elf_lookup_symbol(srv->mod_fpdi, "sldksmfm1n");
+            srv->fn_fpdi_data_destroy = corefp_elf_lookup_symbol(srv->mod_fpdi, "pspdoawubd0");
         }
         if (srv->mod_storeapi) {
             srv->fn_fp_load_lib = corefp_elf_lookup_symbol(srv->mod_storeapi, "N8jdR29h");
@@ -376,12 +625,24 @@ uint32_t corefp_ipc_server_load_lib(corefp_ipc_server_t *srv,
             srv->fn_sap_exchange = corefp_elf_lookup_symbol(srv->mod_storeapi, "Mib5yocT");
             srv->fn_sap_sign = corefp_elf_lookup_symbol(srv->mod_storeapi, "Fc3vhtJDvr");
             srv->fn_sap_teardown = corefp_elf_lookup_symbol(srv->mod_storeapi, "IPaI1oem5iL");
+            srv->fn_sap_prime = corefp_elf_lookup_symbol(srv->mod_storeapi, "jfkdDAjba3jd");
+            srv->fn_sap_process_resp = corefp_elf_lookup_symbol(srv->mod_storeapi, "gLg1CWr7p");
             srv->fn_fp_dispose_storage = corefp_elf_lookup_symbol(srv->mod_storeapi, "jEHf8Xzsv8K");
 
             srv->fn_adi_load_lib = corefp_elf_lookup_symbol(srv->mod_storeapi, "kq56gsgHG6");
             srv->fn_adi_set_android_id = corefp_elf_lookup_symbol(srv->mod_storeapi, "Sph98paBcz");
             srv->fn_adi_set_prov_path = corefp_elf_lookup_symbol(srv->mod_storeapi, "nf92ngaK92");
             srv->fn_adi_is_provisioned = corefp_elf_lookup_symbol(srv->mod_storeapi, "aslgmuibau");
+            srv->fn_adi_prov_start = corefp_elf_lookup_symbol(srv->mod_storeapi, "rsegvyrt87");
+            srv->fn_adi_prov_end = corefp_elf_lookup_symbol(srv->mod_storeapi, "uv5t6nhkui");
+            srv->fn_adi_prov_destroy = corefp_elf_lookup_symbol(srv->mod_storeapi, "fy34trz2st");
+            srv->fn_adi_otp_request = corefp_elf_lookup_symbol(srv->mod_storeapi, "qi864985u0");
+            srv->fn_adi_sync = corefp_elf_lookup_symbol(srv->mod_storeapi, "tn46gtiuhw");
+            srv->fn_adi_erase = corefp_elf_lookup_symbol(srv->mod_storeapi, "p435tmhbla");
+            srv->fn_adi_dispose = corefp_elf_lookup_symbol(srv->mod_storeapi, "jk24uiwqrg");
+            srv->fn_adi_get_routing = corefp_elf_lookup_symbol(srv->mod_storeapi, "jkag7Bg01u");
+            srv->fn_adi_set_routing = corefp_elf_lookup_symbol(srv->mod_storeapi, "gJa8aF901k");
+            srv->fn_adi_teardown = corefp_elf_lookup_symbol(srv->mod_storeapi, "madsvsfvjk");
 
             srv->fn_kd_gen_spc = corefp_elf_lookup_symbol(srv->mod_storeapi, "jomCL4mkolcRMRSf");
             srv->fn_kd_proc_ckc = corefp_elf_lookup_symbol(srv->mod_storeapi, "C956s6fM");
@@ -391,8 +652,7 @@ uint32_t corefp_ipc_server_load_lib(corefp_ipc_server_t *srv,
                 (void)corefp_x18_call1(srv->fn_fp_load_lib, (uintptr_t)lib_path);
             }
             if (srv->fn_fp_set_android_id) {
-                static const char kAndroidId[] = "0123456789abcdef";
-                (void)corefp_x18_call2(srv->fn_fp_set_android_id, (uintptr_t)kAndroidId, 16u);
+                (void)corefp_x18_call2(srv->fn_fp_set_android_id, (uintptr_t)srv->android_id, 16u);
             }
             if (srv->mod_adi && srv->fn_adi_load_lib) {
                 char adi_lib_path[PATH_MAX];
@@ -401,12 +661,11 @@ uint32_t corefp_ipc_server_load_lib(corefp_ipc_server_t *srv,
                 }
                 if (srv->fn_adi_set_prov_path) {
                     const char *adi_root = corefp_bionic_get_adi_root();
-                    (void)mkdir(adi_root, 0700);
+                    (void)mkdir_p(adi_root, 0755);
                     (void)corefp_x18_call1(srv->fn_adi_set_prov_path, (uintptr_t)adi_root);
                 }
                 if (srv->fn_adi_set_android_id) {
-                    static const char kAndroidId[] = "0123456789abcdef";
-                    (void)corefp_x18_call2(srv->fn_adi_set_android_id, (uintptr_t)kAndroidId, 16u);
+                    (void)corefp_x18_call2(srv->fn_adi_set_android_id, (uintptr_t)srv->android_id, 16u);
                 }
             }
         }
@@ -498,13 +757,18 @@ static void handle_request(corefp_ipc_server_t *srv,
             int n = snprintf(
                 json, cap,
                 "{\"state\":\"%s\",\"arch\":\"arm64\",\"lib_loaded\":%s,\"lib_path\":\"%s\","
-                "\"adi_root\":\"%s\",\"exports\":{\"nac_init\":%s,\"nac_key_est\":%s,"
+                "\"adi_root\":\"%s\",\"socket_mode\":\"%04o\",\"device_id_source\":\"%s\","
+                "\"exports\":{\"nac_init\":%s,\"nac_key_est\":%s,"
                 "\"nac_sign\":%s,\"fps_spc\":%s,\"fps_ckc\":%s},"
-                "\"apple_modules\":{\"corefp_core\":%s,\"sap\":%s,\"adi\":%s,\"fpdi\":%s,\"kd_fps\":%s}}",
+                "\"apple_modules\":{\"corefp_core\":%s,\"sap\":%s,\"sap_prime\":%s,"
+                "\"adi\":%s,\"adi_prov\":%s,\"adi_otp\":%s,"
+                "\"fpdi\":%s,\"fpdi_lifecycle\":%s,\"kd_fps\":%s}}",
                 srv->mod ? "ready" : "not_configured",
                 srv->mod ? "true" : "false",
                 esc_lib,
                 esc_adi,
+                (unsigned int)(srv->socket_mode & 0777u),
+                srv->device_id_source ? srv->device_id_source : "fallback",
                 srv->fn_nac_init ? "true" : "false",
                 srv->fn_nac_key_est ? "true" : "false",
                 srv->fn_nac_sign ? "true" : "false",
@@ -512,8 +776,15 @@ static void handle_request(corefp_ipc_server_t *srv,
                 srv->fn_fps_ckc ? "true" : "false",
                 srv->corefp_core_present ? "true" : "false",
                 (srv->fn_sap_init && srv->fn_sap_exchange) ? "true" : "false",
+                (srv->fn_sap_prime && srv->fn_sap_process_resp) ? "true" : "false",
                 (srv->mod_adi && srv->fn_adi_is_provisioned) ? "true" : "false",
+                (srv->mod_adi && srv->fn_adi_prov_start && srv->fn_adi_prov_end) ? "true" : "false",
+                (srv->mod_adi && srv->fn_adi_otp_request && srv->fn_adi_sync) ? "true" : "false",
                 srv->fn_fpdi_get_version ? "true" : "false",
+                (srv->fn_fpdi_create && srv->fn_fpdi_init && srv->fn_fpdi_setup && srv->fn_fpdi_sign &&
+                 srv->fn_fpdi_destroy)
+                    ? "true"
+                    : "false",
                 (srv->fn_kd_gen_spc && srv->fn_kd_proc_ckc) ? "true" : "false");
             if (n < 0 || (size_t)n >= cap) {
                 free(json);
@@ -862,7 +1133,7 @@ static void handle_request(corefp_ipc_server_t *srv,
                 hw.id_length = req->payload_len;
                 memcpy(hw.id, req_payload, req->payload_len);
             } else {
-                derive_default_hw_info(&hw);
+                derive_default_hw_info(srv, &hw);
             }
             uint64_t sap_ctx = 0;
             int32_t rc = (int32_t)corefp_x18_call2(srv->fn_sap_init, (uintptr_t)&sap_ctx, (uintptr_t)&hw);
@@ -1028,9 +1299,13 @@ static void handle_request(corefp_ipc_server_t *srv,
                 resp->status = COREFP_STATUS_UNSUPPORTED;
                 return;
             }
+            uint32_t kind = 1u;
+            if (req->payload_len >= 4u && req_payload) {
+                memcpy(&kind, req_payload, 4u);
+            }
             uint32_t ver[3] = {0, 0, 0};
             int32_t rc = (int32_t)corefp_x18_call4(srv->fn_fpdi_get_version,
-                                                   0u,
+                                                   (uint64_t)kind,
                                                    (uintptr_t)&ver[0],
                                                    (uintptr_t)&ver[1],
                                                    (uintptr_t)&ver[2]);
@@ -1082,6 +1357,719 @@ static void handle_request(corefp_ipc_server_t *srv,
             return;
         }
 
+        case COREFP_OP_SAP_PRIME: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_sap_prime) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            corefp_session_t *sess = find_session(srv, req->session_id, SESSION_SAP);
+            if (!sess) {
+                resp->status = COREFP_STATUS_NO_SESSION;
+                return;
+            }
+            if (!req_payload || req->payload_len < 4u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint32_t action = 0;
+            memcpy(&action, req_payload, 4u);
+            const uint8_t *in_bytes = req_payload + 4u;
+            uint32_t in_len = req->payload_len - 4u;
+            uint8_t *guest_out = NULL;
+            uint32_t guest_out_len = 0;
+            int32_t rc = (int32_t)corefp_x18_call6(srv->fn_sap_prime,
+                                                   sess->guest_ctx,
+                                                   (uint64_t)action,
+                                                   (uintptr_t)in_bytes,
+                                                   (uint64_t)in_len,
+                                                   (uintptr_t)&guest_out,
+                                                   (uintptr_t)&guest_out_len);
+            if (rc != 0 || guest_out_len > COREFP_IPC_MAX_PAYLOAD || (guest_out_len > 0 && !guest_out)) {
+                if (guest_out && srv->fn_fp_dispose_storage) {
+                    (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)guest_out);
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            uint8_t *out_buf = guest_out_len > 0 ? (uint8_t *)malloc(guest_out_len) : NULL;
+            if (guest_out_len > 0 && !out_buf) {
+                if (guest_out && srv->fn_fp_dispose_storage) {
+                    (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)guest_out);
+                }
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            if (guest_out_len > 0) {
+                memcpy(out_buf, guest_out, guest_out_len);
+            }
+            if (guest_out && srv->fn_fp_dispose_storage) {
+                (void)corefp_x18_call1(srv->fn_fp_dispose_storage, (uintptr_t)guest_out);
+            }
+            resp->status = COREFP_STATUS_OK;
+            resp->payload_len = guest_out_len;
+            *resp_payload = out_buf;
+            return;
+        }
+
+        case COREFP_OP_SAP_PROCESS_RESPONSE: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_sap_process_resp) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            corefp_session_t *sess = find_session(srv, req->session_id, SESSION_SAP);
+            if (!sess) {
+                resp->status = COREFP_STATUS_NO_SESSION;
+                return;
+            }
+            if (!req_payload || req->payload_len < 4u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint32_t hdr_len = 0;
+            memcpy(&hdr_len, req_payload, 4u);
+            if (hdr_len > req->payload_len - 4u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            const uint8_t *hdr_bytes = req_payload + 4u;
+            const uint8_t *body_bytes = hdr_bytes + hdr_len;
+            uint32_t body_len = (req->payload_len - 4u) - hdr_len;
+            int32_t rc = (int32_t)corefp_x18_call5(srv->fn_sap_process_resp,
+                                                   sess->guest_ctx,
+                                                   (uintptr_t)hdr_bytes,
+                                                   (uint64_t)hdr_len,
+                                                   (uintptr_t)body_bytes,
+                                                   (uint64_t)body_len);
+            if (rc != 0) {
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_ADI_PROV_START: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_adi_prov_start) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (!req_payload || req->payload_len < 8u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint64_t ds_id = 0;
+            memcpy(&ds_id, req_payload, 8u);
+            const uint8_t *spim = req_payload + 8u;
+            uint32_t spim_len = req->payload_len - 8u;
+            uint8_t *cpim = NULL;
+            uint32_t cpim_len = 0;
+            uint32_t adi_sess = 0;
+            int32_t rc = (int32_t)corefp_x18_call6(srv->fn_adi_prov_start,
+                                                   ds_id,
+                                                   (uintptr_t)spim,
+                                                   (uint64_t)spim_len,
+                                                   (uintptr_t)&cpim,
+                                                   (uintptr_t)&cpim_len,
+                                                   (uintptr_t)&adi_sess);
+            if (rc != 0 || cpim_len > COREFP_IPC_MAX_PAYLOAD || (cpim_len > 0 && !cpim)) {
+                if (cpim && srv->fn_adi_dispose) {
+                    (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)cpim);
+                }
+                if (adi_sess != 0 && srv->fn_adi_prov_destroy) {
+                    (void)corefp_x18_call1(srv->fn_adi_prov_destroy, adi_sess);
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            uint8_t *out_buf = cpim_len > 0 ? (uint8_t *)malloc(cpim_len) : NULL;
+            if (cpim_len > 0 && !out_buf) {
+                if (cpim && srv->fn_adi_dispose) {
+                    (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)cpim);
+                }
+                if (adi_sess != 0 && srv->fn_adi_prov_destroy) {
+                    (void)corefp_x18_call1(srv->fn_adi_prov_destroy, adi_sess);
+                }
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            if (cpim_len > 0) {
+                memcpy(out_buf, cpim, cpim_len);
+            }
+            if (cpim && srv->fn_adi_dispose) {
+                (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)cpim);
+            }
+            corefp_session_t *sess = alloc_session(srv, SESSION_ADI_PROV, (uint64_t)adi_sess);
+            if (!sess) {
+                free(out_buf);
+                if (adi_sess != 0 && srv->fn_adi_prov_destroy) {
+                    (void)corefp_x18_call1(srv->fn_adi_prov_destroy, adi_sess);
+                }
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            resp->status = COREFP_STATUS_OK;
+            resp->session_id = sess->id;
+            resp->payload_len = cpim_len;
+            *resp_payload = out_buf;
+            return;
+        }
+
+        case COREFP_OP_ADI_PROV_END: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_adi_prov_end) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            corefp_session_t *sess = find_session(srv, req->session_id, SESSION_ADI_PROV);
+            if (!sess) {
+                resp->status = COREFP_STATUS_NO_SESSION;
+                return;
+            }
+            if (!req_payload || req->payload_len < 4u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint32_t ptm_len = 0;
+            memcpy(&ptm_len, req_payload, 4u);
+            if (ptm_len > req->payload_len - 4u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            const uint8_t *ptm = req_payload + 4u;
+            const uint8_t *tk = ptm + ptm_len;
+            uint32_t tk_len = (req->payload_len - 4u) - ptm_len;
+            uint32_t adi_sess = (uint32_t)sess->guest_ctx;
+            int32_t rc = (int32_t)corefp_x18_call5(srv->fn_adi_prov_end,
+                                                   adi_sess,
+                                                   (uintptr_t)ptm,
+                                                   (uint64_t)ptm_len,
+                                                   (uintptr_t)tk,
+                                                   (uint64_t)tk_len);
+            if (rc != 0 && adi_sess != 0 && srv->fn_adi_prov_destroy) {
+                (void)corefp_x18_call1(srv->fn_adi_prov_destroy, adi_sess);
+            }
+            memset(sess, 0, sizeof(*sess));
+            if (rc != 0) {
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_ADI_OTP_REQUEST: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_adi_otp_request) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (!req_payload || req->payload_len < 8u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint64_t ds_id = 0;
+            memcpy(&ds_id, req_payload, 8u);
+            uint8_t *mid = NULL;
+            uint32_t mid_len = 0;
+            uint8_t *otp = NULL;
+            uint32_t otp_len = 0;
+            int32_t rc = (int32_t)corefp_x18_call5(srv->fn_adi_otp_request,
+                                                   ds_id,
+                                                   (uintptr_t)&mid,
+                                                   (uintptr_t)&mid_len,
+                                                   (uintptr_t)&otp,
+                                                   (uintptr_t)&otp_len);
+            if (rc != 0 || mid_len > COREFP_IPC_MAX_PAYLOAD - 4u ||
+                otp_len > COREFP_IPC_MAX_PAYLOAD - 4u - mid_len ||
+                (mid_len > 0 && !mid) || (otp_len > 0 && !otp)) {
+                if (mid && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)mid);
+                if (otp && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)otp);
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            uint32_t total = 4u + mid_len + otp_len;
+            uint8_t *out_buf = (uint8_t *)malloc(total);
+            if (!out_buf) {
+                if (mid && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)mid);
+                if (otp && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)otp);
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            memcpy(out_buf, &mid_len, 4u);
+            if (mid_len > 0) memcpy(out_buf + 4u, mid, mid_len);
+            if (otp_len > 0) memcpy(out_buf + 4u + mid_len, otp, otp_len);
+            if (mid && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)mid);
+            if (otp && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)otp);
+            resp->status = COREFP_STATUS_OK;
+            resp->payload_len = total;
+            *resp_payload = out_buf;
+            return;
+        }
+
+        case COREFP_OP_ADI_SYNC: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_adi_sync) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (!req_payload || req->payload_len < 8u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint64_t ds_id = 0;
+            memcpy(&ds_id, req_payload, 8u);
+            const uint8_t *sim = req_payload + 8u;
+            uint32_t sim_len = req->payload_len - 8u;
+            uint8_t *mid = NULL;
+            uint32_t mid_len = 0;
+            uint8_t *srm = NULL;
+            uint32_t srm_len = 0;
+            int32_t rc = (int32_t)corefp_x18_call7(srv->fn_adi_sync,
+                                                   ds_id,
+                                                   (uintptr_t)sim,
+                                                   (uint64_t)sim_len,
+                                                   (uintptr_t)&mid,
+                                                   (uintptr_t)&mid_len,
+                                                   (uintptr_t)&srm,
+                                                   (uintptr_t)&srm_len);
+            if (rc != 0 || mid_len > COREFP_IPC_MAX_PAYLOAD - 4u ||
+                srm_len > COREFP_IPC_MAX_PAYLOAD - 4u - mid_len ||
+                (mid_len > 0 && !mid) || (srm_len > 0 && !srm)) {
+                if (mid && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)mid);
+                if (srm && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)srm);
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            uint32_t total = 4u + mid_len + srm_len;
+            uint8_t *out_buf = (uint8_t *)malloc(total);
+            if (!out_buf) {
+                if (mid && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)mid);
+                if (srm && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)srm);
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            memcpy(out_buf, &mid_len, 4u);
+            if (mid_len > 0) memcpy(out_buf + 4u, mid, mid_len);
+            if (srm_len > 0) memcpy(out_buf + 4u + mid_len, srm, srm_len);
+            if (mid && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)mid);
+            if (srm && srv->fn_adi_dispose) (void)corefp_x18_call1(srv->fn_adi_dispose, (uintptr_t)srm);
+            resp->status = COREFP_STATUS_OK;
+            resp->payload_len = total;
+            *resp_payload = out_buf;
+            return;
+        }
+
+        case COREFP_OP_ADI_ERASE: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_adi_erase) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (!req_payload || req->payload_len < 8u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint64_t ds_id = 0;
+            memcpy(&ds_id, req_payload, 8u);
+            int32_t rc = (int32_t)corefp_x18_call1(srv->fn_adi_erase, ds_id);
+            if (rc != 0) {
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_ADI_GET_ROUTING: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_adi_get_routing) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (!req_payload || req->payload_len < 8u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint64_t ds_id = 0;
+            memcpy(&ds_id, req_payload, 8u);
+            uint64_t routing = 0;
+            int32_t rc = (int32_t)corefp_x18_call2(srv->fn_adi_get_routing, ds_id, (uintptr_t)&routing);
+            if (rc != 0) {
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            uint8_t *out_buf = (uint8_t *)malloc(8u);
+            if (!out_buf) {
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            memcpy(out_buf, &routing, 8u);
+            resp->status = COREFP_STATUS_OK;
+            resp->payload_len = 8u;
+            *resp_payload = out_buf;
+            return;
+        }
+
+        case COREFP_OP_ADI_SET_ROUTING: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_adi_set_routing) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (!req_payload || req->payload_len < 16u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint64_t ds_id = 0;
+            uint64_t routing = 0;
+            memcpy(&ds_id, req_payload, 8u);
+            memcpy(&routing, req_payload + 8u, 8u);
+            int32_t rc = (int32_t)corefp_x18_call2(srv->fn_adi_set_routing, ds_id, routing);
+            if (rc != 0) {
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_FPDI_CREATE: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_fpdi_create) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            if (req->payload_len != 0u && req->payload_len != 12u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            void *attr = NULL;
+            if (req->payload_len == 12u && req_payload && srv->fn_fpdi_attr_init) {
+                uint32_t privacy_level = 0;
+                uint32_t attest_mode = 0;
+                uint32_t prime_mode = 0;
+                memcpy(&privacy_level, req_payload, 4u);
+                memcpy(&attest_mode, req_payload + 4u, 4u);
+                memcpy(&prime_mode, req_payload + 8u, 4u);
+                int32_t arc = (int32_t)corefp_x18_call1(srv->fn_fpdi_attr_init, (uintptr_t)&attr);
+                if (arc == 0 && attr) {
+                    if (privacy_level != 0u && srv->fn_fpdi_attr_set_privacy) {
+                        (void)corefp_x18_call2(srv->fn_fpdi_attr_set_privacy, (uintptr_t)attr, privacy_level);
+                    }
+                    if (attest_mode != 0u && srv->fn_fpdi_attr_set_attest) {
+                        (void)corefp_x18_call2(srv->fn_fpdi_attr_set_attest, (uintptr_t)attr, attest_mode);
+                    }
+                    if (prime_mode != 0u && srv->fn_fpdi_attr_set_prime) {
+                        (void)corefp_x18_call2(srv->fn_fpdi_attr_set_prime, (uintptr_t)attr, prime_mode);
+                    }
+                }
+            }
+            void *fpdi_ctx = NULL;
+            uint8_t *req_buf = NULL;
+            uint32_t req_len = 0;
+            int32_t rc = (int32_t)corefp_x18_call4(srv->fn_fpdi_create,
+                                                   (uintptr_t)&fpdi_ctx,
+                                                   (uintptr_t)attr,
+                                                   (uintptr_t)&req_buf,
+                                                   (uintptr_t)&req_len);
+            if (attr && srv->fn_fpdi_attr_destroy) {
+                (void)corefp_x18_call1(srv->fn_fpdi_attr_destroy, (uintptr_t)&attr);
+            }
+            if (rc != 0 || !fpdi_ctx || req_len > COREFP_IPC_MAX_PAYLOAD || (req_len > 0 && !req_buf)) {
+                if (req_buf && srv->fn_fpdi_data_destroy) {
+                    (void)corefp_x18_call1(srv->fn_fpdi_data_destroy, (uintptr_t)&req_buf);
+                }
+                if (fpdi_ctx && srv->fn_fpdi_destroy) {
+                    (void)corefp_x18_call1(srv->fn_fpdi_destroy, (uintptr_t)&fpdi_ctx);
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            uint8_t *out_buf = req_len > 0 ? (uint8_t *)malloc(req_len) : NULL;
+            if (req_len > 0 && !out_buf) {
+                if (req_buf && srv->fn_fpdi_data_destroy) {
+                    (void)corefp_x18_call1(srv->fn_fpdi_data_destroy, (uintptr_t)&req_buf);
+                }
+                if (fpdi_ctx && srv->fn_fpdi_destroy) {
+                    (void)corefp_x18_call1(srv->fn_fpdi_destroy, (uintptr_t)&fpdi_ctx);
+                }
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            if (req_len > 0) memcpy(out_buf, req_buf, req_len);
+            if (req_buf && srv->fn_fpdi_data_destroy) {
+                (void)corefp_x18_call1(srv->fn_fpdi_data_destroy, (uintptr_t)&req_buf);
+            }
+            corefp_session_t *sess = alloc_session(srv, SESSION_FPDI, (uintptr_t)fpdi_ctx);
+            if (!sess) {
+                free(out_buf);
+                if (fpdi_ctx && srv->fn_fpdi_destroy) {
+                    (void)corefp_x18_call1(srv->fn_fpdi_destroy, (uintptr_t)&fpdi_ctx);
+                }
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            resp->status = COREFP_STATUS_OK;
+            resp->session_id = sess->id;
+            resp->payload_len = req_len;
+            *resp_payload = out_buf;
+            return;
+        }
+
+        case COREFP_OP_FPDI_INIT: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_fpdi_init) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            corefp_session_t *sess = find_session(srv, req->session_id, SESSION_FPDI);
+            if (!sess) {
+                resp->status = COREFP_STATUS_NO_SESSION;
+                return;
+            }
+            uint8_t *out_ptr = NULL;
+            uint32_t out_len = 0;
+            int32_t rc = (int32_t)corefp_x18_call5(srv->fn_fpdi_init,
+                                                   sess->guest_ctx,
+                                                   (uintptr_t)req_payload,
+                                                   (uint64_t)req->payload_len,
+                                                   (uintptr_t)&out_ptr,
+                                                   (uintptr_t)&out_len);
+            if (rc != 0 || out_len > COREFP_IPC_MAX_PAYLOAD || (out_len > 0 && !out_ptr)) {
+                if (out_ptr && srv->fn_fpdi_data_destroy) {
+                    (void)corefp_x18_call1(srv->fn_fpdi_data_destroy, (uintptr_t)&out_ptr);
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            uint8_t *out_buf = out_len > 0 ? (uint8_t *)malloc(out_len) : NULL;
+            if (out_len > 0 && !out_buf) {
+                if (out_ptr && srv->fn_fpdi_data_destroy) {
+                    (void)corefp_x18_call1(srv->fn_fpdi_data_destroy, (uintptr_t)&out_ptr);
+                }
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            if (out_len > 0) memcpy(out_buf, out_ptr, out_len);
+            if (out_ptr && srv->fn_fpdi_data_destroy) {
+                (void)corefp_x18_call1(srv->fn_fpdi_data_destroy, (uintptr_t)&out_ptr);
+            }
+            resp->status = COREFP_STATUS_OK;
+            resp->payload_len = out_len;
+            *resp_payload = out_buf;
+            return;
+        }
+
+        case COREFP_OP_FPDI_SETUP: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_fpdi_setup) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            corefp_session_t *sess = find_session(srv, req->session_id, SESSION_FPDI);
+            if (!sess) {
+                resp->status = COREFP_STATUS_NO_SESSION;
+                return;
+            }
+            if (!req_payload || req->payload_len == 0u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            int32_t rc = (int32_t)corefp_x18_call3(srv->fn_fpdi_setup,
+                                                   sess->guest_ctx,
+                                                   (uintptr_t)req_payload,
+                                                   (uint64_t)req->payload_len);
+            if (rc != 0) {
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
+        case COREFP_OP_FPDI_SIGN: {
+            if (!srv->mod) {
+                resp->status = COREFP_STATUS_NOT_CONFIGURED;
+                return;
+            }
+            if (!srv->fn_fpdi_sign) {
+                resp->status = COREFP_STATUS_UNSUPPORTED;
+                return;
+            }
+            corefp_session_t *sess = find_session(srv, req->session_id, SESSION_FPDI);
+            if (!sess) {
+                resp->status = COREFP_STATUS_NO_SESSION;
+                return;
+            }
+            if (!req_payload || req->payload_len == 0u) {
+                resp->status = COREFP_STATUS_INVALID_ARG;
+                return;
+            }
+            uint8_t *sig_ptr = NULL;
+            uint32_t sig_len = 0;
+            int32_t rc = (int32_t)corefp_x18_call5(srv->fn_fpdi_sign,
+                                                   sess->guest_ctx,
+                                                   (uintptr_t)req_payload,
+                                                   (uint64_t)req->payload_len,
+                                                   (uintptr_t)&sig_ptr,
+                                                   (uintptr_t)&sig_len);
+            if (rc != 0 || sig_len > COREFP_IPC_MAX_PAYLOAD || (sig_len > 0 && !sig_ptr)) {
+                if (sig_ptr && srv->fn_fpdi_data_destroy) {
+                    (void)corefp_x18_call1(srv->fn_fpdi_data_destroy, (uintptr_t)&sig_ptr);
+                }
+                resp->status = COREFP_STATUS_CRYPTO_FAILED;
+                uint8_t *eb = (uint8_t *)malloc(4u);
+                if (eb) {
+                    memcpy(eb, &rc, 4u);
+                    resp->payload_len = 4u;
+                    *resp_payload = eb;
+                }
+                return;
+            }
+            uint8_t *out_buf = sig_len > 0 ? (uint8_t *)malloc(sig_len) : NULL;
+            if (sig_len > 0 && !out_buf) {
+                if (sig_ptr && srv->fn_fpdi_data_destroy) {
+                    (void)corefp_x18_call1(srv->fn_fpdi_data_destroy, (uintptr_t)&sig_ptr);
+                }
+                resp->status = COREFP_STATUS_INTERNAL_ERROR;
+                return;
+            }
+            if (sig_len > 0) memcpy(out_buf, sig_ptr, sig_len);
+            if (sig_ptr && srv->fn_fpdi_data_destroy) {
+                (void)corefp_x18_call1(srv->fn_fpdi_data_destroy, (uintptr_t)&sig_ptr);
+            }
+            resp->status = COREFP_STATUS_OK;
+            resp->payload_len = sig_len;
+            *resp_payload = out_buf;
+            return;
+        }
+
+        case COREFP_OP_FPDI_DESTROY: {
+            corefp_session_t *sess = find_session(srv, req->session_id, SESSION_FPDI);
+            if (!sess) {
+                resp->status = COREFP_STATUS_NO_SESSION;
+                return;
+            }
+            if (srv->fn_fpdi_destroy && sess->guest_ctx != 0) {
+                void *fpdi_ctx = (void *)(uintptr_t)sess->guest_ctx;
+                (void)corefp_x18_call1(srv->fn_fpdi_destroy, (uintptr_t)&fpdi_ctx);
+            }
+            memset(sess, 0, sizeof(*sess));
+            resp->status = COREFP_STATUS_OK;
+            return;
+        }
+
         default:
             resp->status = COREFP_STATUS_UNSUPPORTED;
             return;
@@ -1113,7 +2101,7 @@ int corefp_ipc_server_run(corefp_ipc_server_t *srv,
         close(listen_fd);
         return -1;
     }
-    (void)chmod(socket_path, 0600);
+    (void)chmod(socket_path, srv->socket_mode ? srv->socket_mode : (mode_t)COREFP_DEFAULT_SOCKET_MODE);
     if (listen(listen_fd, 16) != 0) {
         close(listen_fd);
         (void)unlink(socket_path);

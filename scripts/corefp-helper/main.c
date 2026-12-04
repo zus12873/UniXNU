@@ -18,7 +18,8 @@ static void handle_signal(int sig) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [--socket PATH] [--lib PATH] [--adi-root PATH] [--max-requests N]\n",
+            "Usage: %s [--socket PATH] [--socket-mode OCTAL] [--lib PATH] [--adi-root PATH] "
+            "[--device-id ID] [--max-requests N]\n",
             prog ? prog : "unixnu-corefp-helper");
 }
 
@@ -26,15 +27,27 @@ int main(int argc, char **argv) {
     const char *socket_path = COREFP_DEFAULT_SOCKET_PATH;
     const char *lib_path = NULL;
     const char *adi_root = NULL;
+    const char *device_id = NULL;
+    uint32_t socket_mode = COREFP_DEFAULT_SOCKET_MODE;
     uint32_t max_requests = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             socket_path = argv[++i];
+        } else if (strcmp(argv[i], "--socket-mode") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            unsigned long mode = strtoul(argv[++i], &end, 8);
+            if (!end || *end != '\0' || mode == 0 || mode > 0777ul) {
+                fprintf(stderr, "invalid --socket-mode (expected octal 0001..0777)\n");
+                return 2;
+            }
+            socket_mode = (uint32_t)mode;
         } else if (strcmp(argv[i], "--lib") == 0 && i + 1 < argc) {
             lib_path = argv[++i];
         } else if (strcmp(argv[i], "--adi-root") == 0 && i + 1 < argc) {
             adi_root = argv[++i];
+        } else if (strcmp(argv[i], "--device-id") == 0 && i + 1 < argc) {
+            device_id = argv[++i];
         } else if (strcmp(argv[i], "--max-requests") == 0 && i + 1 < argc) {
             unsigned long v = strtoul(argv[++i], NULL, 10);
             max_requests = (uint32_t)v;
@@ -60,6 +73,10 @@ int main(int argc, char **argv) {
     if (!srv) {
         fprintf(stderr, "unixnu-corefp-helper: failed to initialize server\n");
         return 1;
+    }
+    corefp_ipc_server_set_socket_mode(srv, socket_mode);
+    if (device_id && device_id[0] != '\0') {
+        corefp_ipc_server_set_device_id(srv, device_id);
     }
 
     // Attempt initial library load; absence is non-fatal (not_configured).

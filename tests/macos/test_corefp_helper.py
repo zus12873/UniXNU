@@ -1699,12 +1699,161 @@ class CoreFPHelperTests(unittest.TestCase):
                 st, _, key_blob = _ipc_call(sock_path, OP_FPS_CKC, b"\x44ckc", session_id=fps_sid)
                 self.assertEqual(st, ST_OK)
                 self.assertEqual(key_blob, b"FPSKEY:" + bytes([(0x33 ^ 0xA5) ^ 0x44]))
+
+                # 8. Socket permissions default to 0666 so non-root daemons can connect
+                self.assertEqual(os.stat(sock_path).st_mode & 0o777, 0o666)
+                self.assertEqual(status_obj.get("socket_mode"), "0666")
+                self.assertIn(status_obj.get("device_id_source"), ("iokit", "hostuuid", "fallback"))
+
+                # 9. Extended ADI/FPDI/SAP opcodes report UNSUPPORTED cleanly on fixture ELF
+                st_unsupported = 3
+                for op in (15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27):
+                    st_ext, _, _ = _ipc_call(sock_path, op, b"\x00" * 16)
+                    self.assertEqual(st_ext, st_unsupported, f"opcode {op} expected ST_UNSUPPORTED, got {st_ext}")
+                st_dest, _, _ = _ipc_call(sock_path, 28, session_id=9999)
+                self.assertEqual(st_dest, ST_NO_SESSION)
             finally:
                 proc.terminate()
                 stdout, stderr = proc.communicate(timeout=10.0)
 
             self.assertEqual(proc.returncode, 0, f"daemon rc={proc.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}")
             self.assertFalse(sock_path.exists(), "socket should be unlinked on clean SIGTERM shutdown")
+
+    def test_socket_mode_and_device_id_overrides_and_auto_adi_root_asan(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            staged = base / "staged-asan"
+            subprocess.run(
+                [sys.executable, str(HELPER_DIR / "build.py"), str(staged), "host", "--asan"],
+                check=True,
+            )
+            daemon_bin = staged / "bin/unixnu-corefp-helper"
+            sock_path = base / "restricted.sock"
+            # Deliberately pass a non-existent nested directory to verify auto-creation.
+            adi_root = base / "deep/nested/adi_root"
+
+            proc = subprocess.Popen(
+                [
+                    str(daemon_bin),
+                    "--socket",
+                    str(sock_path),
+                    "--socket-mode",
+                    "0600",
+                    "--device-id",
+                    "unit-test-device-seed",
+                    "--lib",
+                    str(base / "absent.so"),
+                    "--adi-root",
+                    str(adi_root),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not sock_path.exists():
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"daemon exited early: {proc.stderr.read()}")
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("timed out waiting for corefp socket")
+                    time.sleep(0.02)
+
+                self.assertTrue(adi_root.is_dir(), "daemon should auto-create missing --adi-root")
+                self.assertEqual(os.stat(sock_path).st_mode & 0o777, 0o600)
+
+                st, _, body = _ipc_call(sock_path, OP_STATUS)
+                self.assertEqual(st, ST_OK)
+                status_obj = json.loads(body.decode("utf-8"))
+                self.assertEqual(status_obj["socket_mode"], "0600")
+                self.assertEqual(status_obj["device_id_source"], "override")
+            finally:
+                proc.terminate()
+                stdout, stderr = proc.communicate(timeout=10.0)
+            self.assertEqual(proc.returncode, 0, f"daemon rc={proc.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+
+    def test_live_staged_apple_corefp_when_present_asan(self) -> None:
+        lib_path = ROOT / ".cache/corefp/libCoreFP.so"
+        if not lib_path.is_file():
+            self.skipTest(f"local proprietary blobs not staged at {lib_path}")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            staged = base / "staged-asan"
+            subprocess.run(
+                [sys.executable, str(HELPER_DIR / "build.py"), str(staged), "host", "--asan"],
+                check=True,
+            )
+            daemon_bin = staged / "bin/unixnu-corefp-helper"
+            sock_path = base / "live.sock"
+            adi_root = base / "adi_live"
+
+            proc = subprocess.Popen(
+                [
+                    str(daemon_bin),
+                    "--socket",
+                    str(sock_path),
+                    "--lib",
+                    str(lib_path),
+                    "--adi-root",
+                    str(adi_root),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5.0
+                while not sock_path.exists():
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"daemon exited early: {proc.stderr.read()}")
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("timed out waiting for live corefp socket")
+                    time.sleep(0.02)
+
+                st, _, body = _ipc_call(sock_path, OP_STATUS)
+                self.assertEqual(st, ST_OK)
+                status_obj = json.loads(body.decode("utf-8"))
+                self.assertTrue(status_obj["lib_loaded"])
+                self.assertEqual(status_obj["socket_mode"], "0666")
+                mods = status_obj["apple_modules"]
+                self.assertTrue(mods["corefp_core"])
+                self.assertTrue(mods["sap"])
+                self.assertTrue(mods["sap_prime"])
+                self.assertTrue(mods["adi"])
+                self.assertTrue(mods["adi_prov"])
+                self.assertTrue(mods["adi_otp"])
+                self.assertTrue(mods["fpdi"])
+                self.assertTrue(mods["fpdi_lifecycle"])
+
+                # SAP init -> teardown
+                st_si, sap_sid, _ = _ipc_call(sock_path, 9)
+                self.assertEqual(st_si, ST_OK)
+                self.assertGreater(sap_sid, 0)
+                st_st, _, _ = _ipc_call(sock_path, 12, session_id=sap_sid)
+                self.assertEqual(st_st, ST_OK)
+
+                # FPDI create -> destroy (real Apple FairPlay Device Identity client request!)
+                st_fc, fpdi_sid, fpdi_req = _ipc_call(sock_path, 24)
+                self.assertEqual(st_fc, ST_OK)
+                self.assertGreater(fpdi_sid, 0)
+                self.assertGreaterEqual(len(fpdi_req), 64)
+                st_fd, _, _ = _ipc_call(sock_path, 28, session_id=fpdi_sid)
+                self.assertEqual(st_fd, ST_OK)
+
+                # ADI status & unprovisioned OTP request (expect clean -45061)
+                st_as, _, as_body = _ipc_call(sock_path, 14, struct.pack("<Q", 0))
+                self.assertEqual(st_as, ST_OK)
+                self.assertEqual(len(as_body), 4)
+                self.assertEqual(struct.unpack("<i", as_body)[0], -45061)
+
+                st_ao, _, ao_body = _ipc_call(sock_path, 19, struct.pack("<Q", 0))
+                self.assertEqual(st_ao, 5)  # COREFP_STATUS_CRYPTO_FAILED
+                self.assertEqual(struct.unpack("<i", ao_body)[0], -45061)
+            finally:
+                proc.terminate()
+                stdout, stderr = proc.communicate(timeout=10.0)
+            self.assertEqual(proc.returncode, 0, f"live daemon rc={proc.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}")
 
 
 if __name__ == "__main__":

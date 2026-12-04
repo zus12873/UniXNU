@@ -19,6 +19,7 @@ extern "C" {
 #define COREFP_IPC_MAX_PAYLOAD (4u * 1024u * 1024u)
 #define COREFP_DEFAULT_SOCKET_PATH "/private/var/run/unixnu-corefp-helper.sock"
 #define COREFP_DEFAULT_LIB_PATH "/private/var/ngpu/lib/corefp/libCoreFP.so"
+#define COREFP_DEFAULT_SOCKET_MODE 0666u
 
 typedef enum corefp_ipc_opcode {
     COREFP_OP_PING = 1,
@@ -35,6 +36,20 @@ typedef enum corefp_ipc_opcode {
     COREFP_OP_SAP_TEARDOWN = 12,
     COREFP_OP_FPDI_VERSION = 13,
     COREFP_OP_ADI_STATUS = 14,
+    COREFP_OP_SAP_PRIME = 15,
+    COREFP_OP_SAP_PROCESS_RESPONSE = 16,
+    COREFP_OP_ADI_PROV_START = 17,
+    COREFP_OP_ADI_PROV_END = 18,
+    COREFP_OP_ADI_OTP_REQUEST = 19,
+    COREFP_OP_ADI_SYNC = 20,
+    COREFP_OP_ADI_ERASE = 21,
+    COREFP_OP_ADI_GET_ROUTING = 22,
+    COREFP_OP_ADI_SET_ROUTING = 23,
+    COREFP_OP_FPDI_CREATE = 24,
+    COREFP_OP_FPDI_INIT = 25,
+    COREFP_OP_FPDI_SETUP = 26,
+    COREFP_OP_FPDI_SIGN = 27,
+    COREFP_OP_FPDI_DESTROY = 28,
 } corefp_ipc_opcode_t;
 
 typedef enum corefp_ipc_status {
@@ -65,6 +80,14 @@ typedef struct corefp_ipc_server corefp_ipc_server_t;
 // Create/destroy server state (without binding socket yet; allows direct unit tests too).
 corefp_ipc_server_t *corefp_ipc_server_create(const char *adi_root);
 void corefp_ipc_server_destroy(corefp_ipc_server_t *srv);
+
+// Configure Unix socket permission bits (defaults to COREFP_DEFAULT_SOCKET_MODE = 0666 so
+// non-root daemons such as identityservicesd, Music.app, and _fpsd can connect when the
+// LaunchDaemon runs as root).
+void corefp_ipc_server_set_socket_mode(corefp_ipc_server_t *srv, uint32_t mode);
+
+// Override deterministic device identity seed (primarily for reproducible host tests).
+void corefp_ipc_server_set_device_id(corefp_ipc_server_t *srv, const char *device_id);
 
 // Attempt to load an AArch64 ELF library into the server.
 // Returns COREFP_STATUS_OK, COREFP_STATUS_NOT_CONFIGURED (if absent), or COREFP_STATUS_LOAD_FAILED.
