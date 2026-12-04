@@ -68,6 +68,16 @@ def main() -> None:
     if archs != "arm64":
         raise SystemExit(f"expected pure arm64 binary, got: {archs}")
 
+    # Trustcache-signed platform binaries on macOS 27 run under CS_ENFORCEMENT;
+    # grant MAP_JIT + unsigned executable memory so the AArch64 ELF loader can
+    # transition copied .text pages to RX without triggering CODESIGNING Invalid Page.
+    entitlements = {
+        "com.apple.security.cs.allow-jit": True,
+        "com.apple.security.cs.allow-unsigned-executable-memory": True,
+    }
+    entitlements_path = out / "corefp-helper-entitlements.plist"
+    entitlements_path.write_bytes(plistlib.dumps(entitlements, fmt=plistlib.FMT_XML))
+
     subprocess.run(
         [
             "codesign",
@@ -78,11 +88,22 @@ def main() -> None:
             "4096",
             "--identifier",
             "org.unixnu.corefp-helper",
+            "--entitlements",
+            str(entitlements_path),
             str(binary),
         ],
         check=True,
     )
     subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
+    actual_entitlements = plistlib.loads(
+        subprocess.check_output(
+            ["codesign", "--display", "--entitlements", ":-", str(binary)],
+            stderr=subprocess.DEVNULL,
+        )
+    )
+    if actual_entitlements != entitlements:
+        raise SystemExit(f"signed corefp helper entitlements mismatch: {actual_entitlements!r}")
+    entitlements_path.unlink(missing_ok=True)
     detail = subprocess.run(
         ["codesign", "--display", "--verbose=4", str(binary)],
         check=True,
@@ -117,6 +138,7 @@ def main() -> None:
         "arch": archs,
         "asan": args.asan,
         "cdhash": match[1],
+        "entitlements": entitlements,
         "files": {
             "bin/unixnu-corefp-helper": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "daemons/org.unixnu.corefp-helper.plist": hashlib.sha256(plist_path.read_bytes()).hexdigest(),

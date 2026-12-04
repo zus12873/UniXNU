@@ -518,16 +518,16 @@ static int apply_final_page_protections(corefp_elf_module_t *mod, char *err_buf,
             run++;
         }
         int os_prot = (cur_prot == 0) ? PROT_NONE : (int)cur_prot;
+        if ((cur_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+            free(page_prot);
+            set_err(err_buf, err_buf_size,
+                    "W^X conflict on 16 KiB host page at vaddr 0x%llx (writable non-RELRO data shares page with RX code)",
+                    (unsigned long long)(mod->min_vaddr_aligned + p * host_page));
+            return COREFP_ELF_ERR_WX_CONFLICT;
+        }
         if (mprotect(mod->base + p * host_page, run * host_page, os_prot) != 0) {
             int saved = errno;
-            bool is_wx = ((cur_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC));
             free(page_prot);
-            if (is_wx) {
-                set_err(err_buf, err_buf_size,
-                        "W^X conflict on 16 KiB host page at vaddr 0x%llx (writable non-RELRO data shares page with RX code)",
-                        (unsigned long long)(mod->min_vaddr_aligned + p * host_page));
-                return COREFP_ELF_ERR_WX_CONFLICT;
-            }
             set_err(err_buf, err_buf_size, "mprotect(prot=0x%x) failed at page %zu: errno=%d", os_prot, p, saved);
             return COREFP_ELF_ERR_MMAP_FAILED;
         }
@@ -784,7 +784,18 @@ int corefp_elf_load_from_memory(const uint8_t *data,
         return COREFP_ELF_ERR_MALFORMED_PHDR;
     }
 
+    // Use MAP_JIT so XNU sets entry->used_for_jit (cs_bypass on instruction fetch)
+    // when unixnu-corefp-helper runs as a trustcache platform binary with
+    // com.apple.security.cs.allow-jit; fall back to plain MAP_ANON only for
+    // unentitled host test binaries that reject MAP_JIT with EPERM/EINVAL.
+#ifdef MAP_JIT
+    void *mapped = mmap(NULL, (size_t)span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (mapped == MAP_FAILED && (errno == EINVAL || errno == EPERM)) {
+        mapped = mmap(NULL, (size_t)span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    }
+#else
     void *mapped = mmap(NULL, (size_t)span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#endif
     if (mapped == MAP_FAILED) {
         int saved = errno;
         free(mod);
