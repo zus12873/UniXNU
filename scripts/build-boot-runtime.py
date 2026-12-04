@@ -364,6 +364,22 @@ def build_fingerprint_runtime(request, addon, work, out):
     return addon
 
 
+def build_power_bridge_runtime(addon, work, out, target='macos27'):
+    """Build and stage the event-driven sheng-power-bridge LaunchDaemon into the macOS runtime addon."""
+    if target != 'macos27' or addon is None:
+        raise ValueError('power-bridge service requires a macOS runtime addon')
+    power_bridge = work / 'power-bridge'
+    script('power-bridge/build.py', power_bridge, target)
+    report = json.loads((power_bridge / 'report.json').read_text())
+    candidate = work / 'power-bridge-addon.bin'
+    script('addon-add-dir.py', addon, candidate, 'bin', power_bridge / 'bin',
+           'Library/LaunchDaemons', power_bridge / 'daemons')
+    staged = out / 'power-bridge-addon.bin'
+    candidate.replace(staged)
+    (out / 'power-bridge.json').write_bytes((power_bridge / 'report.json').read_bytes())
+    return staged, report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--request', type=Path, required=True)
@@ -524,6 +540,7 @@ def main():
         music_report = None
         ids_report = None
         corefp_report = None
+        power_bridge_report = None
         if request.get('target') == 'macos27' and addon is not None:
             # macOS: the stand-in the kernel runs in place of a daemon on its deny-exec list (scripts/absent-service), at
             # /private/var/ngpu/bin/unixnu-absentd; its hash joins the owner trust with the addon's other executables.
@@ -570,6 +587,9 @@ def main():
             addon = out / 'corefp-helper-addon.bin'
             candidate.replace(addon)
             (out / 'corefp-helper.json').write_bytes((corefp / 'report.json').read_bytes())
+            # macOS: event-driven Low/High Power Mode bridge daemon (/private/var/ngpu/bin/sheng-power-bridge) + LaunchDaemon.
+            if request.get('power_bridge', True):
+                addon, power_bridge_report = build_power_bridge_runtime(addon, work, out, request['target'])
             # macOS: .skipbuddy in the Data volume's user template (/Library/User Template/Non_localized, which createhomedir copies
             # into every new home). A new account's first login otherwise runs Setup Assistant's MiniBuddy (MiniLauncherPlugin sets
             # MiniBuddyLaunch unless the home holds .skipbuddy), which keeps loginwindow from starting the Dock and Finder; this
@@ -659,7 +679,7 @@ def main():
             candidate.replace(addon)
         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
                                   or absent_report is not None or music_report is not None or ids_report is not None
-                                  or corefp_report is not None
+                                  or corefp_report is not None or power_bridge_report is not None
                                   or request.get('fingerprint') or request.get('focus_pen')):
             # Keep every original module intact. Append only absent hashes;
             # rebuilding from a previously integrated addon stays idempotent.
