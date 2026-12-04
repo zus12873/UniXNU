@@ -314,10 +314,13 @@ def airplay_sw_encoder_prefs():
     AVConfBasedMirroringSenderAllowAllDevices=false makes APSHasUDPMirroringSenderSupport() return false so
     AirPlayXPCHelper takes classic TCP APEndpointStreamScreen (FigVirtualDisplayProcessor) instead of
     AVConference UDP (VCPRealtimeEncoder, which hardcodes Apple AVE hardware).
+    AVConfBasedMirroringReceiverAllowAllDevices=false makes APSHasUDPMirroringReceiverSupport() return false so
+    AirPlayReceiver disables AVConference UDP (where VCHardwareSettingsMac unconditionally advertises 4:4:4 HEVC
+    '444f' on macOS) and Mac senders fall back to classic TCP APEndpointStreamScreen (single-stream 4:2:0 decoded
+    via VideoToolbox / Qualcomm Iris VPU, honoring receiverSupports444=false).
     receiverSupports444=false makes AirPlayReceiver (APReceiverSystemInfoCopyDisplaysInfoForUserVersion) advertise
-    4:2:0 instead of 4:4:4 HEVC ('444f' / HEVC_Main444_AutoLevel), so Mac senders stream 4:2:0 HEVC that
-    Qualcomm Iris VPU hardware-decodes natively instead of failing with kVTVideoDecoderUnsupportedDataFormatErr (-12910)
-    under VCPDec's HW-only (SW:0) AirPlay receiver path.
+    4:2:0 instead of 4:4:4 HEVC ('444f' / HEVC_Main444_AutoLevel) on the classic TCP path, avoiding
+    kVTVideoDecoderUnsupportedDataFormatErr (-12910) on boards without 4:4:4 HEVC hardware decode.
     In FigVirtualDisplayProcessor (fvdp_initFromPrefs):
     - wirelessdisplay_enable_hw_acc=false passes EnableHardwareAcceleratedVideoEncoder=false to VideoToolbox.
     - wirelessdisplay_encoder_codec_type='avc1' and input/writeback '420f' select AppleH264SW 4:2:0 H.264 instead of
@@ -329,6 +332,7 @@ def airplay_sw_encoder_prefs():
     return {
         'com.apple.airplay.plist': {
             'AVConfBasedMirroringSenderAllowAllDevices': False,
+            'AVConfBasedMirroringReceiverAllowAllDevices': False,
             'receiverSupports444': False,
         },
         'com.apple.coremedia.plist': {

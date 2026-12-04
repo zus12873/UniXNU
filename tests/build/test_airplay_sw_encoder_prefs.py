@@ -22,6 +22,7 @@ class AirPlaySwEncoderPrefsTest(unittest.TestCase):
         prefs = RUNTIME.airplay_sw_encoder_prefs()
         self.assertEqual(set(prefs.keys()), {'com.apple.airplay.plist', 'com.apple.coremedia.plist'})
         self.assertIs(prefs['com.apple.airplay.plist']['AVConfBasedMirroringSenderAllowAllDevices'], False)
+        self.assertIs(prefs['com.apple.airplay.plist']['AVConfBasedMirroringReceiverAllowAllDevices'], False)
         self.assertIs(prefs['com.apple.airplay.plist']['receiverSupports444'], False)
         cm = prefs['com.apple.coremedia.plist']
         self.assertIs(cm['wirelessdisplay_enable_hw_acc'], False)
