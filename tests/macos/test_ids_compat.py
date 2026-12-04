@@ -37,6 +37,7 @@ extern "C" uint32_t unixnu_ids_compat_baa_suppressed_count_for_testing(void);
 extern "C" int unixnu_ids_compat_probe_corefp_helper_for_testing(const char *socket_path,
                                                                  char *out_json,
                                                                  size_t out_cap);
+extern "C" NSDictionary *unixnu_ids_compat_strip_baa_headers_for_testing(NSDictionary *headers);
 
 static id msg0(id target, const char *selName) {
     return ((id (*)(id, SEL))objc_msgSend)(target, sel_registerName(selName));
@@ -249,14 +250,35 @@ int main(int argc, char **argv) {
         NSString *hdrVal = (NSString *)msg0(baaSigner, "isBAASupportedHeaderValue");
         BOOL ftWantsBaa = msgBool0(ftMsg, "wantsBAASigning");
         BOOL baseWantsBaa = msgBool0(baseMsg, "wantsBAASigning");
+        NSDictionary *sampleAkHeaders = @{
+            @"X-Apple-I-MD" : @"otp-token",
+            @"X-Apple-I-MD-M" : @"machine-id",
+            @"X-Apple-I-SDID" : @"sdid",
+            @"x-apple-baa-error" : @"-1",
+            @"x-apple-baa-time" : @"12345",
+            @"x-apple-baa-version" : @"1",
+            @"X-Apple-Host-BAA-Error" : @"-1",
+        };
+        NSDictionary *filteredAk = unixnu_ids_compat_strip_baa_headers_for_testing(sampleAkHeaders);
+        assert(objc_getClass("FTAuthKitManager") != Nil);
         if (!baaDisabled) {
             assert(devIdSup == NO);
             assert([hdrVal isEqualToString:@"0"]);
             assert(ftWantsBaa == NO);
             assert(baseWantsBaa == NO);
-            assert(unixnu_ids_compat_baa_suppressed_count_for_testing() >= 4);
+            assert(filteredAk.count == 3);
+            assert([filteredAk[@"X-Apple-I-MD"] isEqualToString:@"otp-token"]);
+            assert([filteredAk[@"X-Apple-I-MD-M"] isEqualToString:@"machine-id"]);
+            assert([filteredAk[@"X-Apple-I-SDID"] isEqualToString:@"sdid"]);
+            assert(filteredAk[@"x-apple-baa-error"] == nil);
+            assert(filteredAk[@"x-apple-baa-time"] == nil);
+            assert(filteredAk[@"x-apple-baa-version"] == nil);
+            assert(filteredAk[@"X-Apple-Host-BAA-Error"] == nil);
+            assert(unixnu_ids_compat_baa_suppressed_count_for_testing() >= 8);
         } else {
             assert(ftWantsBaa == YES);
+            assert(filteredAk.count == sampleAkHeaders.count);
+            assert(filteredAk[@"x-apple-baa-error"] != nil);
             assert(unixnu_ids_compat_baa_suppressed_count_for_testing() == 0);
         }
 

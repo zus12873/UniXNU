@@ -8,6 +8,9 @@
 //   2. SEP-absent BAA graceful degradation (matching non-T2 Macs):
 //      - IDSBAASigner -isDeviceIdentitySupported -> NO when SEP is unavailable
 //      - FTIDSMessage / IDSBaseMessage / IDSInitializeValidationMessage -wantsBAASigning -> NO
+//      - FTAuthKitManager -anisetteHeadersForRequest:completionBlock: /
+//        -anisetteHeadersWithSigningData:completion: strip x-apple-baa-* error headers from
+//        akd replies while preserving all X-Apple-I-MD* / X-Apple-I-SDID Anisette headers
 //        (eliminating guaranteed-to-fail sepk BAA XPC errors and x-apple-baa-error leakage)
 //   3. Non-blocking unixnu-corefp-helper Unix-domain socket readiness probe.
 
@@ -58,6 +61,8 @@ typedef NS_RETURNS_RETAINED id (*InitNoArgFn)(__attribute__((ns_consumed)) id, S
 using GetPrivRefFn = id (*)(id, SEL, NSError **);
 using KeychainDataFn = NSData *(*)(id, SEL);
 using BoolNoArgFn = BOOL (*)(id, SEL);
+using AnisetteHeadersCompletionBlock = void (^)(NSDictionary *headers);
+using AnisetteHeadersFn = void (*)(id, SEL, id, AnisetteHeadersCompletionBlock);
 
 Class g_privCls = Nil;
 Class g_pubCls = Nil;
@@ -78,6 +83,8 @@ BoolNoArgFn g_origBaaIsDeviceIdentitySupported = nullptr;
 BoolNoArgFn g_origFtIdsWantsBaaSigning = nullptr;
 BoolNoArgFn g_origIdsBaseWantsBaaSigning = nullptr;
 BoolNoArgFn g_origInitValWantsBaaSigning = nullptr;
+AnisetteHeadersFn g_origAnisetteHeadersForRequest = nullptr;
+AnisetteHeadersFn g_origAnisetteHeadersWithSigningData = nullptr;
 
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_forceSoftwareFallback{false};
@@ -552,6 +559,80 @@ BOOL swizzled_initValWantsBaaSigning(id self, SEL _cmd) {
     return g_origInitValWantsBaaSigning ? g_origInitValWantsBaaSigning(self, _cmd) : NO;
 }
 
+bool isBaaHeaderKey(id key) {
+    if (![key isKindOfClass:[NSString class]]) {
+        return false;
+    }
+    NSString *lower = [static_cast<NSString *>(key) lowercaseString];
+    return [lower hasPrefix:@"x-apple-baa-"] || [lower hasPrefix:@"x-apple-host-baa-"];
+}
+
+NSDictionary *stripBaaHeaders(NSDictionary *headers) {
+    if (!headers || ![headers isKindOfClass:[NSDictionary class]] || headers.count == 0) {
+        return headers;
+    }
+    bool foundBaa = false;
+    for (id key in headers) {
+        if (isBaaHeaderKey(key)) {
+            foundBaa = true;
+            break;
+        }
+    }
+    if (!foundBaa) {
+        return headers;
+    }
+    NSMutableDictionary *filtered = [NSMutableDictionary dictionaryWithCapacity:headers.count];
+    uint32_t stripped = 0;
+    for (id key in headers) {
+        if (isBaaHeaderKey(key)) {
+            ++stripped;
+            continue;
+        }
+        filtered[key] = headers[key];
+    }
+    if (stripped > 0) {
+        g_baaSuppressedCount.fetch_add(stripped, std::memory_order_relaxed);
+    }
+    return [filtered copy];
+}
+
+void swizzled_anisetteHeadersForRequest(id self, SEL _cmd, id request, AnisetteHeadersCompletionBlock completion) {
+    if (!g_origAnisetteHeadersForRequest) {
+        if (completion) {
+            completion(nil);
+        }
+        return;
+    }
+    if (!completion || !isBaaCompatActive()) {
+        g_origAnisetteHeadersForRequest(self, _cmd, request, completion);
+        return;
+    }
+    AnisetteHeadersCompletionBlock origCompletion = [completion copy];
+    g_origAnisetteHeadersForRequest(self, _cmd, request, ^(NSDictionary *headers) {
+        origCompletion(stripBaaHeaders(headers));
+    });
+}
+
+void swizzled_anisetteHeadersWithSigningData(id self,
+                                             SEL _cmd,
+                                             id signingData,
+                                             AnisetteHeadersCompletionBlock completion) {
+    if (!g_origAnisetteHeadersWithSigningData) {
+        if (completion) {
+            completion(nil);
+        }
+        return;
+    }
+    if (!completion || !isBaaCompatActive()) {
+        g_origAnisetteHeadersWithSigningData(self, _cmd, signingData, completion);
+        return;
+    }
+    AnisetteHeadersCompletionBlock origCompletion = [completion copy];
+    g_origAnisetteHeadersWithSigningData(self, _cmd, signingData, ^(NSDictionary *headers) {
+        origCompletion(stripBaaHeaders(headers));
+    });
+}
+
 // Framed CFP1 wire header matching scripts/corefp-helper/corefp_ipc.h.
 constexpr uint32_t kCoreFpIpcMagic = 0x43465031u;
 constexpr uint16_t kCoreFpIpcVersion = 1u;
@@ -721,6 +802,18 @@ void installBaaCompatHooks(void) {
         }
     }
 
+    Class authKitMgrCls = objc_getClass("FTAuthKitManager");
+    if (authKitMgrCls) {
+        if (swizzleMethod(authKitMgrCls, @selector(anisetteHeadersForRequest:completionBlock:),
+                          swizzled_anisetteHeadersForRequest, &g_origAnisetteHeadersForRequest)) {
+            installedAny = true;
+        }
+        if (swizzleMethod(authKitMgrCls, @selector(anisetteHeadersWithSigningData:completion:),
+                          swizzled_anisetteHeadersWithSigningData, &g_origAnisetteHeadersWithSigningData)) {
+            installedAny = true;
+        }
+    }
+
     if (installedAny) {
         os_log_info(compatLog(), "installed SEP-absent BAA graceful degradation hooks");
     }
@@ -885,6 +978,11 @@ extern "C" __attribute__((visibility("default"))) int unixnu_ids_compat_probe_co
     char *out_json,
     size_t out_cap) {
     return probeCoreFpHelperStatus(socket_path, out_json, out_cap);
+}
+
+extern "C" __attribute__((visibility("default"))) NSDictionary *unixnu_ids_compat_strip_baa_headers_for_testing(
+    NSDictionary *headers) {
+    return isBaaCompatActive() ? stripBaaHeaders(headers) : headers;
 }
 
 @interface UniXNUIdsCompatBootstrap : NSObject
