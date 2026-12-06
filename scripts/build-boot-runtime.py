@@ -543,6 +543,7 @@ def main():
         absent_report = None
         music_report = None
         ids_report = None
+        airdrop_report = None
         corefp_report = None
         power_bridge_report = None
         if request.get('target') == 'macos27' and addon is not None:
@@ -576,6 +577,15 @@ def main():
             addon = out / 'ids-compat-addon.bin'
             candidate.replace(addon)
             (out / 'ids-compat.json').write_bytes((ids / 'report.json').read_bytes())
+            # macOS: owner rapportd same-Apple-ID AirDrop pairing compatibility (/usr/lib/libunixnu_airdrop_compat.dylib).
+            airdrop = work / 'airdrop-compat'
+            script('airdrop-compat/build.py', airdrop, 'macos27')
+            airdrop_report = json.loads((airdrop / 'report.json').read_text())
+            candidate = work / 'airdrop-compat-addon.bin'
+            script('addon-add-dir.py', addon, candidate, 'lib', airdrop / 'lib')
+            addon = out / 'airdrop-compat-addon.bin'
+            candidate.replace(addon)
+            (out / 'airdrop-compat.json').write_bytes((airdrop / 'report.json').read_bytes())
             # macOS: pure-arm64 (non-arm64e) software FairPlay helper daemon (/private/var/ngpu/bin/unixnu-corefp-helper)
             # + LaunchDaemon. Proprietary libCoreFP.so is never bundled by default; helper runs in not_configured state
             # until the user stages local blobs to /private/var/db/unixnu-corefp/lib/ (or sets UNIXNU_COREFP_LOCAL_DIR).
@@ -683,7 +693,8 @@ def main():
             candidate.replace(addon)
         if trust is not None and (request.get('wifi_tool') or bluetooth_report is not None or appsync_report is not None
                                   or absent_report is not None or music_report is not None or ids_report is not None
-                                  or corefp_report is not None or power_bridge_report is not None
+                                  or airdrop_report is not None or corefp_report is not None
+                                  or power_bridge_report is not None
                                   or request.get('fingerprint') or request.get('focus_pen')):
             # Keep every original module intact. Append only absent hashes;
             # rebuilding from a previously integrated addon stays idempotent.
