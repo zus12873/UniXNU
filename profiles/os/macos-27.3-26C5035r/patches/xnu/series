@@ -65,6 +65,7 @@ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
 ../xnu-12377/macos-gpu-bundles-sandbox-map.patch
 ../xnu-12377/macos-vmm-present-proc-filter.patch
 ../xnu-12377/macos-corebrightness-physical-blcontrol.patch
+../xnu-12377/host-vm-stats-count-ratelimit.patch
 ../xnu-12377/macos-owner-volume-group.patch
 ../xnu-12377/iokit-dt-property-miss-report.patch
 ../xnu-12377/iokit-fairplay-uc-call-report.patch
