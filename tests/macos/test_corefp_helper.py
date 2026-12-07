@@ -1377,6 +1377,35 @@ int main(int argc, char **argv) {
         expect_malformed(bad_dyn, sizeof(bad_dyn), COREFP_ELF_ERR_MALFORMED_RELOC, "rela-oob");
     }
 
+    // Stress-test >1024 concurrent Bionic rwlocks (required by libCoreLSKD.so) and tombstone reuse.
+    {
+        extern int corefp_shim_pthread_rwlock_init(void *rw, const void *attr);
+        extern int corefp_shim_pthread_rwlock_rdlock(void *rw);
+        extern int corefp_shim_pthread_rwlock_wrlock(void *rw);
+        extern int corefp_shim_pthread_rwlock_unlock(void *rw);
+        extern int corefp_shim_pthread_rwlock_destroy(void *rw);
+        static uint64_t rw_slots[2048];
+        for (size_t i = 0; i < 2048; ++i) {
+            assert(corefp_shim_pthread_rwlock_init(&rw_slots[i], NULL) == 0);
+            assert(corefp_shim_pthread_rwlock_wrlock(&rw_slots[i]) == 0);
+            assert(corefp_shim_pthread_rwlock_unlock(&rw_slots[i]) == 0);
+        }
+        for (size_t i = 0; i < 1024; ++i) {
+            assert(corefp_shim_pthread_rwlock_destroy(&rw_slots[i]) == 0);
+        }
+        for (size_t i = 1024; i < 2048; ++i) {
+            assert(corefp_shim_pthread_rwlock_rdlock(&rw_slots[i]) == 0);
+            assert(corefp_shim_pthread_rwlock_unlock(&rw_slots[i]) == 0);
+        }
+        for (size_t i = 0; i < 1024; ++i) {
+            assert(corefp_shim_pthread_rwlock_init(&rw_slots[i], NULL) == 0);
+        }
+        for (size_t i = 0; i < 2048; ++i) {
+            assert(corefp_shim_pthread_rwlock_destroy(&rw_slots[i]) == 0);
+        }
+        corefp_bionic_cleanup_sync_objects();
+    }
+
     printf("PASS: corefp-helper ELF64 loader + x18 trampoline + Bionic shims + malformed rejection\n");
     return 0;
 }
@@ -1705,13 +1734,14 @@ class CoreFPHelperTests(unittest.TestCase):
                 self.assertEqual(status_obj.get("socket_mode"), "0666")
                 self.assertIn(status_obj.get("device_id_source"), ("iokit", "hostuuid", "fallback"))
 
-                # 9. Extended ADI/FPDI/SAP opcodes report UNSUPPORTED cleanly on fixture ELF
+                # 9. Extended ADI/FPDI/SAP/KD opcodes report UNSUPPORTED cleanly on fixture ELF
                 st_unsupported = 3
-                for op in (15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27):
+                for op in (15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34):
                     st_ext, _, _ = _ipc_call(sock_path, op, b"\x00" * 16)
                     self.assertEqual(st_ext, st_unsupported, f"opcode {op} expected ST_UNSUPPORTED, got {st_ext}")
-                st_dest, _, _ = _ipc_call(sock_path, 28, session_id=9999)
-                self.assertEqual(st_dest, ST_NO_SESSION)
+                for op in (28, 35, 36, 37):
+                    st_dest, _, _ = _ipc_call(sock_path, op, session_id=9999)
+                    self.assertEqual(st_dest, ST_NO_SESSION, f"opcode {op} expected ST_NO_SESSION, got {st_dest}")
             finally:
                 proc.terminate()
                 stdout, stderr = proc.communicate(timeout=10.0)
@@ -1825,6 +1855,8 @@ class CoreFPHelperTests(unittest.TestCase):
                 self.assertTrue(mods["adi_otp"])
                 self.assertTrue(mods["fpdi"])
                 self.assertTrue(mods["fpdi_lifecycle"])
+                self.assertTrue(mods["kd_fps"])
+                self.assertTrue(mods["kd_fps_decrypt"])
 
                 # SAP init -> teardown
                 st_si, sap_sid, _ = _ipc_call(sock_path, 9)
@@ -1840,6 +1872,30 @@ class CoreFPHelperTests(unittest.TestCase):
                 self.assertGreaterEqual(len(fpdi_req), 64)
                 st_fd, _, _ = _ipc_call(sock_path, 28, session_id=fpdi_sid)
                 self.assertEqual(st_fd, ST_OK)
+
+                # KD/FPS live surface: KDCanProcessCKC, invalid-cert rejection, and bounds checks
+                st_ck, _, ck_body = _ipc_call(sock_path, 29)
+                self.assertEqual(st_ck, ST_OK)
+                self.assertEqual(len(ck_body), 4)
+                self.assertEqual(struct.unpack("<i", ck_body)[0], 0)
+
+                bad_cert_req = struct.pack("<I", 2598) + (b"\x00" * 2598) + struct.pack("<II", 1, 1)
+                st_km, km_sid, km_body = _ipc_call(sock_path, 30, bad_cert_req)
+                self.assertEqual(st_km, 5)  # COREFP_STATUS_CRYPTO_FAILED
+                self.assertEqual(km_sid, 0)
+                self.assertEqual(struct.unpack("<i", km_body)[0], -42679)
+
+                # Malformed KD payloads must be rejected with ST_INVALID_ARG / ST_NO_SESSION
+                st_bad_m, _, _ = _ipc_call(sock_path, 30, b"\xff\xff\xff\xff" + b"\x00" * 4)
+                self.assertEqual(st_bad_m, 2)  # COREFP_STATUS_INVALID_ARG
+                st_bad_spc, _, _ = _ipc_call(sock_path, 31, b"\x00" * 8, session_id=9999)
+                self.assertEqual(st_bad_spc, ST_NO_SESSION)
+                st_bad_ckc, _, _ = _ipc_call(sock_path, 32, b"\x00" * 16, session_id=9999)
+                self.assertEqual(st_bad_ckc, ST_NO_SESSION)
+                st_bad_dec, _, _ = _ipc_call(sock_path, 33, b"\x00" * 16, session_id=9999)
+                self.assertEqual(st_bad_dec, ST_NO_SESSION)
+                st_bad_bat, _, _ = _ipc_call(sock_path, 34, b"\x00" * 16, session_id=9999)
+                self.assertEqual(st_bad_bat, ST_NO_SESSION)
 
                 # ADI status & unprovisioned OTP request (expect clean -45061)
                 st_as, _, as_body = _ipc_call(sock_path, 14, struct.pack("<Q", 0))

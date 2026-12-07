@@ -248,8 +248,17 @@ void corefp_shim___stack_chk_fail(void) {
 // smaller Bionic structs and static zero-initialized PTHREAD_*_INITIALIZER).
 // ---------------------------------------------------------------------------
 
-#define COREFP_MAX_SYNC_ENTRIES 1024u
+#define COREFP_MAX_SYNC_ENTRIES 16384u
+#define COREFP_SYNC_TOMBSTONE ((uintptr_t)1u)
 #define COREFP_MAX_PTHREAD_KEYS 128u
+
+static inline size_t sync_hash_slot(uintptr_t key) {
+    uint64_t h = (uint64_t)(key >> 2u);
+    h ^= h >> 33u;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33u;
+    return (size_t)(h & (COREFP_MAX_SYNC_ENTRIES - 1u));
+}
 
 typedef struct {
     uintptr_t guest_addr;
@@ -285,10 +294,16 @@ static pthread_mutex_t *lookup_or_create_mutex(void *guest_mutex, int explicit_t
         return NULL;
     }
     uintptr_t key = (uintptr_t)guest_mutex;
+    if (key <= COREFP_SYNC_TOMBSTONE) {
+        return NULL;
+    }
     pthread_mutex_lock(&g_sync_lock);
-    int free_idx = -1;
-    for (int i = 0; i < (int)COREFP_MAX_SYNC_ENTRIES; ++i) {
-        if (g_mutex_table[i].guest_addr == key) {
+    size_t start = sync_hash_slot(key);
+    ssize_t free_idx = -1;
+    for (size_t step = 0; step < COREFP_MAX_SYNC_ENTRIES; ++step) {
+        size_t i = (start + step) & (COREFP_MAX_SYNC_ENTRIES - 1u);
+        uintptr_t cur = g_mutex_table[i].guest_addr;
+        if (cur == key) {
             if (!is_explicit_init) {
                 pthread_mutex_t *existing = g_mutex_table[i].real;
                 pthread_mutex_unlock(&g_sync_lock);
@@ -296,13 +311,17 @@ static pthread_mutex_t *lookup_or_create_mutex(void *guest_mutex, int explicit_t
             }
             pthread_mutex_destroy(g_mutex_table[i].real);
             free(g_mutex_table[i].real);
-            g_mutex_table[i].guest_addr = 0;
+            g_mutex_table[i].guest_addr = COREFP_SYNC_TOMBSTONE;
             g_mutex_table[i].real = NULL;
-            free_idx = i;
+            free_idx = (ssize_t)i;
             break;
         }
-        if (g_mutex_table[i].guest_addr == 0 && free_idx < 0) {
-            free_idx = i;
+        if (cur == 0u) {
+            if (free_idx < 0) free_idx = (ssize_t)i;
+            break;
+        }
+        if (cur == COREFP_SYNC_TOMBSTONE && free_idx < 0) {
+            free_idx = (ssize_t)i;
         }
     }
     if (free_idx < 0) {
@@ -377,11 +396,16 @@ int corefp_shim_pthread_mutex_init(void *mutex, const void *attr) {
 int corefp_shim_pthread_mutex_destroy(void *mutex) {
     if (!mutex) return EINVAL;
     uintptr_t key = (uintptr_t)mutex;
+    if (key <= COREFP_SYNC_TOMBSTONE) return EINVAL;
     pthread_mutex_lock(&g_sync_lock);
-    for (int i = 0; i < (int)COREFP_MAX_SYNC_ENTRIES; ++i) {
-        if (g_mutex_table[i].guest_addr == key) {
+    size_t start = sync_hash_slot(key);
+    for (size_t step = 0; step < COREFP_MAX_SYNC_ENTRIES; ++step) {
+        size_t i = (start + step) & (COREFP_MAX_SYNC_ENTRIES - 1u);
+        uintptr_t cur = g_mutex_table[i].guest_addr;
+        if (cur == 0u) break;
+        if (cur == key) {
             pthread_mutex_t *real = g_mutex_table[i].real;
-            g_mutex_table[i].guest_addr = 0;
+            g_mutex_table[i].guest_addr = COREFP_SYNC_TOMBSTONE;
             g_mutex_table[i].real = NULL;
             pthread_mutex_unlock(&g_sync_lock);
             int rc = pthread_mutex_destroy(real);
@@ -414,10 +438,14 @@ int corefp_shim_pthread_mutex_unlock(void *mutex) {
 static pthread_cond_t *lookup_or_create_cond(void *guest_cond, bool is_explicit_init) {
     if (!guest_cond) return NULL;
     uintptr_t key = (uintptr_t)guest_cond;
+    if (key <= COREFP_SYNC_TOMBSTONE) return NULL;
     pthread_mutex_lock(&g_sync_lock);
-    int free_idx = -1;
-    for (int i = 0; i < (int)COREFP_MAX_SYNC_ENTRIES; ++i) {
-        if (g_cond_table[i].guest_addr == key) {
+    size_t start = sync_hash_slot(key);
+    ssize_t free_idx = -1;
+    for (size_t step = 0; step < COREFP_MAX_SYNC_ENTRIES; ++step) {
+        size_t i = (start + step) & (COREFP_MAX_SYNC_ENTRIES - 1u);
+        uintptr_t cur = g_cond_table[i].guest_addr;
+        if (cur == key) {
             if (!is_explicit_init) {
                 pthread_cond_t *existing = g_cond_table[i].real;
                 pthread_mutex_unlock(&g_sync_lock);
@@ -425,13 +453,17 @@ static pthread_cond_t *lookup_or_create_cond(void *guest_cond, bool is_explicit_
             }
             pthread_cond_destroy(g_cond_table[i].real);
             free(g_cond_table[i].real);
-            g_cond_table[i].guest_addr = 0;
+            g_cond_table[i].guest_addr = COREFP_SYNC_TOMBSTONE;
             g_cond_table[i].real = NULL;
-            free_idx = i;
+            free_idx = (ssize_t)i;
             break;
         }
-        if (g_cond_table[i].guest_addr == 0 && free_idx < 0) {
-            free_idx = i;
+        if (cur == 0u) {
+            if (free_idx < 0) free_idx = (ssize_t)i;
+            break;
+        }
+        if (cur == COREFP_SYNC_TOMBSTONE && free_idx < 0) {
+            free_idx = (ssize_t)i;
         }
     }
     if (free_idx < 0) {
@@ -459,11 +491,16 @@ int corefp_shim_pthread_cond_init(void *cond, const void *attr) {
 int corefp_shim_pthread_cond_destroy(void *cond) {
     if (!cond) return EINVAL;
     uintptr_t key = (uintptr_t)cond;
+    if (key <= COREFP_SYNC_TOMBSTONE) return EINVAL;
     pthread_mutex_lock(&g_sync_lock);
-    for (int i = 0; i < (int)COREFP_MAX_SYNC_ENTRIES; ++i) {
-        if (g_cond_table[i].guest_addr == key) {
+    size_t start = sync_hash_slot(key);
+    for (size_t step = 0; step < COREFP_MAX_SYNC_ENTRIES; ++step) {
+        size_t i = (start + step) & (COREFP_MAX_SYNC_ENTRIES - 1u);
+        uintptr_t cur = g_cond_table[i].guest_addr;
+        if (cur == 0u) break;
+        if (cur == key) {
             pthread_cond_t *real = g_cond_table[i].real;
-            g_cond_table[i].guest_addr = 0;
+            g_cond_table[i].guest_addr = COREFP_SYNC_TOMBSTONE;
             g_cond_table[i].real = NULL;
             pthread_mutex_unlock(&g_sync_lock);
             int rc = pthread_cond_destroy(real);
@@ -504,10 +541,14 @@ int corefp_shim_pthread_cond_broadcast(void *cond) {
 static pthread_rwlock_t *lookup_or_create_rwlock(void *guest_rw, bool is_explicit_init) {
     if (!guest_rw) return NULL;
     uintptr_t key = (uintptr_t)guest_rw;
+    if (key <= COREFP_SYNC_TOMBSTONE) return NULL;
     pthread_mutex_lock(&g_sync_lock);
-    int free_idx = -1;
-    for (int i = 0; i < (int)COREFP_MAX_SYNC_ENTRIES; ++i) {
-        if (g_rwlock_table[i].guest_addr == key) {
+    size_t start = sync_hash_slot(key);
+    ssize_t free_idx = -1;
+    for (size_t step = 0; step < COREFP_MAX_SYNC_ENTRIES; ++step) {
+        size_t i = (start + step) & (COREFP_MAX_SYNC_ENTRIES - 1u);
+        uintptr_t cur = g_rwlock_table[i].guest_addr;
+        if (cur == key) {
             if (!is_explicit_init) {
                 pthread_rwlock_t *existing = g_rwlock_table[i].real;
                 pthread_mutex_unlock(&g_sync_lock);
@@ -515,13 +556,17 @@ static pthread_rwlock_t *lookup_or_create_rwlock(void *guest_rw, bool is_explici
             }
             pthread_rwlock_destroy(g_rwlock_table[i].real);
             free(g_rwlock_table[i].real);
-            g_rwlock_table[i].guest_addr = 0;
+            g_rwlock_table[i].guest_addr = COREFP_SYNC_TOMBSTONE;
             g_rwlock_table[i].real = NULL;
-            free_idx = i;
+            free_idx = (ssize_t)i;
             break;
         }
-        if (g_rwlock_table[i].guest_addr == 0 && free_idx < 0) {
-            free_idx = i;
+        if (cur == 0u) {
+            if (free_idx < 0) free_idx = (ssize_t)i;
+            break;
+        }
+        if (cur == COREFP_SYNC_TOMBSTONE && free_idx < 0) {
+            free_idx = (ssize_t)i;
         }
     }
     if (free_idx < 0) {
@@ -549,11 +594,16 @@ int corefp_shim_pthread_rwlock_init(void *rw, const void *attr) {
 int corefp_shim_pthread_rwlock_destroy(void *rw) {
     if (!rw) return EINVAL;
     uintptr_t key = (uintptr_t)rw;
+    if (key <= COREFP_SYNC_TOMBSTONE) return EINVAL;
     pthread_mutex_lock(&g_sync_lock);
-    for (int i = 0; i < (int)COREFP_MAX_SYNC_ENTRIES; ++i) {
-        if (g_rwlock_table[i].guest_addr == key) {
+    size_t start = sync_hash_slot(key);
+    for (size_t step = 0; step < COREFP_MAX_SYNC_ENTRIES; ++step) {
+        size_t i = (start + step) & (COREFP_MAX_SYNC_ENTRIES - 1u);
+        uintptr_t cur = g_rwlock_table[i].guest_addr;
+        if (cur == 0u) break;
+        if (cur == key) {
             pthread_rwlock_t *real = g_rwlock_table[i].real;
-            g_rwlock_table[i].guest_addr = 0;
+            g_rwlock_table[i].guest_addr = COREFP_SYNC_TOMBSTONE;
             g_rwlock_table[i].real = NULL;
             pthread_mutex_unlock(&g_sync_lock);
             int rc = pthread_rwlock_destroy(real);
@@ -781,25 +831,25 @@ int corefp_shim_pthread_equal(pthread_t a, pthread_t b) {
 
 void corefp_bionic_cleanup_sync_objects(void) {
     pthread_mutex_lock(&g_sync_lock);
-    for (int i = 0; i < (int)COREFP_MAX_SYNC_ENTRIES; ++i) {
+    for (size_t i = 0; i < COREFP_MAX_SYNC_ENTRIES; ++i) {
         if (g_mutex_table[i].real) {
             pthread_mutex_destroy(g_mutex_table[i].real);
             free(g_mutex_table[i].real);
-            g_mutex_table[i].guest_addr = 0;
             g_mutex_table[i].real = NULL;
         }
+        g_mutex_table[i].guest_addr = 0;
         if (g_cond_table[i].real) {
             pthread_cond_destroy(g_cond_table[i].real);
             free(g_cond_table[i].real);
-            g_cond_table[i].guest_addr = 0;
             g_cond_table[i].real = NULL;
         }
+        g_cond_table[i].guest_addr = 0;
         if (g_rwlock_table[i].real) {
             pthread_rwlock_destroy(g_rwlock_table[i].real);
             free(g_rwlock_table[i].real);
-            g_rwlock_table[i].guest_addr = 0;
             g_rwlock_table[i].real = NULL;
         }
+        g_rwlock_table[i].guest_addr = 0;
     }
     for (int i = 0; i < (int)COREFP_MAX_PTHREAD_KEYS; ++i) {
         if (g_key_table[i].in_use) {
