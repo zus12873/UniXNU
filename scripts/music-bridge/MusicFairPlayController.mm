@@ -60,6 +60,8 @@ constexpr size_t kMaxHttpBytes = 32u * 1024u * 1024u;
 constexpr size_t kLogMaxBytes = 256u * 1024u;
 
 constexpr const char *kDefaultAppleFpsCertUrl = "https://s.mzstatic.com/skdtool_2021_certbundle.bin";
+constexpr const char *kDefaultAppleFpsKsmUrl =
+    "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest";
 
 constexpr uint32_t fourcc(char a, char b, char c, char d) noexcept {
     return (static_cast<uint32_t>(static_cast<uint8_t>(a)) << 24) |
@@ -603,6 +605,62 @@ CMAudioFormatDescriptionRef createAudioFormatDescription(const Fmp4InitInfo &ini
     return fmt;
 }
 
+std::string describeUrlHostPresence(NSURL *url) {
+    if (!url) {
+        return "nil";
+    }
+    NSString *host = url.host;
+    if (host && host.length > 0 && host.UTF8String) {
+        return std::string("present(") + host.UTF8String + ")";
+    }
+    return "present(no-host)";
+}
+
+NSURL *nsUrlFromStdString(const std::string &s) {
+    if (s.empty()) {
+        return nil;
+    }
+    NSString *ns = [NSString stringWithUTF8String:s.c_str()];
+    if (!ns || ns.length == 0) {
+        return nil;
+    }
+    return [NSURL URLWithString:ns];
+}
+
+std::string formatNsErrorDetail(NSError *err, int depth = 0) {
+    if (!err || depth > 2) {
+        return "";
+    }
+    std::string out = "domain=";
+    out += (err.domain && err.domain.UTF8String) ? err.domain.UTF8String : "unknown";
+    out += " code=" + std::to_string(static_cast<long long>(err.code));
+    NSString *desc = err.localizedDescription;
+    if (desc && desc.length > 0 && desc.UTF8String) {
+        out += " desc=\"" + std::string(desc.UTF8String) + "\"";
+    }
+    NSDictionary *ui = err.userInfo;
+    if ([ui isKindOfClass:[NSDictionary class]]) {
+        id dbg = ui[@"NSDebugDescription"];
+        NSString *dbgStr = nil;
+        if ([dbg isKindOfClass:[NSString class]]) {
+            dbgStr = static_cast<NSString *>(dbg);
+        } else if (dbg) {
+            dbgStr = [dbg description];
+        }
+        if (dbgStr && dbgStr.length > 0 && dbgStr.UTF8String) {
+            out += " debugDesc=\"" + std::string(dbgStr.UTF8String) + "\"";
+        }
+        id underlying = ui[NSUnderlyingErrorKey];
+        if ([underlying isKindOfClass:[NSError class]]) {
+            std::string sub = formatNsErrorDetail(static_cast<NSError *>(underlying), depth + 1);
+            if (!sub.empty()) {
+                out += " underlying=(" + sub + ")";
+            }
+        }
+    }
+    return out;
+}
+
 std::string defaultLogPath() {
     const char *home = getenv("HOME");
     if (!home || home[0] == '\0') {
@@ -1087,6 +1145,7 @@ struct MusicFairPlayController::Impl {
     // Cached FairPlay cert & MovieId session in unixnu-corefp-helper
     std::string cachedBagCertUrl;
     std::string cachedBagKsmUrl;
+    double lastBagAttemptMono = -1000.0;
     std::string cachedCertUrl;
     std::vector<uint8_t> cachedCertBytes;
     uint32_t cachedMovieSid = 0;
@@ -1538,7 +1597,149 @@ struct MusicFairPlayController::Impl {
         }
     }
 
-    std::string resolveFpsCertUrl(const FairPlayTrackRequest &req) {
+    id resolveStoreRequestContext(const FairPlayTrackRequest &req) {
+        if (req.storeRequestContext) {
+            return req.storeRequestContext;
+        }
+        @try {
+            Class ctxCls = NSClassFromString(@"ICStoreRequestContext");
+            Class idCls = NSClassFromString(@"ICUserIdentity");
+            SEL activeSel = sel_registerName("activeAccount");
+            SEL initCtxSel = sel_registerName("initWithIdentity:");
+            if (ctxCls && idCls && [idCls respondsToSelector:activeSel] &&
+                [ctxCls instancesRespondToSelector:initCtxSel]) {
+                using ActiveFn = id (*)(Class, SEL);
+                id acct = reinterpret_cast<ActiveFn>(objc_msgSend)(idCls, activeSel);
+                if (acct) {
+                    using InitCtxFn = id (*)(id, SEL, id);
+                    return reinterpret_cast<InitCtxFn>(objc_msgSend)([ctxCls alloc], initCtxSel, acct);
+                }
+            }
+        } @catch (NSException *ex) {
+            logLine(std::string("resolveStoreRequestContext exception: ") +
+                    (ex.name && ex.name.UTF8String ? ex.name.UTF8String : "NSException") + ":" +
+                    (ex.reason && ex.reason.UTF8String ? ex.reason.UTF8String : "unknown"));
+        }
+        return nil;
+    }
+
+    void populateFpsBagUrlsIfNeeded(const FairPlayTrackRequest &req, uint64_t myGen) {
+        const bool needCertFromBag = config.testCertUrl.empty() && req.certUrl.empty() && cachedBagCertUrl.empty();
+        const bool needKsmFromBag = config.testKsmHttpUrl.empty() && req.ksmUrl.empty() && cachedBagKsmUrl.empty();
+        if (!needCertFromBag && !needKsmFromBag) {
+            return;
+        }
+        double nowMono = monotonicNow();
+        if ((nowMono - lastBagAttemptMono) < 5.0) {
+            return;
+        }
+        // Resolve both "fps-cert" and "fps-request" from iTunesCloud's ICURLBagProvider whenever
+        // either URL is missing (never skip bag lookup just because req.certUrl was populated).
+        @autoreleasepool {
+            @try {
+                Class bagProvCls = NSClassFromString(@"ICURLBagProvider");
+                if (!bagProvCls || ![bagProvCls respondsToSelector:sel_registerName("sharedBagProvider")]) {
+                    return;
+                }
+                id ctx = resolveStoreRequestContext(req);
+                if (!ctx) {
+                    return;
+                }
+                using SharedFn = id (*)(Class, SEL);
+                id prov = reinterpret_cast<SharedFn>(objc_msgSend)(bagProvCls, sel_registerName("sharedBagProvider"));
+                SEL getBagSel = sel_registerName("getBagForRequestContext:withCompletionHandler:");
+                if (!prov || ![prov respondsToSelector:getBagSel]) {
+                    return;
+                }
+                lastBagAttemptMono = nowMono;
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block NSString *bagCertUrl = nil;
+                __block NSString *bagKsmUrl = nil;
+                __block NSError *bagErr = nil;
+                __block NSString *bagExReason = nil;
+                void (^handler)(id, NSError *) = ^(id bag, NSError *err) {
+                    @try {
+                        bagErr = err;
+                        if (bag) {
+                            SEL urlSel = sel_registerName("urlForBagKey:");
+                            SEL strSel = sel_registerName("stringForBagKey:");
+                            using BagKeyFn = id (*)(id, SEL, id);
+                            auto grab = [&](NSString *key) -> NSString * {
+                                if ([bag respondsToSelector:urlSel]) {
+                                    id u = reinterpret_cast<BagKeyFn>(objc_msgSend)(bag, urlSel, key);
+                                    if ([u isKindOfClass:[NSURL class]]) {
+                                        NSString *abs = static_cast<NSURL *>(u).absoluteString;
+                                        if (abs.length > 0) return abs;
+                                    } else if ([u isKindOfClass:[NSString class]] && static_cast<NSString *>(u).length > 0) {
+                                        return static_cast<NSString *>(u);
+                                    }
+                                }
+                                if ([bag respondsToSelector:strSel]) {
+                                    id s = reinterpret_cast<BagKeyFn>(objc_msgSend)(bag, strSel, key);
+                                    if ([s isKindOfClass:[NSURL class]]) {
+                                        NSString *abs = static_cast<NSURL *>(s).absoluteString;
+                                        if (abs.length > 0) return abs;
+                                    } else if ([s isKindOfClass:[NSString class]] && static_cast<NSString *>(s).length > 0) {
+                                        return static_cast<NSString *>(s);
+                                    }
+                                }
+                                return nil;
+                            };
+                            bagCertUrl = grab(@"fps-cert");
+                            bagKsmUrl = grab(@"fps-request");
+                        }
+                    } @catch (NSException *ex) {
+                        bagExReason = ex.reason ?: @"unknown";
+                    }
+                    dispatch_semaphore_signal(sem);
+                };
+                using GetBagFn = void (*)(id, SEL, id, id);
+                reinterpret_cast<GetBagFn>(objc_msgSend)(prov, getBagSel, ctx, handler);
+                double deadline = monotonicNow() + 3.0;
+                bool signaled = false;
+                while (true) {
+                    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) == 0) {
+                        signaled = true;
+                        break;
+                    }
+                    if (isCancelled(myGen) || monotonicNow() >= deadline) {
+                        break;
+                    }
+                }
+                if (!signaled) {
+                    if (!isCancelled(myGen)) {
+                        logLine("ICURLBagProvider timeout waiting for fps-cert/fps-request");
+                    }
+                    return;
+                }
+                if (bagExReason) {
+                    logLine(std::string("ICURLBagProvider handler exception: ") +
+                            (bagExReason.UTF8String ?: "unknown"));
+                }
+                if (bagErr) {
+                    logLine("ICURLBagProvider error: " + formatNsErrorDetail(bagErr));
+                }
+                if (bagCertUrl.length > 0 && bagCertUrl.UTF8String) {
+                    cachedBagCertUrl = bagCertUrl.UTF8String;
+                }
+                if (bagKsmUrl.length > 0 && bagKsmUrl.UTF8String) {
+                    cachedBagKsmUrl = bagKsmUrl.UTF8String;
+                }
+                if (!cachedBagCertUrl.empty() || !cachedBagKsmUrl.empty()) {
+                    logLine("ICURLBagProvider resolved fps-cert=" +
+                            describeUrlHostPresence(nsUrlFromStdString(cachedBagCertUrl)) +
+                            " fps-request=" +
+                            describeUrlHostPresence(nsUrlFromStdString(cachedBagKsmUrl)));
+                }
+            } @catch (NSException *ex) {
+                logLine(std::string("ICURLBagProvider exception: ") +
+                        (ex.reason && ex.reason.UTF8String ? ex.reason.UTF8String : "unknown"));
+            }
+        }
+    }
+
+    std::string resolveFpsCertUrl(const FairPlayTrackRequest &req, uint64_t myGen) {
+        populateFpsBagUrlsIfNeeded(req, myGen);
         if (!config.testCertUrl.empty()) {
             return config.testCertUrl;
         }
@@ -1548,61 +1749,22 @@ struct MusicFairPlayController::Impl {
         if (!cachedBagCertUrl.empty()) {
             return cachedBagCertUrl;
         }
-        // Try resolving "fps-cert" from iTunesCloud's ICURLBagProvider when running inside Music.app.
-        @autoreleasepool {
-            @try {
-                Class bagProvCls = NSClassFromString(@"ICURLBagProvider");
-                id ctx = req.storeRequestContext;
-                if (bagProvCls && ctx && [bagProvCls respondsToSelector:sel_registerName("sharedBagProvider")]) {
-                    using SharedFn = id (*)(Class, SEL);
-                    id prov = reinterpret_cast<SharedFn>(objc_msgSend)(bagProvCls, sel_registerName("sharedBagProvider"));
-                    SEL getBagSel = sel_registerName("getBagForRequestContext:withCompletionHandler:");
-                    if (prov && [prov respondsToSelector:getBagSel]) {
-                        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                        __block NSString *bagCertUrl = nil;
-                        __block NSString *bagKsmUrl = nil;
-                        void (^handler)(id, NSError *) = ^(id bag, NSError *err) {
-                            (void)err;
-                            @try {
-                                if (bag && [bag respondsToSelector:sel_registerName("urlForBagKey:")]) {
-                                    using UrlFn = id (*)(id, SEL, id);
-                                    auto grab = [&](NSString *key) -> NSString * {
-                                        id u = reinterpret_cast<UrlFn>(objc_msgSend)(bag, sel_registerName("urlForBagKey:"), key);
-                                        if ([u isKindOfClass:[NSURL class]]) return static_cast<NSURL *>(u).absoluteString;
-                                        if ([u isKindOfClass:[NSString class]]) return static_cast<NSString *>(u);
-                                        return nil;
-                                    };
-                                    bagCertUrl = grab(@"fps-cert");
-                                    bagKsmUrl = grab(@"fps-request");
-                                }
-                            } @catch (NSException *ex) {
-                                logLine(std::string("ICURLBagProvider handler exception: ") +
-                                        (ex.reason ? ex.reason.UTF8String : "unknown"));
-                            }
-                            dispatch_semaphore_signal(sem);
-                        };
-                        using GetBagFn = void (*)(id, SEL, id, id);
-                        reinterpret_cast<GetBagFn>(objc_msgSend)(prov, getBagSel, ctx, handler);
-                        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-                        if (bagKsmUrl.length > 0) {
-                            cachedBagKsmUrl = bagKsmUrl.UTF8String;
-                        }
-                        if (bagCertUrl.length > 0) {
-                            cachedBagCertUrl = bagCertUrl.UTF8String;
-                            return cachedBagCertUrl;
-                        }
-                    }
-                }
-            } @catch (NSException *ex) {
-                logLine(std::string("ICURLBagProvider exception: ") +
-                        (ex.reason ? ex.reason.UTF8String : "unknown"));
-            }
-        }
         return kDefaultAppleFpsCertUrl;
     }
 
+    std::string resolveFpsKsmUrl(const FairPlayTrackRequest &req, uint64_t myGen) {
+        populateFpsBagUrlsIfNeeded(req, myGen);
+        if (!req.ksmUrl.empty()) {
+            return req.ksmUrl;
+        }
+        if (!cachedBagKsmUrl.empty()) {
+            return cachedBagKsmUrl;
+        }
+        return kDefaultAppleFpsKsmUrl;
+    }
+
     bool ensureMovieIdSession(const FairPlayTrackRequest &req, uint64_t myGen, std::string *outErr) {
-        std::string certUrl = resolveFpsCertUrl(req);
+        std::string certUrl = resolveFpsCertUrl(req, myGen);
         if (cachedMovieSid != 0 && cachedCertUrl == certUrl && !cachedCertBytes.empty()) {
             return true;
         }
@@ -1702,28 +1864,15 @@ struct MusicFairPlayController::Impl {
 
         // Path 2: Native Music.app iTunesCloud ICSecureKeyDeliveryRequest (uses Music.app's active Apple Account).
         @autoreleasepool {
+            NSURL *certNsUrl = nil;
+            NSURL *ksmNsUrl = nil;
             @try {
                 Class reqCls = NSClassFromString(@"ICSecureKeyDeliveryRequest");
                 if (!reqCls) {
                     if (outErr) *outErr = "itunescloud_unavailable";
                     return false;
                 }
-                id ctx = req.storeRequestContext;
-                if (!ctx) {
-                    Class ctxCls = NSClassFromString(@"ICStoreRequestContext");
-                    Class idCls = NSClassFromString(@"ICUserIdentity");
-                    SEL activeSel = sel_registerName("activeAccount");
-                    SEL initCtxSel = sel_registerName("initWithIdentity:");
-                    if (ctxCls && idCls && [idCls respondsToSelector:activeSel] &&
-                        [ctxCls instancesRespondToSelector:initCtxSel]) {
-                        using ActiveFn = id (*)(Class, SEL);
-                        id acct = reinterpret_cast<ActiveFn>(objc_msgSend)(idCls, activeSel);
-                        if (acct) {
-                            using InitCtxFn = id (*)(id, SEL, id);
-                            ctx = reinterpret_cast<InitCtxFn>(objc_msgSend)([ctxCls alloc], initCtxSel, acct);
-                        }
-                    }
-                }
+                id ctx = resolveStoreRequestContext(req);
                 if (!ctx) {
                     if (outErr) *outErr = "missing_store_request_context";
                     return false;
@@ -1740,9 +1889,24 @@ struct MusicFairPlayController::Impl {
                 NSData *spcData = [NSData dataWithBytes:spc.data() length:spc.size()];
                 NSString *uriStr = [NSString stringWithUTF8String:skdUri.c_str()] ?: @"";
                 NSNumber *adamNum = @(atoll(req.adamId.c_str()));
-                NSURL *certNsUrl = cachedCertUrl.empty() ? nil : [NSURL URLWithString:[NSString stringWithUTF8String:cachedCertUrl.c_str()]];
-                std::string effKsmUrl = !req.ksmUrl.empty() ? req.ksmUrl : cachedBagKsmUrl;
-                NSURL *ksmNsUrl = effKsmUrl.empty() ? nil : [NSURL URLWithString:[NSString stringWithUTF8String:effKsmUrl.c_str()]];
+
+                std::string effCertUrl = !cachedCertUrl.empty() ? cachedCertUrl : resolveFpsCertUrl(req, myGen);
+                certNsUrl = nsUrlFromStdString(effCertUrl);
+                if (!certNsUrl && !cachedBagCertUrl.empty()) {
+                    certNsUrl = nsUrlFromStdString(cachedBagCertUrl);
+                }
+                if (!certNsUrl) {
+                    certNsUrl = nsUrlFromStdString(kDefaultAppleFpsCertUrl);
+                }
+
+                std::string effKsmUrl = resolveFpsKsmUrl(req, myGen);
+                ksmNsUrl = nsUrlFromStdString(effKsmUrl);
+                if (!ksmNsUrl && !cachedBagKsmUrl.empty()) {
+                    ksmNsUrl = nsUrlFromStdString(cachedBagKsmUrl);
+                }
+                if (!ksmNsUrl) {
+                    ksmNsUrl = nsUrlFromStdString(kDefaultAppleFpsKsmUrl);
+                }
 
                 int64_t protoCandidates[2] = {req.keyServerProtocolType, (req.keyServerProtocolType == 0 ? 1 : 0)};
                 std::string lastAttemptErr = "ksm_no_ckc";
@@ -1794,6 +1958,7 @@ struct MusicFairPlayController::Impl {
                     __block NSError *respErr = nil;
                     __block int64_t respStatus = 0;
                     __block int64_t respFailure = 0;
+                    __block NSString *handlerExReason = nil;
                     void (^handler)(id, NSError *) = ^(id resp, NSError *err) {
                         @try {
                             respErr = err;
@@ -1821,8 +1986,7 @@ struct MusicFairPlayController::Impl {
                                 }
                             }
                         } @catch (NSException *ex) {
-                            logLine(std::string("KSM response handler exception: ") +
-                                    (ex.reason ? ex.reason.UTF8String : "unknown"));
+                            handlerExReason = ex.reason ?: @"unknown";
                         }
                         dispatch_semaphore_signal(sem);
                     };
@@ -1843,7 +2007,14 @@ struct MusicFairPlayController::Impl {
                     }
                     if (timedOut) {
                         lastAttemptErr = "ksm_timeout";
+                        logLine(lastAttemptErr + " proto=" + std::to_string(protoCandidates[attempt]) +
+                                " certUrl=" + describeUrlHostPresence(certNsUrl) +
+                                " ksmUrl=" + describeUrlHostPresence(ksmNsUrl));
                         continue;
+                    }
+                    if (handlerExReason) {
+                        logLine(std::string("KSM response handler exception: ") +
+                                (handlerExReason.UTF8String ?: "unknown"));
                     }
                     if (ckcData && ckcData.length > 0) {
                         outCkc->resize(ckcData.length);
@@ -1852,21 +2023,24 @@ struct MusicFairPlayController::Impl {
                                 ", len=" + std::to_string(ckcData.length) + ")");
                         return true;
                     }
+                    std::string errDetail = formatNsErrorDetail(respErr);
                     lastAttemptErr = "ksm_fail_proto" + std::to_string(protoCandidates[attempt]) +
                                      "_st" + std::to_string(respStatus) +
                                      "_ft" + std::to_string(respFailure);
-                    if (respErr && respErr.localizedDescription) {
-                        lastAttemptErr += ":" + std::string(respErr.localizedDescription.UTF8String);
+                    if (!errDetail.empty()) {
+                        lastAttemptErr += ":" + errDetail;
                     }
-                    logLine(lastAttemptErr);
+                    logLine(lastAttemptErr + " certUrl=" + describeUrlHostPresence(certNsUrl) +
+                            " ksmUrl=" + describeUrlHostPresence(ksmNsUrl));
                 }
                 if (outErr) *outErr = lastAttemptErr;
                 return false;
             } @catch (NSException *ex) {
                 std::string msg = std::string("ksm_objc_exception:") +
-                                  (ex.name ? ex.name.UTF8String : "NSException") + ":" +
-                                  (ex.reason ? ex.reason.UTF8String : "unknown");
-                logLine(msg);
+                                  (ex.name && ex.name.UTF8String ? ex.name.UTF8String : "NSException") + ":" +
+                                  (ex.reason && ex.reason.UTF8String ? ex.reason.UTF8String : "unknown");
+                logLine(msg + " certUrl=" + describeUrlHostPresence(certNsUrl) +
+                        " ksmUrl=" + describeUrlHostPresence(ksmNsUrl));
                 if (outErr) *outErr = msg;
                 return false;
             }

@@ -276,14 +276,14 @@ bool clockSyncStep(ClockSyncState &st, double localTime, double chromeTime, doub
     return true;
 }
 
-// Decide whether to pin the silent player back to targetStart while waiting for Chrome to start playing
-// the active bridged track (cold start, DRM/MusicKit loading, or track switch).
+// Decide whether to pin the silent player back to targetStart while waiting for the playback backend
+// to start playing the active bridged track (cold start, DRM/FairPlay/MusicKit loading, or track switch).
 bool bufferHoldStep(BufferHoldState &st, bool wantPlaying, bool chromePlayingThisTrack, bool trackEnded,
-                    double localTime, double nowMono, double *pinTarget) {
+                    bool backendError, double localTime, double nowMono, double *pinTarget) {
     if (!st.active) {
         return false;
     }
-    if (!wantPlaying || chromePlayingThisTrack || trackEnded) {
+    if (!wantPlaying || chromePlayingThisTrack || trackEnded || backendError) {
         st.active = false;
         return false;
     }
@@ -548,6 +548,10 @@ unixnu::music::EmeStateSnapshot backendGetState() {
         return g_fpPtr.load(std::memory_order_acquire)->getState();
     }
     return g_emePtr.load(std::memory_order_acquire)->getState();
+}
+
+const char *activeBackendLabel() {
+    return (g_backendMode.load(std::memory_order_acquire) == 1) ? "FairPlay" : "EME";
 }
 
 // Synchronous teardown on Music.app termination (NSApplicationWillTerminateNotification or atexit).
@@ -1352,10 +1356,32 @@ void pollSidecarAndSyncClock() {
     std::string expectedID = std::to_string(activeAdam);
     bool idMatch = stateOk && (st.nowPlayingId == expectedID);
     bool sidecarLoading = stateOk && (playStateStd == "loading");
+    bool backendError = stateOk && (playStateStd == "error") &&
+                        (st.adamId.empty() || st.adamId == expectedID);
     bool chromePlaying = stateOk && (playStateStd == "playing");
     bool trackEnded = idMatch && (playStateStd == "ended" || playStateStd == "completed");
+    const char *backendName = activeBackendLabel();
+    NSString *playState = [NSString stringWithUTF8String:playStateStd.c_str()] ?: @"none";
 
-    // The EME page lost the track (Chrome relaunched or load failed) while Music is playing it:
+    // Release bufferHold immediately when the active backend reports an error so the silent
+    // playhead (and lyrics) never bounce for kBufferHoldMaxSeconds on a failed track load.
+    if (backendError) {
+        bool clearedHold = false;
+        {
+            UnfairLockGuard guard(g_lock);
+            if (g_activeAdamID == activeAdam && bufferHoldLocked().active) {
+                bufferHoldLocked().active = false;
+                clearedHold = true;
+            }
+        }
+        initialHoldActive = false;
+        if (clearedHold) {
+            os_log(bridgeLog(), "release playhead hold for %lld: %{public}s backend reported error (%{public}s)",
+                   (long long)activeAdam, backendName, st.error.c_str());
+        }
+    }
+
+    // The playback backend lost the track (relaunch or failed load) while Music is playing it:
     // ask again from the current local position.
     if (stateOk) {
         bool wantPlaying = false;
@@ -1380,7 +1406,8 @@ void pollSidecarAndSyncClock() {
                     pi = weakStateLocked().activePlayerItem;
                 }
                 if (pi) {
-                    os_log(bridgeLog(), "resend load_play for %lld: EME engine reports another track", (long long)activeAdam);
+                    os_log(bridgeLog(), "resend load_play for %lld: %{public}s backend reports state=%{public}@ instead of active track",
+                           (long long)activeAdam, backendName, playState);
                     activateBridgedPlayerItem(pi, activeAdam, true, /*isResend=*/true);
                 }
             });
@@ -1447,7 +1474,6 @@ void pollSidecarAndSyncClock() {
         }
     }
 
-    NSString *playState = [NSString stringWithUTF8String:playStateStd.c_str()] ?: @"none";
     dispatch_async(dispatch_get_main_queue(), ^{
         if (g_terminating.load(std::memory_order_acquire)) {
             return;
@@ -1491,7 +1517,7 @@ void pollSidecarAndSyncClock() {
                 return;
             }
             shouldPin = bufferHoldStep(bufferHoldLocked(), wantPlaying, chromePlayingThisTrack, trackEnded,
-                                       localTime, now, &pinTarget);
+                                       backendError, localTime, now, &pinTarget);
             if (shouldPin) {
                 // Prevent clockSyncStep from reading mid-stall localTime immediately after a pin seek,
                 // without arming leadCheckPending (pin seeks do not use lead).
@@ -1764,9 +1790,9 @@ extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_clock_
     return realign ? 1 : 0;
 }
 
-extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_buffer_hold_step_for_testing(
-    UniXNUBufferHoldStateC *state, int wantPlaying, int chromePlayingThisTrack, int trackEnded, double localTime,
-    double nowMono, double *pinTarget) {
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_buffer_hold_step_v2_for_testing(
+    UniXNUBufferHoldStateC *state, int wantPlaying, int chromePlayingThisTrack, int trackEnded, int backendError,
+    double localTime, double nowMono, double *pinTarget) {
     if (!state) {
         return 0;
     }
@@ -1775,13 +1801,25 @@ extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_buffer
     st.targetStart = state->targetStart;
     st.sinceMono = state->sinceMono;
     st.lastPinMono = state->lastPinMono;
-    bool shouldPin = bufferHoldStep(st, wantPlaying != 0, chromePlayingThisTrack != 0, trackEnded != 0, localTime,
-                                    nowMono, pinTarget);
+    bool shouldPin = bufferHoldStep(st, wantPlaying != 0, chromePlayingThisTrack != 0, trackEnded != 0,
+                                    backendError != 0, localTime, nowMono, pinTarget);
     state->active = st.active ? 1 : 0;
     state->targetStart = st.targetStart;
     state->sinceMono = st.sinceMono;
     state->lastPinMono = st.lastPinMono;
     return shouldPin ? 1 : 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_buffer_hold_step_for_testing(
+    UniXNUBufferHoldStateC *state, int wantPlaying, int chromePlayingThisTrack, int trackEnded, double localTime,
+    double nowMono, double *pinTarget) {
+    return unixnu_music_bridge_buffer_hold_step_v2_for_testing(state, wantPlaying, chromePlayingThisTrack, trackEnded,
+                                                               0, localTime, nowMono, pinTarget);
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_buffer_hold_active_for_testing(void) {
+    UnfairLockGuard guard(g_lock);
+    return bufferHoldLocked().active ? 1 : 0;
 }
 
 extern "C" __attribute__((visibility("default"))) double unixnu_music_bridge_initial_seek_lead_for_testing(void) {

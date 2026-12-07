@@ -388,6 +388,9 @@ extern "C" int unixnu_music_bridge_clock_sync_step_v2_for_testing(
 extern "C" int unixnu_music_bridge_buffer_hold_step_for_testing(
     UniXNUBufferHoldStateC *state, int wantPlaying, int chromePlayingThisTrack, int trackEnded,
     double localTime, double nowMono, double *pinTarget);
+extern "C" int unixnu_music_bridge_buffer_hold_step_v2_for_testing(
+    UniXNUBufferHoldStateC *state, int wantPlaying, int chromePlayingThisTrack, int trackEnded,
+    int backendError, double localTime, double nowMono, double *pinTarget);
 extern "C" int unixnu_music_bridge_clock_sync_step_for_testing(double *lead, int *leadCheckPending, double *graceUntil,
                                                                 double localTime, double chromeTime, double sampleAgeSec,
                                                                 int chromePlaying, int idMatch, double nowMono,
@@ -561,6 +564,9 @@ int main(void) {
         assert(unixnu_music_bridge_buffer_hold_step_for_testing(&bhEnd, 1, 0, 1, 44.0, 503.0, &pin) == 0 && bhEnd.active == 0);
         UniXNUBufferHoldStateC bhTimeout = bh;
         assert(unixnu_music_bridge_buffer_hold_step_for_testing(&bhTimeout, 1, 0, 0, 44.0, 520.0, &pin) == 0 && bhTimeout.active == 0);
+        UniXNUBufferHoldStateC bhErr = bh;
+        assert(unixnu_music_bridge_buffer_hold_step_v2_for_testing(&bhErr, 1, 0, 0, 1, 55.0, 502.5, &pin) == 0 && bhErr.active == 0);
+        assert(unixnu_music_bridge_buffer_hold_step_v2_for_testing(&bhErr, 1, 0, 0, 0, 56.0, 504.0, &pin) == 0 && bhErr.active == 0);
 
         double lead = unixnu_music_bridge_initial_seek_lead_for_testing(), grace = 0.0;
         int pending = 0;
@@ -631,6 +637,7 @@ extern "C" void unixnu_music_bridge_install_for_testing(void);
 extern "C" const char *unixnu_music_bridge_backend_name_for_testing(void);
 extern "C" int unixnu_music_bridge_spawned_chrome_pid_for_testing(void);
 extern "C" uint64_t unixnu_music_bridge_fairplay_enqueued_samples_for_testing(void);
+extern "C" int unixnu_music_bridge_buffer_hold_active_for_testing(void);
 extern "C" void unixnu_music_bridge_shutdown_for_testing(void);
 
 @interface ITAVAsset : NSObject
@@ -821,6 +828,39 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (strcmp(mode, "bridge_fairplay_error_releases_hold") == 0) {
+            assert(argc >= 3);
+            const char *m3u8Url = argv[2];
+            unixnu_music_bridge_install_for_testing();
+            assert(strcmp(unixnu_music_bridge_backend_name_for_testing(), "fairplay") == 0);
+
+            ITMPAVItem *item = [[ITMPAVItem alloc] init];
+            item.storeSubscriptionAdamID = 1440857789;
+            item.durationFromExternalMetadata = 30.0;
+            item.isHLSAsset = YES;
+            item.sourceURLString = [NSString stringWithUTF8String:m3u8Url];
+            [item createAVAsset];
+            [item createAVPlayerItem];
+
+            AVQueuePlayer *qp = [AVQueuePlayer queuePlayerWithItems:@[item.playerItem]];
+            [item _didBecomeActivePlayerItem];
+            [qp play];
+            assert(unixnu_music_bridge_buffer_hold_active_for_testing() == 1);
+
+            bool released = false;
+            for (int i = 0; i < 80; ++i) {
+                spinRunLoop(0.05);
+                if (unixnu_music_bridge_buffer_hold_active_for_testing() == 0) {
+                    released = true;
+                    break;
+                }
+            }
+            assert(released);
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationWillTerminateNotification" object:nil];
+            printf("BRIDGE_FP_ERR_HOLD_RELEASED_OK\n");
+            return 0;
+        }
+
         if (strcmp(mode, "controller_alac") == 0) {
             assert(argc >= 6);
             unixnu::music::FairPlayConfig cfg;
@@ -871,11 +911,23 @@ ITUNESCLOUD_KSM_HARNESS_MM = r"""
 #include <string.h>
 #include <unistd.h>
 #include <atomic>
+#include <mutex>
+#include <string>
 
 static std::atomic<int> gSetITunesStoreCalls{0};
 static std::atomic<int> gSetITunesStoreLastVal{-1};
 static std::atomic<int> gPerformCalls{0};
+static std::atomic<int> gMissingUrl7101Count{0};
+static std::atomic<int> gBagQueryCount{0};
+static std::atomic<int> gBagContextNonNilCount{0};
 static std::atomic<bool> gThrowInPerform{false};
+static std::atomic<bool> gReturnSyntheticError{false};
+static std::atomic<bool> gBagReturnEmpty{false};
+static std::mutex gCaptureMu;
+static std::string gBagCertUrl;
+static std::string gBagKsmUrl;
+static std::string gLastCertUrl;
+static std::string gLastKsmUrl;
 
 @interface ICUserIdentity : NSObject
 + (instancetype)activeAccount;
@@ -893,6 +945,57 @@ static std::atomic<bool> gThrowInPerform{false};
     self = [super init];
     if (self) _identity = ident;
     return self;
+}
+@end
+
+@interface ICURLBag : NSObject
+@property (nonatomic, copy) NSDictionary<NSString *, NSURL *> *urls;
+- (id)urlForBagKey:(NSString *)key;
+@end
+@implementation ICURLBag
+- (id)urlForBagKey:(NSString *)key {
+    return self.urls[key];
+}
+@end
+
+@interface ICURLBagProvider : NSObject
++ (instancetype)sharedBagProvider;
+- (void)getBagForRequestContext:(id)ctx withCompletionHandler:(void (^)(id bag, NSError *err))handler;
+@end
+@implementation ICURLBagProvider
++ (instancetype)sharedBagProvider {
+    static ICURLBagProvider *shared = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ shared = [[ICURLBagProvider alloc] init]; });
+    return shared;
+}
+- (void)getBagForRequestContext:(id)ctx withCompletionHandler:(void (^)(id bag, NSError *err))handler {
+    gBagQueryCount.fetch_add(1);
+    if (ctx != nil) {
+        gBagContextNonNilCount.fetch_add(1);
+    }
+    ICURLBag *bag = [[ICURLBag alloc] init];
+    if (!gBagReturnEmpty.load()) {
+        std::string certS, ksmS;
+        {
+            std::lock_guard<std::mutex> lk(gCaptureMu);
+            certS = gBagCertUrl;
+            ksmS = gBagKsmUrl;
+        }
+        NSMutableDictionary<NSString *, NSURL *> *d = [NSMutableDictionary dictionary];
+        if (!certS.empty()) {
+            NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:certS.c_str()]];
+            if (u) d[@"fps-cert"] = u;
+        }
+        if (!ksmS.empty()) {
+            NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:ksmS.c_str()]];
+            if (u) d[@"fps-request"] = u;
+        }
+        bag.urls = d;
+    } else {
+        bag.urls = @{};
+    }
+    if (handler) handler(bag, nil);
 }
 @end
 
@@ -938,10 +1041,45 @@ static std::atomic<bool> gThrowInPerform{false};
 }
 - (void)performWithResponseHandler:(void (^)(ICSecureKeyDeliveryResponse *resp, NSError *err))handler {
     gPerformCalls.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(gCaptureMu);
+        gLastCertUrl = (self.certificateURL && self.certificateURL.absoluteString.UTF8String)
+                           ? self.certificateURL.absoluteString.UTF8String
+                           : "";
+        gLastKsmUrl = (self.keyServerURL && self.keyServerURL.absoluteString.UTF8String)
+                          ? self.keyServerURL.absoluteString.UTF8String
+                          : "";
+    }
     if (gThrowInPerform.load()) {
         @throw [NSException exceptionWithName:NSInvalidArgumentException
                                        reason:@"synthetic_ksm_exception"
                                      userInfo:nil];
+    }
+    // Mirror real macOS 27.3 iTunesCloud behavior: reject missing certificateURL or keyServerURL with ICError -7101.
+    if (!self.certificateURL || !self.keyServerURL) {
+        gMissingUrl7101Count.fetch_add(1);
+        NSError *missingErr = [NSError errorWithDomain:@"ICError"
+                                                  code:-7101
+                                              userInfo:@{
+                                                  NSLocalizedDescriptionKey: @"Missing certificate URL or key server URL",
+                                                  @"NSDebugDescription": @"Missing certificate URL or key server URL",
+                                              }];
+        if (handler) handler(nil, missingErr);
+        return;
+    }
+    if (gReturnSyntheticError.load()) {
+        NSError *under = [NSError errorWithDomain:@"NSURLErrorDomain"
+                                             code:-1009
+                                         userInfo:@{NSLocalizedDescriptionKey: @"offline_underlying"}];
+        NSError *synth = [NSError errorWithDomain:@"ICError"
+                                             code:-7009
+                                         userInfo:@{
+                                             NSLocalizedDescriptionKey: @"Synthetic KSM failure",
+                                             @"NSDebugDescription": @"synthetic_ksm_debug_detail",
+                                             NSUnderlyingErrorKey: under,
+                                         }];
+        if (handler) handler(nil, synth);
+        return;
     }
     ICSecureKeyDeliveryResponse *resp = [[ICSecureKeyDeliveryResponse alloc] init];
     resp.status = 0;
@@ -957,14 +1095,22 @@ int main(int argc, char **argv) {
         const char *mode = argv[1];
         unixnu::music::FairPlayConfig cfg;
         cfg.corefpSocketPath = argv[2];
-        cfg.testCertUrl = argv[3];
         // Leave testKsmHttpUrl EMPTY to exercise Path 2 (native ICSecureKeyDeliveryRequest)!
         cfg.qualityPreference = "auto";
         cfg.disableAudioOutputForTesting = true;
         cfg.logPath = argv[5];
 
+        {
+            std::lock_guard<std::mutex> lk(gCaptureMu);
+            gBagCertUrl = argv[3];
+            gBagKsmUrl = "https://bag-ksm.example.apple.com/wa/fpsRequest";
+        }
+
         if (strcmp(mode, "ok") == 0) {
+            cfg.testCertUrl = argv[3];
             gThrowInPerform.store(false);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(false);
             unixnu::music::MusicFairPlayController ctrl(cfg);
             unixnu::music::FairPlayTrackRequest req;
             req.adamId = "1440857786";
@@ -983,10 +1129,18 @@ int main(int argc, char **argv) {
             }
             auto st = ctrl.getState();
             assert(st.playbackState == "playing" || st.playbackState == "ended");
+            assert(gMissingUrl7101Count.load() == 0);
+            assert(gBagQueryCount.load() >= 1);
+            assert(gBagContextNonNilCount.load() >= 1);
             assert(gSetITunesStoreCalls.load() >= 1);
             assert(gSetITunesStoreLastVal.load() == 1);
             assert(gPerformCalls.load() >= 1);
             assert(ctrl.decryptedSamplesCountForTesting() >= 10);
+            {
+                std::lock_guard<std::mutex> lk(gCaptureMu);
+                assert(gLastCertUrl == argv[3]);
+                assert(gLastKsmUrl == "https://bag-ksm.example.apple.com/wa/fpsRequest");
+            }
             ctrl.shutdown();
             printf("IC_KSM_OK calls=%d store=%d dec=%llu\n",
                    gSetITunesStoreCalls.load(), gSetITunesStoreLastVal.load(),
@@ -994,8 +1148,129 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (strcmp(mode, "cert_set_bag_ksm") == 0) {
+            // Real-hardware regression: req.certUrl populated, req.ksmUrl empty, req.storeRequestContext == nil.
+            // Must STILL query ICURLBagProvider via ICUserIdentity.activeAccount fallback to resolve fps-request!
+            gThrowInPerform.store(false);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(false);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "1440857786";
+            req.hlsUrl = argv[4];
+            req.certUrl = argv[3];
+            req.ksmUrl.clear();
+            req.storeRequestContext = nil;
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if ((st.playbackState == "playing" || st.playbackState == "ended") &&
+                    ctrl.enqueuedSamplesCountForTesting() >= 10) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "playing" || st.playbackState == "ended");
+            assert(gMissingUrl7101Count.load() == 0);
+            assert(gBagQueryCount.load() >= 1);
+            assert(gBagContextNonNilCount.load() >= 1);
+            assert(ctrl.decryptedSamplesCountForTesting() >= 10);
+            {
+                std::lock_guard<std::mutex> lk(gCaptureMu);
+                assert(gLastCertUrl == argv[3]);
+                assert(gLastKsmUrl == "https://bag-ksm.example.apple.com/wa/fpsRequest");
+            }
+            ctrl.shutdown();
+            printf("IC_KSM_BAG_OK bag_queries=%d ctx_ok=%d ksm=%s\n",
+                   gBagQueryCount.load(), gBagContextNonNilCount.load(), gLastKsmUrl.c_str());
+            return 0;
+        }
+
+        if (strcmp(mode, "cert_set_default_ksm_fallback") == 0) {
+            // Regression when req.certUrl is populated, req.ksmUrl is empty, req.storeRequestContext == nil,
+            // AND ICURLBagProvider returns empty: must fall back to kDefaultAppleFpsKsmUrl and never hit -7101!
+            gThrowInPerform.store(false);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(true);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "1440857786";
+            req.hlsUrl = argv[4];
+            req.certUrl = argv[3];
+            req.ksmUrl.clear();
+            req.storeRequestContext = nil;
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if ((st.playbackState == "playing" || st.playbackState == "ended") &&
+                    ctrl.enqueuedSamplesCountForTesting() >= 10) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "playing" || st.playbackState == "ended");
+            assert(gMissingUrl7101Count.load() == 0);
+            assert(gBagQueryCount.load() >= 1);
+            assert(gBagContextNonNilCount.load() >= 1);
+            assert(ctrl.decryptedSamplesCountForTesting() >= 10);
+            {
+                std::lock_guard<std::mutex> lk(gCaptureMu);
+                assert(gLastCertUrl == argv[3]);
+                assert(gLastKsmUrl == "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest");
+            }
+            ctrl.shutdown();
+            printf("IC_KSM_DEFAULT_FALLBACK_OK ksm=%s\n", gLastKsmUrl.c_str());
+            return 0;
+        }
+
+        if (strcmp(mode, "ksm_error_logging") == 0) {
+            gThrowInPerform.store(false);
+            gReturnSyntheticError.store(true);
+            gBagReturnEmpty.store(true);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "1440857786";
+            req.hlsUrl = argv[4];
+            req.certUrl = argv[3];
+            req.ksmUrl.clear();
+            req.storeRequestContext = nil;
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if (st.playbackState == "error" && !st.lastError.empty()) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "error");
+            assert(gMissingUrl7101Count.load() == 0);
+            assert(st.lastError.find("domain=ICError") != std::string::npos);
+            assert(st.lastError.find("code=-7009") != std::string::npos);
+            assert(st.lastError.find("synthetic_ksm_debug_detail") != std::string::npos);
+            assert(st.lastError.find("domain=NSURLErrorDomain") != std::string::npos);
+            assert(st.lastError.find("code=-1009") != std::string::npos);
+            ctrl.shutdown();
+            printf("IC_KSM_ERR_LOG_OK\n");
+            return 0;
+        }
+
         if (strcmp(mode, "exception") == 0) {
+            cfg.testCertUrl = argv[3];
             gThrowInPerform.store(true);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(false);
             unixnu::music::MusicFairPlayController ctrl(cfg);
             unixnu::music::FairPlayTrackRequest req;
             req.adamId = "1440857786";
@@ -1010,9 +1285,15 @@ int main(int argc, char **argv) {
                 if (!st.lastError.empty()) break;
             }
             auto st = ctrl.getState();
+            assert(gMissingUrl7101Count.load() == 0);
             assert(gSetITunesStoreCalls.load() >= 1);
             assert(gPerformCalls.load() >= 1);
             assert(st.lastError.find("ksm_objc_exception:") != std::string::npos);
+            {
+                std::lock_guard<std::mutex> lk(gCaptureMu);
+                assert(gLastCertUrl == argv[3]);
+                assert(gLastKsmUrl == "https://bag-ksm.example.apple.com/wa/fpsRequest");
+            }
             ctrl.shutdown();
             printf("IC_KSM_EXCEPTION_CAUGHT err=%s\n", st.lastError.c_str());
             return 0;
@@ -1254,8 +1535,17 @@ class MockFairPlayHttpServer:
                 self.wfile.write(data)
 
             def do_POST(self) -> None:
+                path = self.path.split("?", 1)[0]
                 clen = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(clen) if clen else b"{}"
+                if path == "/ksm_fail":
+                    raw = b'{"error":"synthetic_ksm_500"}'
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 obj = json.loads(body.decode("utf-8"))
                 with parent.lock:
                     parent.ksm_requests.append(obj)
@@ -1615,6 +1905,25 @@ class MusicBridgeTests(unittest.TestCase):
                     self.assertEqual(len(kd_srv.active_decrypt), 0)
                     self.assertEqual(len(kd_srv.active_exchange), 0)
                     self.assertEqual(len(kd_srv.active_movie), 0)
+
+                # 6. FairPlay backend error releases MusicBridge bufferHold immediately (no 20s bounce)
+                env_err = dict(env_auto)
+                env_err["UNIXNU_MUSIC_TEST_CERT_URL"] = f"{http_srv.base_url}/cert.der"
+                env_err["UNIXNU_MUSIC_TEST_KSM_URL"] = f"{http_srv.base_url}/ksm_fail"
+                env_err["UNIXNU_MUSIC_FAIRPLAY_LOG"] = str(base / "fp_err_hold.log")
+                out_err = subprocess.run(
+                    [str(binp), "bridge_fairplay_error_releases_hold", f"{http_srv.base_url}/master.m3u8"],
+                    env=env_err,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                )
+                self.assertIn("BRIDGE_FP_ERR_HOLD_RELEASED_OK", out_err.stdout)
+                with kd_srv.lock:
+                    self.assertEqual(len(kd_srv.active_decrypt), 0)
+                    self.assertEqual(len(kd_srv.active_exchange), 0)
+                    self.assertEqual(len(kd_srv.active_movie), 0)
             finally:
                 kd_srv.close()
                 http_srv.close()
@@ -1623,6 +1932,10 @@ class MusicBridgeTests(unittest.TestCase):
         src_text = (ROOT / "scripts/music-bridge/MusicFairPlayController.mm").read_text(encoding="utf-8")
         self.assertIn('sel_registerName("setITunesStoreRequest:")', src_text)
         self.assertNotIn("setIsITunesStoreRequest:", src_text)
+        self.assertIn("kDefaultAppleFpsKsmUrl", src_text)
+        self.assertIn("https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest", src_text)
+        bridge_text = (ROOT / "scripts/music-bridge/MusicBridge.mm").read_text(encoding="utf-8")
+        self.assertNotIn("EME engine reports another track", bridge_text)
 
         aac_init, aac_seg = _build_synthetic_encrypted_fmp4("aac", xor_key=0x5A)
         aac_m3u8 = (
@@ -1668,6 +1981,70 @@ class MusicBridgeTests(unittest.TestCase):
                     self.assertEqual(len(kd_srv.active_decrypt), 0)
                     self.assertEqual(len(kd_srv.active_exchange), 0)
                     self.assertEqual(len(kd_srv.active_movie), 0)
+
+                # Regression: req.certUrl populated + req.ksmUrl empty + storeRequestContext == nil -> resolves ksm from bag!
+                out_bag = subprocess.run(
+                    [
+                        str(binp),
+                        "cert_set_bag_ksm",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac.m3u8",
+                        str(base / "ic_bag.log"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn("IC_KSM_BAG_OK", out_bag.stdout)
+                self.assertIn("ksm=https://bag-ksm.example.apple.com/wa/fpsRequest", out_bag.stdout)
+
+                # Regression: req.certUrl populated + req.ksmUrl empty + empty bag -> falls back to kDefaultAppleFpsKsmUrl!
+                out_def = subprocess.run(
+                    [
+                        str(binp),
+                        "cert_set_default_ksm_fallback",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac.m3u8",
+                        str(base / "ic_def.log"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn(
+                    "IC_KSM_DEFAULT_FALLBACK_OK ksm=https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest",
+                    out_def.stdout,
+                )
+
+                # Regression: KSM NSError failure logs domain, code, NSDebugDescription, NSUnderlyingError, and certUrl/ksmUrl host/presence.
+                err_log = base / "ic_err.log"
+                out_err = subprocess.run(
+                    [
+                        str(binp),
+                        "ksm_error_logging",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac.m3u8",
+                        str(err_log),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn("IC_KSM_ERR_LOG_OK", out_err.stdout)
+                log_text = err_log.read_text(encoding="utf-8")
+                self.assertIn("domain=ICError", log_text)
+                self.assertIn("code=-7009", log_text)
+                self.assertIn("synthetic_ksm_debug_detail", log_text)
+                self.assertIn("domain=NSURLErrorDomain", log_text)
+                self.assertIn("code=-1009", log_text)
+                self.assertIn("certUrl=present(127.0.0.1)", log_text)
+                self.assertIn("ksmUrl=present(play-edge.itunes.apple.com)", log_text)
 
                 out_ex = subprocess.run(
                     [
