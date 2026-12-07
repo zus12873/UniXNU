@@ -1550,42 +1550,52 @@ struct MusicFairPlayController::Impl {
         }
         // Try resolving "fps-cert" from iTunesCloud's ICURLBagProvider when running inside Music.app.
         @autoreleasepool {
-            Class bagProvCls = NSClassFromString(@"ICURLBagProvider");
-            id ctx = req.storeRequestContext;
-            if (bagProvCls && ctx && [bagProvCls respondsToSelector:sel_registerName("sharedBagProvider")]) {
-                using SharedFn = id (*)(Class, SEL);
-                id prov = reinterpret_cast<SharedFn>(objc_msgSend)(bagProvCls, sel_registerName("sharedBagProvider"));
-                SEL getBagSel = sel_registerName("getBagForRequestContext:withCompletionHandler:");
-                if (prov && [prov respondsToSelector:getBagSel]) {
-                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                    __block NSString *bagCertUrl = nil;
-                    __block NSString *bagKsmUrl = nil;
-                    void (^handler)(id, NSError *) = ^(id bag, NSError *err) {
-                        (void)err;
-                        if (bag && [bag respondsToSelector:sel_registerName("urlForBagKey:")]) {
-                            using UrlFn = id (*)(id, SEL, id);
-                            auto grab = [&](NSString *key) -> NSString * {
-                                id u = reinterpret_cast<UrlFn>(objc_msgSend)(bag, sel_registerName("urlForBagKey:"), key);
-                                if ([u isKindOfClass:[NSURL class]]) return static_cast<NSURL *>(u).absoluteString;
-                                if ([u isKindOfClass:[NSString class]]) return static_cast<NSString *>(u);
-                                return nil;
-                            };
-                            bagCertUrl = grab(@"fps-cert");
-                            bagKsmUrl = grab(@"fps-request");
+            @try {
+                Class bagProvCls = NSClassFromString(@"ICURLBagProvider");
+                id ctx = req.storeRequestContext;
+                if (bagProvCls && ctx && [bagProvCls respondsToSelector:sel_registerName("sharedBagProvider")]) {
+                    using SharedFn = id (*)(Class, SEL);
+                    id prov = reinterpret_cast<SharedFn>(objc_msgSend)(bagProvCls, sel_registerName("sharedBagProvider"));
+                    SEL getBagSel = sel_registerName("getBagForRequestContext:withCompletionHandler:");
+                    if (prov && [prov respondsToSelector:getBagSel]) {
+                        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                        __block NSString *bagCertUrl = nil;
+                        __block NSString *bagKsmUrl = nil;
+                        void (^handler)(id, NSError *) = ^(id bag, NSError *err) {
+                            (void)err;
+                            @try {
+                                if (bag && [bag respondsToSelector:sel_registerName("urlForBagKey:")]) {
+                                    using UrlFn = id (*)(id, SEL, id);
+                                    auto grab = [&](NSString *key) -> NSString * {
+                                        id u = reinterpret_cast<UrlFn>(objc_msgSend)(bag, sel_registerName("urlForBagKey:"), key);
+                                        if ([u isKindOfClass:[NSURL class]]) return static_cast<NSURL *>(u).absoluteString;
+                                        if ([u isKindOfClass:[NSString class]]) return static_cast<NSString *>(u);
+                                        return nil;
+                                    };
+                                    bagCertUrl = grab(@"fps-cert");
+                                    bagKsmUrl = grab(@"fps-request");
+                                }
+                            } @catch (NSException *ex) {
+                                logLine(std::string("ICURLBagProvider handler exception: ") +
+                                        (ex.reason ? ex.reason.UTF8String : "unknown"));
+                            }
+                            dispatch_semaphore_signal(sem);
+                        };
+                        using GetBagFn = void (*)(id, SEL, id, id);
+                        reinterpret_cast<GetBagFn>(objc_msgSend)(prov, getBagSel, ctx, handler);
+                        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+                        if (bagKsmUrl.length > 0) {
+                            cachedBagKsmUrl = bagKsmUrl.UTF8String;
                         }
-                        dispatch_semaphore_signal(sem);
-                    };
-                    using GetBagFn = void (*)(id, SEL, id, id);
-                    reinterpret_cast<GetBagFn>(objc_msgSend)(prov, getBagSel, ctx, handler);
-                    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-                    if (bagKsmUrl.length > 0) {
-                        cachedBagKsmUrl = bagKsmUrl.UTF8String;
-                    }
-                    if (bagCertUrl.length > 0) {
-                        cachedBagCertUrl = bagCertUrl.UTF8String;
-                        return cachedBagCertUrl;
+                        if (bagCertUrl.length > 0) {
+                            cachedBagCertUrl = bagCertUrl.UTF8String;
+                            return cachedBagCertUrl;
+                        }
                     }
                 }
+            } @catch (NSException *ex) {
+                logLine(std::string("ICURLBagProvider exception: ") +
+                        (ex.reason ? ex.reason.UTF8String : "unknown"));
             }
         }
         return kDefaultAppleFpsCertUrl;
@@ -1692,130 +1702,174 @@ struct MusicFairPlayController::Impl {
 
         // Path 2: Native Music.app iTunesCloud ICSecureKeyDeliveryRequest (uses Music.app's active Apple Account).
         @autoreleasepool {
-            Class reqCls = NSClassFromString(@"ICSecureKeyDeliveryRequest");
-            if (!reqCls) {
-                if (outErr) *outErr = "itunescloud_unavailable";
-                return false;
-            }
-            id ctx = req.storeRequestContext;
-            if (!ctx) {
-                Class ctxCls = NSClassFromString(@"ICStoreRequestContext");
-                Class idCls = NSClassFromString(@"ICUserIdentity");
-                if (ctxCls && idCls && [idCls respondsToSelector:sel_registerName("activeAccount")]) {
-                    using ActiveFn = id (*)(Class, SEL);
-                    id acct = reinterpret_cast<ActiveFn>(objc_msgSend)(idCls, sel_registerName("activeAccount"));
-                    if (acct) {
-                        using InitCtxFn = id (*)(id, SEL, id);
-                        ctx = reinterpret_cast<InitCtxFn>(objc_msgSend)([ctxCls alloc], sel_registerName("initWithIdentity:"), acct);
-                    }
-                }
-            }
-            if (!ctx) {
-                if (outErr) *outErr = "missing_store_request_context";
-                return false;
-            }
-
-            NSData *spcData = [NSData dataWithBytes:spc.data() length:spc.size()];
-            NSString *uriStr = [NSString stringWithUTF8String:skdUri.c_str()] ?: @"";
-            NSNumber *adamNum = @(atoll(req.adamId.c_str()));
-            NSURL *certNsUrl = cachedCertUrl.empty() ? nil : [NSURL URLWithString:[NSString stringWithUTF8String:cachedCertUrl.c_str()]];
-            std::string effKsmUrl = !req.ksmUrl.empty() ? req.ksmUrl : cachedBagKsmUrl;
-            NSURL *ksmNsUrl = effKsmUrl.empty() ? nil : [NSURL URLWithString:[NSString stringWithUTF8String:effKsmUrl.c_str()]];
-
-            int64_t protoCandidates[2] = {req.keyServerProtocolType, (req.keyServerProtocolType == 0 ? 1 : 0)};
-            std::string lastAttemptErr = "ksm_no_ckc";
-            for (int attempt = 0; attempt < 2; ++attempt) {
-                if (isCancelled(myGen)) {
-                    if (outErr) *outErr = "cancelled";
+            @try {
+                Class reqCls = NSClassFromString(@"ICSecureKeyDeliveryRequest");
+                if (!reqCls) {
+                    if (outErr) *outErr = "itunescloud_unavailable";
                     return false;
                 }
-                using InitReqFn = id (*)(id, SEL, id, id);
-                id kdReq = reinterpret_cast<InitReqFn>(objc_msgSend)(
-                    [reqCls alloc], sel_registerName("initWithRequestContext:serverPlaybackContextData:"), ctx, spcData);
-                if (!kdReq) {
-                    lastAttemptErr = "ksm_req_alloc_failed";
-                    break;
-                }
-                using SetObjFn = void (*)(id, SEL, id);
-                using SetBoolFn = void (*)(id, SEL, BOOL);
-                using SetIntFn = void (*)(id, SEL, int64_t);
-                reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, sel_registerName("setAdamID:"), adamNum);
-                reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, sel_registerName("setContentURI:"), uriStr);
-                if (certNsUrl) {
-                    reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, sel_registerName("setCertificateURL:"), certNsUrl);
-                }
-                if (ksmNsUrl) {
-                    reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, sel_registerName("setKeyServerURL:"), ksmNsUrl);
-                }
-                reinterpret_cast<SetBoolFn>(objc_msgSend)(kdReq, sel_registerName("setIsITunesStoreRequest:"), req.isStoreKeyServer ? YES : NO);
-                reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, sel_registerName("setRequestProtocolType:"), protoCandidates[attempt]);
-                reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, sel_registerName("setLeaseActionType:"), 0);
-
-                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                __block NSData *ckcData = nil;
-                __block NSError *respErr = nil;
-                __block int64_t respStatus = 0;
-                __block int64_t respFailure = 0;
-                void (^handler)(id, NSError *) = ^(id resp, NSError *err) {
-                    respErr = err;
-                    if (resp) {
-                        using GetObjFn = id (*)(id, SEL);
-                        using GetIntFn = int64_t (*)(id, SEL);
-                        id ckcObj = reinterpret_cast<GetObjFn>(objc_msgSend)(resp, sel_registerName("contentKeyContextData"));
-                        if ([ckcObj isKindOfClass:[NSData class]]) {
-                            ckcData = static_cast<NSData *>(ckcObj);
-                        }
-                        if ([resp respondsToSelector:sel_registerName("status")]) {
-                            respStatus = reinterpret_cast<GetIntFn>(objc_msgSend)(resp, sel_registerName("status"));
-                        }
-                        if ([resp respondsToSelector:sel_registerName("failureType")]) {
-                            respFailure = reinterpret_cast<GetIntFn>(objc_msgSend)(resp, sel_registerName("failureType"));
-                        }
-                        if (!respErr && [resp respondsToSelector:sel_registerName("serverError")]) {
-                            id se = reinterpret_cast<GetObjFn>(objc_msgSend)(resp, sel_registerName("serverError"));
-                            if ([se isKindOfClass:[NSError class]]) {
-                                respErr = static_cast<NSError *>(se);
-                            }
+                id ctx = req.storeRequestContext;
+                if (!ctx) {
+                    Class ctxCls = NSClassFromString(@"ICStoreRequestContext");
+                    Class idCls = NSClassFromString(@"ICUserIdentity");
+                    SEL activeSel = sel_registerName("activeAccount");
+                    SEL initCtxSel = sel_registerName("initWithIdentity:");
+                    if (ctxCls && idCls && [idCls respondsToSelector:activeSel] &&
+                        [ctxCls instancesRespondToSelector:initCtxSel]) {
+                        using ActiveFn = id (*)(Class, SEL);
+                        id acct = reinterpret_cast<ActiveFn>(objc_msgSend)(idCls, activeSel);
+                        if (acct) {
+                            using InitCtxFn = id (*)(id, SEL, id);
+                            ctx = reinterpret_cast<InitCtxFn>(objc_msgSend)([ctxCls alloc], initCtxSel, acct);
                         }
                     }
-                    dispatch_semaphore_signal(sem);
-                };
-                using PerformFn = void (*)(id, SEL, id);
-                reinterpret_cast<PerformFn>(objc_msgSend)(kdReq, sel_registerName("performWithResponseHandler:"), handler);
+                }
+                if (!ctx) {
+                    if (outErr) *outErr = "missing_store_request_context";
+                    return false;
+                }
 
-                double deadline = monotonicNow() + config.httpTimeoutSec;
-                bool timedOut = false;
-                while (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
+                SEL initReqSel = sel_registerName("initWithRequestContext:serverPlaybackContextData:");
+                SEL performSel = sel_registerName("performWithResponseHandler:");
+                if (![reqCls instancesRespondToSelector:initReqSel] ||
+                    ![reqCls instancesRespondToSelector:performSel]) {
+                    if (outErr) *outErr = "itunescloud_missing_required_selectors";
+                    return false;
+                }
+
+                NSData *spcData = [NSData dataWithBytes:spc.data() length:spc.size()];
+                NSString *uriStr = [NSString stringWithUTF8String:skdUri.c_str()] ?: @"";
+                NSNumber *adamNum = @(atoll(req.adamId.c_str()));
+                NSURL *certNsUrl = cachedCertUrl.empty() ? nil : [NSURL URLWithString:[NSString stringWithUTF8String:cachedCertUrl.c_str()]];
+                std::string effKsmUrl = !req.ksmUrl.empty() ? req.ksmUrl : cachedBagKsmUrl;
+                NSURL *ksmNsUrl = effKsmUrl.empty() ? nil : [NSURL URLWithString:[NSString stringWithUTF8String:effKsmUrl.c_str()]];
+
+                int64_t protoCandidates[2] = {req.keyServerProtocolType, (req.keyServerProtocolType == 0 ? 1 : 0)};
+                std::string lastAttemptErr = "ksm_no_ckc";
+                for (int attempt = 0; attempt < 2; ++attempt) {
                     if (isCancelled(myGen)) {
                         if (outErr) *outErr = "cancelled";
                         return false;
                     }
-                    if (monotonicNow() >= deadline) {
-                        timedOut = true;
+                    using InitReqFn = id (*)(id, SEL, id, id);
+                    id kdReq = reinterpret_cast<InitReqFn>(objc_msgSend)([reqCls alloc], initReqSel, ctx, spcData);
+                    if (!kdReq) {
+                        lastAttemptErr = "ksm_req_alloc_failed";
                         break;
                     }
+                    using SetObjFn = void (*)(id, SEL, id);
+                    using SetBoolFn = void (*)(id, SEL, BOOL);
+                    using SetIntFn = void (*)(id, SEL, int64_t);
+                    SEL setAdamSel = sel_registerName("setAdamID:");
+                    SEL setUriSel = sel_registerName("setContentURI:");
+                    SEL setCertSel = sel_registerName("setCertificateURL:");
+                    SEL setKsmSel = sel_registerName("setKeyServerURL:");
+                    SEL setStoreSel = sel_registerName("setITunesStoreRequest:");
+                    SEL setProtoSel = sel_registerName("setRequestProtocolType:");
+                    SEL setLeaseSel = sel_registerName("setLeaseActionType:");
+                    if ([kdReq respondsToSelector:setAdamSel]) {
+                        reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, setAdamSel, adamNum);
+                    }
+                    if ([kdReq respondsToSelector:setUriSel]) {
+                        reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, setUriSel, uriStr);
+                    }
+                    if (certNsUrl && [kdReq respondsToSelector:setCertSel]) {
+                        reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, setCertSel, certNsUrl);
+                    }
+                    if (ksmNsUrl && [kdReq respondsToSelector:setKsmSel]) {
+                        reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, setKsmSel, ksmNsUrl);
+                    }
+                    if ([kdReq respondsToSelector:setStoreSel]) {
+                        reinterpret_cast<SetBoolFn>(objc_msgSend)(kdReq, setStoreSel, req.isStoreKeyServer ? YES : NO);
+                    }
+                    if ([kdReq respondsToSelector:setProtoSel]) {
+                        reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, setProtoSel, protoCandidates[attempt]);
+                    }
+                    if ([kdReq respondsToSelector:setLeaseSel]) {
+                        reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, setLeaseSel, 0);
+                    }
+
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    __block NSData *ckcData = nil;
+                    __block NSError *respErr = nil;
+                    __block int64_t respStatus = 0;
+                    __block int64_t respFailure = 0;
+                    void (^handler)(id, NSError *) = ^(id resp, NSError *err) {
+                        @try {
+                            respErr = err;
+                            if (resp) {
+                                using GetObjFn = id (*)(id, SEL);
+                                using GetIntFn = int64_t (*)(id, SEL);
+                                SEL ckcSel = sel_registerName("contentKeyContextData");
+                                if ([resp respondsToSelector:ckcSel]) {
+                                    id ckcObj = reinterpret_cast<GetObjFn>(objc_msgSend)(resp, ckcSel);
+                                    if ([ckcObj isKindOfClass:[NSData class]]) {
+                                        ckcData = static_cast<NSData *>(ckcObj);
+                                    }
+                                }
+                                if ([resp respondsToSelector:sel_registerName("status")]) {
+                                    respStatus = reinterpret_cast<GetIntFn>(objc_msgSend)(resp, sel_registerName("status"));
+                                }
+                                if ([resp respondsToSelector:sel_registerName("failureType")]) {
+                                    respFailure = reinterpret_cast<GetIntFn>(objc_msgSend)(resp, sel_registerName("failureType"));
+                                }
+                                if (!respErr && [resp respondsToSelector:sel_registerName("serverError")]) {
+                                    id se = reinterpret_cast<GetObjFn>(objc_msgSend)(resp, sel_registerName("serverError"));
+                                    if ([se isKindOfClass:[NSError class]]) {
+                                        respErr = static_cast<NSError *>(se);
+                                    }
+                                }
+                            }
+                        } @catch (NSException *ex) {
+                            logLine(std::string("KSM response handler exception: ") +
+                                    (ex.reason ? ex.reason.UTF8String : "unknown"));
+                        }
+                        dispatch_semaphore_signal(sem);
+                    };
+                    using PerformFn = void (*)(id, SEL, id);
+                    reinterpret_cast<PerformFn>(objc_msgSend)(kdReq, performSel, handler);
+
+                    double deadline = monotonicNow() + config.httpTimeoutSec;
+                    bool timedOut = false;
+                    while (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
+                        if (isCancelled(myGen)) {
+                            if (outErr) *outErr = "cancelled";
+                            return false;
+                        }
+                        if (monotonicNow() >= deadline) {
+                            timedOut = true;
+                            break;
+                        }
+                    }
+                    if (timedOut) {
+                        lastAttemptErr = "ksm_timeout";
+                        continue;
+                    }
+                    if (ckcData && ckcData.length > 0) {
+                        outCkc->resize(ckcData.length);
+                        memcpy(outCkc->data(), ckcData.bytes, ckcData.length);
+                        logLine("KSM CKC OK (proto=" + std::to_string(protoCandidates[attempt]) +
+                                ", len=" + std::to_string(ckcData.length) + ")");
+                        return true;
+                    }
+                    lastAttemptErr = "ksm_fail_proto" + std::to_string(protoCandidates[attempt]) +
+                                     "_st" + std::to_string(respStatus) +
+                                     "_ft" + std::to_string(respFailure);
+                    if (respErr && respErr.localizedDescription) {
+                        lastAttemptErr += ":" + std::string(respErr.localizedDescription.UTF8String);
+                    }
+                    logLine(lastAttemptErr);
                 }
-                if (timedOut) {
-                    lastAttemptErr = "ksm_timeout";
-                    continue;
-                }
-                if (ckcData && ckcData.length > 0) {
-                    outCkc->resize(ckcData.length);
-                    memcpy(outCkc->data(), ckcData.bytes, ckcData.length);
-                    logLine("KSM CKC OK (proto=" + std::to_string(protoCandidates[attempt]) +
-                            ", len=" + std::to_string(ckcData.length) + ")");
-                    return true;
-                }
-                lastAttemptErr = "ksm_fail_proto" + std::to_string(protoCandidates[attempt]) +
-                                 "_st" + std::to_string(respStatus) +
-                                 "_ft" + std::to_string(respFailure);
-                if (respErr && respErr.localizedDescription) {
-                    lastAttemptErr += ":" + std::string(respErr.localizedDescription.UTF8String);
-                }
-                logLine(lastAttemptErr);
+                if (outErr) *outErr = lastAttemptErr;
+                return false;
+            } @catch (NSException *ex) {
+                std::string msg = std::string("ksm_objc_exception:") +
+                                  (ex.name ? ex.name.UTF8String : "NSException") + ":" +
+                                  (ex.reason ? ex.reason.UTF8String : "unknown");
+                logLine(msg);
+                if (outErr) *outErr = msg;
+                return false;
             }
-            if (outErr) *outErr = lastAttemptErr;
-            return false;
         }
     }
 

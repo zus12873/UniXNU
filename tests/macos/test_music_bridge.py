@@ -863,6 +863,166 @@ int main(int argc, char **argv) {
 """
 
 
+ITUNESCLOUD_KSM_HARNESS_MM = r"""
+#import <Foundation/Foundation.h>
+#include "MusicFairPlayController.hpp"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <atomic>
+
+static std::atomic<int> gSetITunesStoreCalls{0};
+static std::atomic<int> gSetITunesStoreLastVal{-1};
+static std::atomic<int> gPerformCalls{0};
+static std::atomic<bool> gThrowInPerform{false};
+
+@interface ICUserIdentity : NSObject
++ (instancetype)activeAccount;
+@end
+@implementation ICUserIdentity
++ (instancetype)activeAccount { return [[self alloc] init]; }
+@end
+
+@interface ICStoreRequestContext : NSObject
+@property (nonatomic, strong) id identity;
+- (instancetype)initWithIdentity:(id)ident;
+@end
+@implementation ICStoreRequestContext
+- (instancetype)initWithIdentity:(id)ident {
+    self = [super init];
+    if (self) _identity = ident;
+    return self;
+}
+@end
+
+@interface ICSecureKeyDeliveryResponse : NSObject
+@property (nonatomic, copy) NSData *contentKeyContextData;
+@property (nonatomic, assign) int64_t status;
+@property (nonatomic, assign) int64_t failureType;
+@property (nonatomic, strong) NSError *serverError;
+@end
+@implementation ICSecureKeyDeliveryResponse
+@end
+
+// Mirrors macOS 27.3 iTunesCloud.framework property signature:
+//   prop ITunesStoreRequest : TB,N,GisITunesStoreRequest,V_ITunesStoreRequest
+// Selector for setter is setITunesStoreRequest:, NOT setIsITunesStoreRequest:.
+@interface ICSecureKeyDeliveryRequest : NSObject
+@property (nonatomic, copy) NSNumber *adamID;
+@property (nonatomic, copy) NSString *contentURI;
+@property (nonatomic, copy) NSURL *certificateURL;
+@property (nonatomic, copy) NSURL *keyServerURL;
+@property (nonatomic, assign, getter=isITunesStoreRequest) BOOL ITunesStoreRequest;
+@property (nonatomic, assign) int64_t requestProtocolType;
+@property (nonatomic, assign) int64_t leaseActionType;
+@property (nonatomic, strong) id requestContext;
+@property (nonatomic, copy) NSData *serverPlaybackContextData;
+- (instancetype)initWithRequestContext:(id)ctx serverPlaybackContextData:(NSData *)spc;
+- (void)performWithResponseHandler:(void (^)(ICSecureKeyDeliveryResponse *resp, NSError *err))handler;
+@end
+
+@implementation ICSecureKeyDeliveryRequest
+- (instancetype)initWithRequestContext:(id)ctx serverPlaybackContextData:(NSData *)spc {
+    self = [super init];
+    if (self) {
+        _requestContext = ctx;
+        _serverPlaybackContextData = [spc copy];
+    }
+    return self;
+}
+- (void)setITunesStoreRequest:(BOOL)val {
+    _ITunesStoreRequest = val;
+    gSetITunesStoreCalls.fetch_add(1);
+    gSetITunesStoreLastVal.store(val ? 1 : 0);
+}
+- (void)performWithResponseHandler:(void (^)(ICSecureKeyDeliveryResponse *resp, NSError *err))handler {
+    gPerformCalls.fetch_add(1);
+    if (gThrowInPerform.load()) {
+        @throw [NSException exceptionWithName:NSInvalidArgumentException
+                                       reason:@"synthetic_ksm_exception"
+                                     userInfo:nil];
+    }
+    ICSecureKeyDeliveryResponse *resp = [[ICSecureKeyDeliveryResponse alloc] init];
+    resp.status = 0;
+    resp.failureType = 0;
+    resp.contentKeyContextData = [@"MOCK_IC_CKC_PAYLOAD" dataUsingEncoding:NSUTF8StringEncoding];
+    if (handler) handler(resp, nil);
+}
+@end
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        assert(argc >= 6);
+        const char *mode = argv[1];
+        unixnu::music::FairPlayConfig cfg;
+        cfg.corefpSocketPath = argv[2];
+        cfg.testCertUrl = argv[3];
+        // Leave testKsmHttpUrl EMPTY to exercise Path 2 (native ICSecureKeyDeliveryRequest)!
+        cfg.qualityPreference = "auto";
+        cfg.disableAudioOutputForTesting = true;
+        cfg.logPath = argv[5];
+
+        if (strcmp(mode, "ok") == 0) {
+            gThrowInPerform.store(false);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "1440857786";
+            req.hlsUrl = argv[4];
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if ((st.playbackState == "playing" || st.playbackState == "ended") &&
+                    ctrl.enqueuedSamplesCountForTesting() >= 10) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "playing" || st.playbackState == "ended");
+            assert(gSetITunesStoreCalls.load() >= 1);
+            assert(gSetITunesStoreLastVal.load() == 1);
+            assert(gPerformCalls.load() >= 1);
+            assert(ctrl.decryptedSamplesCountForTesting() >= 10);
+            ctrl.shutdown();
+            printf("IC_KSM_OK calls=%d store=%d dec=%llu\n",
+                   gSetITunesStoreCalls.load(), gSetITunesStoreLastVal.load(),
+                   static_cast<unsigned long long>(ctrl.decryptedSamplesCountForTesting()));
+            return 0;
+        }
+
+        if (strcmp(mode, "exception") == 0) {
+            gThrowInPerform.store(true);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "1440857786";
+            req.hlsUrl = argv[4];
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 60; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if (!st.lastError.empty()) break;
+            }
+            auto st = ctrl.getState();
+            assert(gSetITunesStoreCalls.load() >= 1);
+            assert(gPerformCalls.load() >= 1);
+            assert(st.lastError.find("ksm_objc_exception:") != std::string::npos);
+            ctrl.shutdown();
+            printf("IC_KSM_EXCEPTION_CAUGHT err=%s\n", st.lastError.c_str());
+            return 0;
+        }
+    }
+    return 2;
+}
+"""
+
+
 def _pack_box(btype: bytes, payload: bytes) -> bytes:
     return struct.pack(">I4s", 8 + len(payload), btype) + payload
 
@@ -1451,6 +1611,79 @@ class MusicBridgeTests(unittest.TestCase):
                     timeout=20.0,
                 )
                 self.assertIn("ALAC_OK codec=alac", out_alac.stdout)
+                with kd_srv.lock:
+                    self.assertEqual(len(kd_srv.active_decrypt), 0)
+                    self.assertEqual(len(kd_srv.active_exchange), 0)
+                    self.assertEqual(len(kd_srv.active_movie), 0)
+            finally:
+                kd_srv.close()
+                http_srv.close()
+
+    def test_fairplay_itunescloud_selector_and_exception_safety_asan(self):
+        src_text = (ROOT / "scripts/music-bridge/MusicFairPlayController.mm").read_text(encoding="utf-8")
+        self.assertIn('sel_registerName("setITunesStoreRequest:")', src_text)
+        self.assertNotIn("setIsITunesStoreRequest:", src_text)
+
+        aac_init, aac_seg = _build_synthetic_encrypted_fmp4("aac", xor_key=0x5A)
+        aac_m3u8 = (
+            "#EXTM3U\n#EXT-X-VERSION:7\n"
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://test.apple.com/aac_ic",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+            '#EXT-X-MAP:URI="/aac_init.mp4"\n'
+            "#EXTINF:1.0,\n/aac_seg.m4s\n"
+        ).encode("utf-8")
+        http_srv = MockFairPlayHttpServer(
+            {
+                "/aac.m3u8": aac_m3u8,
+                "/aac_init.mp4": aac_init,
+                "/aac_seg.m4s": aac_seg,
+                "/cert.der": b"MOCK_APPLE_FPS_CERT_DER_BYTES_0123456789",
+            }
+        )
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sock_path = base / "corefp.sock"
+            kd_srv = MockCoreFpKdServer(sock_path, xor_key=0x5A)
+            try:
+                src = base / "ic_ksm_harness.mm"
+                binp = base / "ic_ksm_harness"
+                src.write_text(ITUNESCLOUD_KSM_HARNESS_MM, encoding="utf-8")
+                _compile_harness(src, binp)
+
+                out_ok = subprocess.run(
+                    [
+                        str(binp),
+                        "ok",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac.m3u8",
+                        str(base / "ic_ok.log"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn("IC_KSM_OK calls=1 store=1", out_ok.stdout)
+                with kd_srv.lock:
+                    self.assertEqual(len(kd_srv.active_decrypt), 0)
+                    self.assertEqual(len(kd_srv.active_exchange), 0)
+                    self.assertEqual(len(kd_srv.active_movie), 0)
+
+                out_ex = subprocess.run(
+                    [
+                        str(binp),
+                        "exception",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac.m3u8",
+                        str(base / "ic_ex.log"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn("IC_KSM_EXCEPTION_CAUGHT err=ksm_objc_exception:", out_ex.stdout)
                 with kd_srv.lock:
                     self.assertEqual(len(kd_srv.active_decrypt), 0)
                     self.assertEqual(len(kd_srv.active_exchange), 0)
