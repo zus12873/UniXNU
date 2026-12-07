@@ -1,0 +1,2518 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// In-process native FairPlay Streaming (Phase B) playback controller for MusicBridge.
+// Connects to unixnu-corefp-helper (Android libCoreLSKD.so KD* IPC) for SPC/CKC/sample decryption,
+// exchanges SPC -> CKC natively via Music.app's iTunesCloud ICSecureKeyDeliveryRequest,
+// and outputs decoded clear AAC/ALAC frames via AVSampleBufferAudioRenderer + AVSampleBufferRenderSynchronizer.
+
+#include "MusicFairPlayController.hpp"
+
+#import <AVFoundation/AVFoundation.h>
+#import <CoreAudioTypes/CoreAudioTypes.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <os/log.h>
+#include <poll.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <unordered_map>
+
+namespace unixnu::music {
+
+namespace {
+
+constexpr uint32_t kCoreFpMagic = 0x43465031u; // "CFP1"
+constexpr uint16_t kCoreFpVersion = 1u;
+constexpr uint16_t kOpStatus = 2u;
+constexpr uint16_t kOpKdGenMovieId = 30u;
+constexpr uint16_t kOpKdGenSpc = 31u;
+constexpr uint16_t kOpKdProcessCkc = 32u;
+constexpr uint16_t kOpKdDecryptBatch = 34u;
+constexpr uint16_t kOpKdDestroyMovieId = 35u;
+constexpr uint16_t kOpKdDestroyExchange = 36u;
+constexpr uint16_t kOpKdDestroyDecrypt = 37u;
+
+constexpr uint32_t kStatusOk = 0u;
+constexpr uint32_t kStatusNoSession = 7u;
+
+constexpr uint32_t kKdFlagsAudioSampleAes = 1u;
+constexpr size_t kKdMaxBatchBytes = 2u * 1024u * 1024u;
+constexpr size_t kKdMaxBatchSamples = 512u;
+constexpr size_t kMaxHttpBytes = 32u * 1024u * 1024u;
+constexpr size_t kLogMaxBytes = 256u * 1024u;
+
+constexpr const char *kDefaultAppleFpsCertUrl = "https://s.mzstatic.com/skdtool_2021_certbundle.bin";
+
+constexpr uint32_t fourcc(char a, char b, char c, char d) noexcept {
+    return (static_cast<uint32_t>(static_cast<uint8_t>(a)) << 24) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 8) |
+           static_cast<uint32_t>(static_cast<uint8_t>(d));
+}
+
+constexpr uint32_t kBoxMoov = fourcc('m', 'o', 'o', 'v');
+constexpr uint32_t kBoxTrak = fourcc('t', 'r', 'a', 'k');
+constexpr uint32_t kBoxMdia = fourcc('m', 'd', 'i', 'a');
+constexpr uint32_t kBoxMdhd = fourcc('m', 'd', 'h', 'd');
+constexpr uint32_t kBoxMinf = fourcc('m', 'i', 'n', 'f');
+constexpr uint32_t kBoxStbl = fourcc('s', 't', 'b', 'l');
+constexpr uint32_t kBoxStsd = fourcc('s', 't', 's', 'd');
+constexpr uint32_t kBoxMvex = fourcc('m', 'v', 'e', 'x');
+constexpr uint32_t kBoxTrex = fourcc('t', 'r', 'e', 'x');
+constexpr uint32_t kBoxSinf = fourcc('s', 'i', 'n', 'f');
+constexpr uint32_t kBoxFrma = fourcc('f', 'r', 'm', 'a');
+constexpr uint32_t kBoxSchm = fourcc('s', 'c', 'h', 'm');
+constexpr uint32_t kBoxSchi = fourcc('s', 'c', 'h', 'i');
+constexpr uint32_t kBoxTenc = fourcc('t', 'e', 'n', 'c');
+constexpr uint32_t kBoxEsds = fourcc('e', 's', 'd', 's');
+constexpr uint32_t kBoxEnca = fourcc('e', 'n', 'c', 'a');
+constexpr uint32_t kBoxMp4a = fourcc('m', 'p', '4', 'a');
+constexpr uint32_t kBoxAlac = fourcc('a', 'l', 'a', 'c');
+constexpr uint32_t kBoxEc3 = fourcc('e', 'c', '-', '3');
+constexpr uint32_t kBoxAc3 = fourcc('a', 'c', '-', '3');
+constexpr uint32_t kBoxMoof = fourcc('m', 'o', 'o', 'f');
+constexpr uint32_t kBoxTraf = fourcc('t', 'r', 'a', 'f');
+constexpr uint32_t kBoxTfhd = fourcc('t', 'f', 'h', 'd');
+constexpr uint32_t kBoxTfdt = fourcc('t', 'f', 'd', 't');
+constexpr uint32_t kBoxTrun = fourcc('t', 'r', 'u', 'n');
+constexpr uint32_t kBoxMdat = fourcc('m', 'd', 'a', 't');
+
+inline uint16_t readBE16(const uint8_t *p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint32_t readBE32(const uint8_t *p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+inline uint64_t readBE64(const uint8_t *p) noexcept {
+    return (static_cast<uint64_t>(readBE32(p)) << 32) | static_cast<uint64_t>(readBE32(p + 4));
+}
+
+inline void appendLE32(std::vector<uint8_t> &buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+inline uint32_t readLE32(const uint8_t *p) noexcept {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline int32_t readLE32S(const uint8_t *p) noexcept {
+    return static_cast<int32_t>(readLE32(p));
+}
+
+double monotonicNow() noexcept {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
+
+double wallNow() noexcept {
+    struct timespec ts {};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
+
+os_log_t fpLog() {
+    static os_log_t log = os_log_create("org.unixnu.music-bridge", "fairplay");
+    return log;
+}
+
+std::string fourccToString(uint32_t f) {
+    if (f == 0) {
+        return "";
+    }
+    char buf[5] = {
+        static_cast<char>((f >> 24) & 0xFFu),
+        static_cast<char>((f >> 16) & 0xFFu),
+        static_cast<char>((f >> 8) & 0xFFu),
+        static_cast<char>(f & 0xFFu),
+        '\0',
+    };
+    return std::string(buf);
+}
+
+std::string toLowerAscii(std::string s) {
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return s;
+}
+
+std::string trimAscii(const std::string &s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) {
+        ++a;
+    }
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) {
+        --b;
+    }
+    return s.substr(a, b - a);
+}
+
+std::string resolveRelativeUrl(const std::string &rel, const std::string &baseUrl) {
+    if (rel.empty()) {
+        return "";
+    }
+    @autoreleasepool {
+        NSString *relStr = [NSString stringWithUTF8String:rel.c_str()];
+        NSString *baseStr = baseUrl.empty() ? nil : [NSString stringWithUTF8String:baseUrl.c_str()];
+        if (!relStr) {
+            return rel;
+        }
+        NSURL *base = baseStr ? [NSURL URLWithString:baseStr] : nil;
+        NSURL *resolved = base ? [NSURL URLWithString:relStr relativeToURL:base] : [NSURL URLWithString:relStr];
+        NSURL *absUrl = resolved.absoluteURL;
+        if (absUrl && absUrl.absoluteString) {
+            return std::string(absUrl.absoluteString.UTF8String);
+        }
+    }
+    return rel;
+}
+
+std::unordered_map<std::string, std::string> parseM3u8AttrList(const std::string &raw) {
+    std::unordered_map<std::string, std::string> out;
+    size_t i = 0;
+    const size_t n = raw.size();
+    while (i < n) {
+        while (i < n && (raw[i] == ' ' || raw[i] == ',' || raw[i] == '\t')) {
+            ++i;
+        }
+        size_t kStart = i;
+        while (i < n && raw[i] != '=' && raw[i] != ',') {
+            ++i;
+        }
+        if (i >= n || raw[i] != '=') {
+            break;
+        }
+        std::string key = trimAscii(raw.substr(kStart, i - kStart));
+        ++i; // skip '='
+        std::string val;
+        if (i < n && raw[i] == '"') {
+            ++i;
+            size_t vStart = i;
+            while (i < n && raw[i] != '"') {
+                ++i;
+            }
+            val = raw.substr(vStart, i - vStart);
+            if (i < n && raw[i] == '"') {
+                ++i;
+            }
+        } else {
+            size_t vStart = i;
+            while (i < n && raw[i] != ',') {
+                ++i;
+            }
+            val = trimAscii(raw.substr(vStart, i - vStart));
+        }
+        if (!key.empty()) {
+            out[key] = val;
+        }
+    }
+    return out;
+}
+
+bool parseHexBytes(const std::string &hexIn, std::vector<uint8_t> *out) {
+    std::string h = hexIn;
+    if (h.size() >= 2 && h[0] == '0' && (h[1] == 'x' || h[1] == 'X')) {
+        h = h.substr(2);
+    }
+    if (h.empty() || (h.size() % 2) != 0) {
+        return false;
+    }
+    out->clear();
+    out->reserve(h.size() / 2);
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < h.size(); i += 2) {
+        int hi = nib(h[i]);
+        int lo = nib(h[i + 1]);
+        if (hi < 0 || lo < 0) {
+            out->clear();
+            return false;
+        }
+        out->push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return true;
+}
+
+M3u8ByteRange parseByteRangeSpec(const std::string &spec, uint64_t prevEnd) {
+    M3u8ByteRange r;
+    size_t at = spec.find('@');
+    try {
+        if (at != std::string::npos) {
+            r.length = std::stoull(spec.substr(0, at));
+            r.offset = std::stoull(spec.substr(at + 1));
+        } else {
+            r.length = std::stoull(spec);
+            r.offset = prevEnd;
+        }
+        r.valid = (r.length > 0);
+    } catch (...) {
+        r.valid = false;
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// unixnu-corefp-helper framed Unix-domain socket IPC client
+// ---------------------------------------------------------------------------
+
+#pragma pack(push, 1)
+struct CoreFpHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t opcode;
+    uint32_t status;
+    uint32_t session_id;
+    uint32_t payload_len;
+    uint32_t reserved;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(CoreFpHeader) == 24, "CoreFpHeader must be 24 bytes");
+
+bool writeAllFd(int fd, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, buf + sent, len - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool readAllFd(int fd, uint8_t *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, buf + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+struct CoreFpResp {
+    bool transportOk = false;
+    uint32_t status = 0;
+    uint32_t sessionId = 0;
+    std::vector<uint8_t> body;
+};
+
+CoreFpResp coreFpCall(const std::string &socketPath, uint16_t opcode, uint32_t sessionId,
+                      const uint8_t *payload, uint32_t payloadLen, double timeoutSec = 10.0) {
+    CoreFpResp res;
+    if (socketPath.empty() || socketPath.size() >= sizeof(sockaddr_un::sun_path)) {
+        return res;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return res;
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    struct timeval tv {};
+    tv.tv_sec = static_cast<time_t>(timeoutSec);
+    tv.tv_usec = static_cast<suseconds_t>((timeoutSec - static_cast<double>(tv.tv_sec)) * 1e6);
+    if (tv.tv_sec == 0 && tv.tv_usec < 50000) {
+        tv.tv_usec = 50000;
+    }
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, socketPath.c_str(), socketPath.size() + 1);
+    int rc = -1;
+    do {
+        rc = connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr));
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        close(fd);
+        return res;
+    }
+
+    CoreFpHeader reqHdr {};
+    reqHdr.magic = kCoreFpMagic;
+    reqHdr.version = kCoreFpVersion;
+    reqHdr.opcode = opcode;
+    reqHdr.status = 0;
+    reqHdr.session_id = sessionId;
+    reqHdr.payload_len = payloadLen;
+    reqHdr.reserved = 0;
+
+    bool ok = writeAllFd(fd, reinterpret_cast<const uint8_t *>(&reqHdr), sizeof(reqHdr));
+    if (ok && payloadLen > 0 && payload != nullptr) {
+        ok = writeAllFd(fd, payload, payloadLen);
+    }
+    CoreFpHeader respHdr {};
+    if (ok) {
+        ok = readAllFd(fd, reinterpret_cast<uint8_t *>(&respHdr), sizeof(respHdr));
+    }
+    if (ok && respHdr.magic == kCoreFpMagic && respHdr.version == kCoreFpVersion &&
+        respHdr.payload_len <= 4u * 1024u * 1024u) {
+        res.body.resize(respHdr.payload_len);
+        if (respHdr.payload_len > 0) {
+            ok = readAllFd(fd, res.body.data(), respHdr.payload_len);
+        }
+        if (ok) {
+            res.transportOk = true;
+            res.status = respHdr.status;
+            res.sessionId = respHdr.session_id;
+        }
+    }
+    close(fd);
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// ISO-BMFF helpers & Audio Format Description builder
+// ---------------------------------------------------------------------------
+
+bool isContainerBox(uint32_t btype) noexcept {
+    switch (btype) {
+        case kBoxMoov:
+        case kBoxTrak:
+        case kBoxMdia:
+        case kBoxMinf:
+        case kBoxStbl:
+        case kBoxMvex:
+        case kBoxSinf:
+        case kBoxSchi:
+        case kBoxMoof:
+        case kBoxTraf:
+            return true;
+        default:
+            return false;
+    }
+}
+
+size_t audioSampleEntryHeaderLen(const uint8_t *data, size_t ds, size_t pe) noexcept {
+    if (ds + 10 > pe) {
+        return 28;
+    }
+    uint16_t ver = readBE16(data + ds + 8);
+    if (ver == 1) return 44;
+    if (ver == 2) return 64;
+    return 28;
+}
+
+template <typename Fn>
+void forEachBox(const uint8_t *data, size_t start, size_t end, Fn &&fn) {
+    size_t pos = start;
+    while (pos + 8 <= end) {
+        uint64_t size = readBE32(data + pos);
+        uint32_t btype = readBE32(data + pos + 4);
+        size_t hdr = 8;
+        if (size == 1) {
+            if (pos + 16 > end) break;
+            size = readBE64(data + pos + 8);
+            hdr = 16;
+        } else if (size == 0) {
+            size = end - pos;
+        }
+        if (size < hdr || pos + size > end) {
+            break;
+        }
+        fn(btype, pos, pos + hdr, static_cast<size_t>(pos + size));
+        pos += static_cast<size_t>(size);
+    }
+}
+
+// Parse MPEG-4 AudioSpecificConfig (tag 0x05 inside ES_Descriptor) for AAC sample rate / channels / object type.
+bool parseAacAudioSpecificConfig(const std::vector<uint8_t> &esdsCookie, uint32_t *outAot,
+                                 uint32_t *outSampleRate, uint32_t *outChannels) {
+    auto readDescrLen = [&](size_t &pos, size_t end, size_t *outLen) -> bool {
+        uint32_t len = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (pos >= end) return false;
+            uint8_t b = esdsCookie[pos++];
+            len = (len << 7) | (b & 0x7Fu);
+            if ((b & 0x80u) == 0) {
+                *outLen = len;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    size_t pos = 0;
+    const size_t end = esdsCookie.size();
+    // Walk 0x03 (ES_Descriptor) -> 0x04 (DecoderConfigDescriptor) -> 0x05 (DecoderSpecificInfo)
+    if (pos >= end || esdsCookie[pos] != 0x03u) {
+        return false;
+    }
+    ++pos;
+    size_t esLen = 0;
+    if (!readDescrLen(pos, end, &esLen)) return false;
+    size_t esEnd = std::min(end, pos + esLen);
+    if (pos + 3 > esEnd) return false;
+    uint8_t esFlags = esdsCookie[pos + 2];
+    pos += 3;
+    if (esFlags & 0x80u) pos += 2; // streamDependenceFlag
+    if (esFlags & 0x40u) {         // URL_Flag
+        if (pos >= esEnd) return false;
+        pos += 1u + esdsCookie[pos];
+    }
+    if (esFlags & 0x20u) pos += 2; // OCRstreamFlag
+
+    while (pos < esEnd) {
+        uint8_t tag = esdsCookie[pos++];
+        size_t dlen = 0;
+        if (!readDescrLen(pos, esEnd, &dlen)) return false;
+        size_t dEnd = std::min(esEnd, pos + dlen);
+        if (tag == 0x04u) {
+            if (pos + 13 > dEnd) return false;
+            pos += 13; // objectTypeIndication(1) + streamType(1) + bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4)
+            while (pos < dEnd) {
+                uint8_t subTag = esdsCookie[pos++];
+                size_t subLen = 0;
+                if (!readDescrLen(pos, dEnd, &subLen)) return false;
+                size_t subEnd = std::min(dEnd, pos + subLen);
+                if (subTag == 0x05u && subEnd - pos >= 2) {
+                    const uint8_t b0 = esdsCookie[pos];
+                    const uint8_t b1 = esdsCookie[pos + 1];
+                    uint32_t aot = (b0 >> 3) & 0x1Fu;
+                    uint32_t srIdx = static_cast<uint32_t>(((b0 & 0x07u) << 1) | ((b1 >> 7) & 0x01u));
+                    uint32_t ch = (b1 >> 3) & 0x0Fu;
+                    static constexpr uint32_t kSrTable[13] = {
+                        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+                    uint32_t sr = (srIdx < 13) ? kSrTable[srIdx] : 44100;
+                    if (ch == 7) ch = 8;
+                    if (outAot) *outAot = aot;
+                    if (outSampleRate) *outSampleRate = sr;
+                    if (outChannels) *outChannels = (ch > 0) ? ch : 2;
+                    return true;
+                }
+                pos = subEnd;
+            }
+            return false;
+        }
+        pos = dEnd;
+    }
+    return false;
+}
+
+CMAudioFormatDescriptionRef createAudioFormatDescription(const Fmp4InitInfo &initInfo, AudioStreamBasicDescription *outAsbd) {
+    AudioStreamBasicDescription asbd {};
+    const uint8_t *cookiePtr = nullptr;
+    size_t cookieLen = 0;
+
+    if (initInfo.origFormat == kBoxMp4a) {
+        uint32_t aot = 2;
+        uint32_t sr = initInfo.audioSampleRate ? initInfo.audioSampleRate : initInfo.mdhdTimescale;
+        uint32_t ch = initInfo.audioChannels ? initInfo.audioChannels : 2;
+        if (!initInfo.esdsCookie.empty()) {
+            parseAacAudioSpecificConfig(initInfo.esdsCookie, &aot, &sr, &ch);
+            cookiePtr = initInfo.esdsCookie.data();
+            cookieLen = initInfo.esdsCookie.size();
+        }
+        asbd.mSampleRate = static_cast<Float64>(sr ? sr : 44100);
+        if (aot == 5) {
+            asbd.mFormatID = kAudioFormatMPEG4AAC_HE;
+            asbd.mFramesPerPacket = 2048;
+        } else if (aot == 29) {
+            asbd.mFormatID = kAudioFormatMPEG4AAC_HE_V2;
+            asbd.mFramesPerPacket = 2048;
+        } else {
+            asbd.mFormatID = kAudioFormatMPEG4AAC;
+            asbd.mFramesPerPacket = 1024;
+        }
+        asbd.mChannelsPerFrame = ch ? ch : 2;
+    } else if (initInfo.origFormat == kBoxAlac) {
+        if (initInfo.alacCookie.size() < 24) {
+            return nullptr;
+        }
+        uint32_t frameLen = readBE32(initInfo.alacCookie.data() + 0);
+        uint8_t bitDepth = initInfo.alacCookie[5];
+        uint8_t numCh = initInfo.alacCookie[9];
+        uint32_t sr = readBE32(initInfo.alacCookie.data() + 20);
+        asbd.mSampleRate = static_cast<Float64>(sr ? sr : 44100);
+        asbd.mFormatID = kAudioFormatAppleLossless;
+        if (bitDepth == 16) asbd.mFormatFlags = kAppleLosslessFormatFlag_16BitSourceData;
+        else if (bitDepth == 20) asbd.mFormatFlags = kAppleLosslessFormatFlag_20BitSourceData;
+        else if (bitDepth == 24) asbd.mFormatFlags = kAppleLosslessFormatFlag_24BitSourceData;
+        else if (bitDepth == 32) asbd.mFormatFlags = kAppleLosslessFormatFlag_32BitSourceData;
+        else asbd.mFormatFlags = kAppleLosslessFormatFlag_16BitSourceData;
+        asbd.mFramesPerPacket = frameLen ? frameLen : 4096;
+        asbd.mChannelsPerFrame = numCh ? numCh : 2;
+        cookiePtr = initInfo.alacCookie.data();
+        cookieLen = 24;
+    } else {
+        return nullptr;
+    }
+
+    if (outAsbd) {
+        *outAsbd = asbd;
+    }
+    CMAudioFormatDescriptionRef fmt = nullptr;
+    OSStatus st = CMAudioFormatDescriptionCreate(
+        kCFAllocatorDefault,
+        &asbd,
+        0,
+        nullptr,
+        cookieLen,
+        cookiePtr,
+        nullptr,
+        &fmt);
+    if (st != noErr || !fmt) {
+        return nullptr;
+    }
+    return fmt;
+}
+
+std::string defaultLogPath() {
+    const char *home = getenv("HOME");
+    if (!home || home[0] == '\0') {
+        if (struct passwd *pw = getpwuid(getuid())) {
+            home = pw->pw_dir;
+        }
+    }
+    if (!home || home[0] == '\0') {
+        return "/tmp/unixnu-music-fairplay.log";
+    }
+    std::string dir = std::string(home) + "/Library/Logs/UniXNU";
+    mkdir((std::string(home) + "/Library").c_str(), 0700);
+    mkdir((std::string(home) + "/Library/Logs").c_str(), 0700);
+    mkdir(dir.c_str(), 0700);
+    return dir + "/music-fairplay.log";
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Exported pure parsers & probe helper
+// ---------------------------------------------------------------------------
+
+M3u8Playlist parseM3u8Playlist(const std::string &text, const std::string &baseUrl) {
+    M3u8Playlist pl;
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t nl = text.find('\n', start);
+        std::string line = (nl == std::string::npos) ? text.substr(start) : text.substr(start, nl - start);
+        line = trimAscii(line);
+        if (!line.empty()) {
+            lines.push_back(std::move(line));
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+
+    M3u8KeyInfo currentKey;
+    M3u8InitMap currentInit;
+    M3u8ByteRange pendingRange;
+    uint64_t lastRangeEnd = 0;
+    double pendingDur = 0.0;
+    double curStart = 0.0;
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string &line = lines[i];
+        if (line.rfind("#EXT-X-MEDIA:", 0) == 0) {
+            auto attrs = parseM3u8AttrList(line.substr(13));
+            if (attrs["TYPE"] == "AUDIO" && !attrs["URI"].empty()) {
+                M3u8Variant v;
+                v.url = resolveRelativeUrl(attrs["URI"], baseUrl);
+                v.codecs = attrs["CODECS"];
+                v.channels = attrs["CHANNELS"];
+                v.name = attrs["NAME"];
+                v.groupId = attrs["GROUP-ID"];
+                v.isDefault = (attrs["DEFAULT"] == "YES");
+                v.isAudioMedia = true;
+                // Apple Music encodes codec/bitrate hints in GROUP-ID (e.g. audio-stereo-256, audio-alac-stereo-44100-16)
+                if (v.codecs.empty()) {
+                    std::string gid = toLowerAscii(v.groupId);
+                    if (gid.find("alac") != std::string::npos) v.codecs = "alac";
+                    else if (gid.find("ec-3") != std::string::npos || gid.find("atmos") != std::string::npos) v.codecs = "ec-3";
+                    else if (gid.find("ac-3") != std::string::npos) v.codecs = "ac-3";
+                    else if (gid.find("aac") != std::string::npos || gid.find("stereo") != std::string::npos) v.codecs = "mp4a.40.2";
+                }
+                pl.variants.push_back(std::move(v));
+            }
+        } else if (line.rfind("#EXT-X-STREAM-INF:", 0) == 0) {
+            auto attrs = parseM3u8AttrList(line.substr(18));
+            if (i + 1 < lines.size() && lines[i + 1][0] != '#') {
+                M3u8Variant v;
+                v.url = resolveRelativeUrl(lines[i + 1], baseUrl);
+                v.codecs = attrs["CODECS"];
+                v.channels = attrs["CHANNELS"];
+                v.groupId = attrs["AUDIO"];
+                if (!attrs["BANDWIDTH"].empty()) {
+                    try { v.bandwidth = std::stoull(attrs["BANDWIDTH"]); } catch (...) {}
+                } else if (!attrs["AVERAGE-BANDWIDTH"].empty()) {
+                    try { v.bandwidth = std::stoull(attrs["AVERAGE-BANDWIDTH"]); } catch (...) {}
+                }
+                pl.variants.push_back(std::move(v));
+                ++i;
+            }
+        } else if (line.rfind("#EXT-X-KEY:", 0) == 0) {
+            auto attrs = parseM3u8AttrList(line.substr(11));
+            std::string method = attrs["METHOD"];
+            if (method == "NONE") {
+                currentKey = M3u8KeyInfo{};
+            } else {
+                std::string kf = toLowerAscii(attrs["KEYFORMAT"]);
+                std::string uri = attrs["URI"];
+                bool isFairPlay = (kf.find("streamingkeydelivery") != std::string::npos) ||
+                                  (uri.rfind("skd://", 0) == 0);
+                // Prefer FairPlay key when multiple EXT-X-KEY lines (e.g. Widevine + FairPlay) coexist.
+                if (isFairPlay || currentKey.uri.empty()) {
+                    M3u8KeyInfo k;
+                    k.method = method;
+                    k.uri = uri;
+                    k.keyFormat = attrs["KEYFORMAT"];
+                    k.keyFormatVersions = attrs["KEYFORMATVERSIONS"];
+                    if (!attrs["IV"].empty()) {
+                        parseHexBytes(attrs["IV"], &k.iv);
+                    }
+                    currentKey = std::move(k);
+                }
+            }
+        } else if (line.rfind("#EXT-X-MAP:", 0) == 0) {
+            auto attrs = parseM3u8AttrList(line.substr(11));
+            if (!attrs["URI"].empty()) {
+                currentInit.valid = true;
+                currentInit.url = resolveRelativeUrl(attrs["URI"], baseUrl);
+                if (!attrs["BYTERANGE"].empty()) {
+                    currentInit.range = parseByteRangeSpec(attrs["BYTERANGE"], 0);
+                } else {
+                    currentInit.range = M3u8ByteRange{};
+                }
+            }
+        } else if (line.rfind("#EXT-X-BYTERANGE:", 0) == 0) {
+            pendingRange = parseByteRangeSpec(line.substr(17), lastRangeEnd);
+            if (pendingRange.valid) {
+                lastRangeEnd = pendingRange.offset + pendingRange.length;
+            }
+        } else if (line.rfind("#EXTINF:", 0) == 0) {
+            std::string rest = line.substr(8);
+            size_t comma = rest.find(',');
+            if (comma != std::string::npos) rest = rest.substr(0, comma);
+            try { pendingDur = std::stod(rest); } catch (...) { pendingDur = 0.0; }
+        } else if (line[0] != '#') {
+            M3u8Segment seg;
+            seg.url = resolveRelativeUrl(line, baseUrl);
+            seg.range = pendingRange;
+            seg.durationSec = (pendingDur > 0.0) ? pendingDur : 4.0;
+            seg.startSec = curStart;
+            seg.initMap = currentInit;
+            seg.key = currentKey;
+            curStart += seg.durationSec;
+            pl.segments.push_back(std::move(seg));
+            pendingRange = M3u8ByteRange{};
+            pendingDur = 0.0;
+        }
+    }
+
+    pl.isMaster = !pl.variants.empty() && pl.segments.empty();
+    pl.totalDurationSec = curStart;
+    return pl;
+}
+
+int selectBestM3u8Variant(const std::vector<M3u8Variant> &variants, const std::string &qualityPref) {
+    if (variants.empty()) {
+        return -1;
+    }
+    const std::string pref = toLowerAscii(qualityPref);
+    const bool wantLossless = (pref == "lossless" || pref == "alac");
+
+    int bestIdx = -1;
+    int64_t bestScore = INT64_MIN;
+    for (size_t i = 0; i < variants.size(); ++i) {
+        const auto &v = variants[i];
+        std::string c = toLowerAscii(v.codecs + " " + v.groupId);
+        // Reject unsupported multichannel Atmos / AC-3 variants when stereo AAC/ALAC exists.
+        bool isAtmos = (c.find("ec-3") != std::string::npos || c.find("ac-3") != std::string::npos ||
+                        c.find("atmos") != std::string::npos || v.channels.find("JOC") != std::string::npos ||
+                        v.channels == "6" || v.channels == "16");
+        bool isAlac = (c.find("alac") != std::string::npos);
+        bool isAac = (c.find("mp4a") != std::string::npos || (!isAlac && !isAtmos));
+
+        int64_t score = 0;
+        if (isAtmos) {
+            score -= 100000000LL;
+        } else if (wantLossless) {
+            if (isAlac) score += 50000000LL;
+            else if (isAac) score += 10000000LL;
+        } else {
+            // Default ("auto" / "aac"): prefer proven stereo AAC-LC, fall back to ALAC if only ALAC exists.
+            if (isAac) score += 50000000LL;
+            else if (isAlac) score += 10000000LL;
+        }
+        // Within same codec tier, prefer higher bandwidth (capped to keep score monotonic)
+        score += static_cast<int64_t>(std::min<uint64_t>(v.bandwidth, 9000000ULL));
+        if (v.isDefault) score += 1000;
+        if (score > bestScore) {
+            bestScore = score;
+            bestIdx = static_cast<int>(i);
+        }
+    }
+    return bestIdx;
+}
+
+bool parseFmp4InitSegment(const uint8_t *data, size_t len, Fmp4InitInfo *out) {
+    if (!data || len < 8 || !out) {
+        return false;
+    }
+    *out = Fmp4InitInfo{};
+
+    std::function<void(size_t, size_t)> walk;
+    std::function<void(size_t, size_t)> walkStsd;
+
+    walkStsd = [&](size_t s, size_t e) {
+        forEachBox(data, s, e, [&](uint32_t btype, size_t /*p*/, size_t ds, size_t pe) {
+            if (btype == kBoxEnca || btype == kBoxMp4a || btype == kBoxAlac || btype == kBoxEc3 || btype == kBoxAc3) {
+                if (btype != kBoxEnca && out->origFormat == 0) {
+                    out->origFormat = btype;
+                }
+                if (ds + 28 <= pe) {
+                    uint16_t ch = readBE16(data + ds + 16);
+                    uint32_t sr1616 = readBE32(data + ds + 24);
+                    if (ch > 0) out->audioChannels = ch;
+                    if ((sr1616 >> 16) > 0) out->audioSampleRate = sr1616 >> 16;
+                }
+                size_t hlen = audioSampleEntryHeaderLen(data, ds, pe);
+                if (ds + hlen <= pe) {
+                    // Inner child boxes inside AudioSampleEntry (esds, alac, sinf, ...)
+                    forEachBox(data, ds + hlen, pe, [&](uint32_t cbtype, size_t /*cp*/, size_t cds, size_t cpe) {
+                        if (cbtype == kBoxEsds && cds + 4 < cpe) {
+                            out->esdsCookie.assign(data + cds + 4, data + cpe);
+                        } else if (cbtype == kBoxAlac && cds + 28 <= cpe) {
+                            // FullBox (4B version+flags) + 24B ALACSpecificConfig
+                            out->alacCookie.assign(data + cds + 4, data + cds + 28);
+                        } else if (isContainerBox(cbtype)) {
+                            walk(cds, cpe);
+                        }
+                    });
+                }
+            }
+        });
+    };
+
+    walk = [&](size_t s, size_t e) {
+        forEachBox(data, s, e, [&](uint32_t btype, size_t /*p*/, size_t ds, size_t pe) {
+            if (isContainerBox(btype)) {
+                walk(ds, pe);
+            } else if (btype == kBoxMdhd) {
+                if (ds + 16 <= pe) {
+                    uint8_t ver = data[ds];
+                    if (ver == 0 && ds + 16 <= pe) {
+                        uint32_t ts = readBE32(data + ds + 12);
+                        if (ts > 0) out->mdhdTimescale = ts;
+                    } else if (ver == 1 && ds + 24 <= pe) {
+                        uint32_t ts = readBE32(data + ds + 20);
+                        if (ts > 0) out->mdhdTimescale = ts;
+                    }
+                }
+            } else if (btype == kBoxTrex) {
+                if (ds + 24 <= pe) {
+                    out->trexDefaultDuration = readBE32(data + ds + 12);
+                    out->trexDefaultSize = readBE32(data + ds + 16);
+                }
+            } else if (btype == kBoxStsd) {
+                if (ds + 8 <= pe) {
+                    walkStsd(ds + 8, pe);
+                }
+            } else if (btype == kBoxFrma) {
+                if (ds + 4 <= pe) {
+                    out->origFormat = readBE32(data + ds);
+                }
+            } else if (btype == kBoxSchm) {
+                if (ds + 8 <= pe) {
+                    out->schemeType = readBE32(data + ds + 4);
+                }
+            } else if (btype == kBoxTenc) {
+                if (ds + 24 <= pe) {
+                    uint8_t ver = data[ds];
+                    uint8_t cryptSkip = data[ds + 5];
+                    if (ver >= 1) {
+                        out->defaultCryptBlocks = (cryptSkip >> 4) & 0x0Fu;
+                        out->defaultSkipBlocks = cryptSkip & 0x0Fu;
+                    }
+                    uint8_t ivSz = data[ds + 7];
+                    out->defaultIvSize = ivSz;
+                    if (ivSz == 0 && ds + 25 <= pe) {
+                        uint8_t civLen = data[ds + 24];
+                        if (ds + 25u + civLen <= pe) {
+                            out->defaultConstantIv.assign(data + ds + 25, data + ds + 25 + civLen);
+                        }
+                    }
+                }
+            }
+        });
+    };
+
+    walk(0, len);
+    return out->origFormat != 0;
+}
+
+bool parseFmp4MediaSegment(const uint8_t *data, size_t len, const Fmp4InitInfo &initInfo, Fmp4SegmentInfo *out) {
+    if (!data || len < 8 || !out) {
+        return false;
+    }
+    *out = Fmp4SegmentInfo{};
+
+    struct MoofParsed {
+        size_t moofStart = 0;
+        bool hasTfdt = false;
+        uint64_t tfdt = 0;
+        bool hasDataOffset = false;
+        int32_t dataOffset = 0;
+        std::vector<uint32_t> sizes;
+        std::vector<uint32_t> durations;
+        std::vector<int32_t> ctsOffsets;
+    };
+
+    bool havePendingMoof = false;
+    MoofParsed curMoof;
+    int64_t runningPts = 0;
+
+    forEachBox(data, 0, len, [&](uint32_t btype, size_t p, size_t ds, size_t pe) {
+        if (btype == kBoxMoof) {
+            curMoof = MoofParsed{};
+            curMoof.moofStart = p;
+            uint32_t defDur = initInfo.trexDefaultDuration;
+            uint32_t defSize = initInfo.trexDefaultSize;
+
+            std::function<void(size_t, size_t)> walkMoof = [&](size_t s, size_t e) {
+                forEachBox(data, s, e, [&](uint32_t mb, size_t /*mp*/, size_t mds, size_t mpe) {
+                    if (isContainerBox(mb)) {
+                        walkMoof(mds, mpe);
+                    } else if (mb == kBoxTfhd && mds + 8 <= mpe) {
+                        uint32_t flags = readBE32(data + mds) & 0xFFFFFFu;
+                        size_t off = mds + 8;
+                        if (flags & 0x000001u) off += 8; // base_data_offset
+                        if (flags & 0x000002u) off += 4; // sample_description_index
+                        if ((flags & 0x000008u) && off + 4 <= mpe) {
+                            defDur = readBE32(data + off);
+                            off += 4;
+                        }
+                        if ((flags & 0x000010u) && off + 4 <= mpe) {
+                            defSize = readBE32(data + off);
+                            off += 4;
+                        }
+                    } else if (mb == kBoxTfdt && mds + 8 <= mpe) {
+                        uint8_t ver = data[mds];
+                        if (ver == 0 && mds + 8 <= mpe) {
+                            curMoof.tfdt = readBE32(data + mds + 4);
+                            curMoof.hasTfdt = true;
+                        } else if (ver == 1 && mds + 12 <= mpe) {
+                            curMoof.tfdt = readBE64(data + mds + 4);
+                            curMoof.hasTfdt = true;
+                        }
+                    } else if (mb == kBoxTrun && mds + 8 <= mpe) {
+                        uint32_t flags = readBE32(data + mds) & 0xFFFFFFu;
+                        uint32_t count = readBE32(data + mds + 4);
+                        size_t off = mds + 8;
+                        if ((flags & 0x000001u) && off + 4 <= mpe) {
+                            curMoof.dataOffset = static_cast<int32_t>(readBE32(data + off));
+                            curMoof.hasDataOffset = true;
+                            off += 4;
+                        }
+                        if (flags & 0x000004u) off += 4; // first_sample_flags
+                        for (uint32_t i = 0; i < count; ++i) {
+                            uint32_t dur = defDur;
+                            uint32_t sz = defSize;
+                            int32_t cts = 0;
+                            if (flags & 0x000100u) {
+                                if (off + 4 > mpe) break;
+                                dur = readBE32(data + off);
+                                off += 4;
+                            }
+                            if (flags & 0x000200u) {
+                                if (off + 4 > mpe) break;
+                                sz = readBE32(data + off);
+                                off += 4;
+                            }
+                            if (flags & 0x000400u) {
+                                if (off + 4 > mpe) break;
+                                off += 4; // sample_flags
+                            }
+                            if (flags & 0x000800u) {
+                                if (off + 4 > mpe) break;
+                                cts = static_cast<int32_t>(readBE32(data + off));
+                                off += 4;
+                            }
+                            curMoof.sizes.push_back(sz);
+                            curMoof.durations.push_back(dur ? dur : (initInfo.origFormat == kBoxAlac ? 4096u : 1024u));
+                            curMoof.ctsOffsets.push_back(cts);
+                        }
+                    }
+                });
+            };
+            walkMoof(ds, pe);
+            havePendingMoof = !curMoof.sizes.empty();
+        } else if (btype == kBoxMdat && havePendingMoof) {
+            size_t baseOff = ds;
+            if (curMoof.hasDataOffset) {
+                int64_t computed = static_cast<int64_t>(curMoof.moofStart) + static_cast<int64_t>(curMoof.dataOffset);
+                if (computed >= static_cast<int64_t>(ds) && computed <= static_cast<int64_t>(pe)) {
+                    baseOff = static_cast<size_t>(computed);
+                }
+            }
+            if (curMoof.hasTfdt) {
+                if (!out->hasTfdt) {
+                    out->hasTfdt = true;
+                    out->firstTfdtTicks = curMoof.tfdt;
+                }
+                runningPts = static_cast<int64_t>(curMoof.tfdt);
+            }
+            size_t curOff = baseOff;
+            for (size_t i = 0; i < curMoof.sizes.size(); ++i) {
+                uint32_t sz = curMoof.sizes[i];
+                uint32_t dur = curMoof.durations[i];
+                if (sz == 0 || curOff + sz > pe) {
+                    break;
+                }
+                Fmp4Sample samp;
+                samp.offset = curOff;
+                samp.size = sz;
+                samp.durationTicks = dur;
+                samp.ptsTicks = runningPts + static_cast<int64_t>(curMoof.ctsOffsets[i]);
+                out->samples.push_back(samp);
+                curOff += sz;
+                runningPts += static_cast<int64_t>(dur);
+            }
+            havePendingMoof = false;
+        }
+    });
+
+    return !out->samples.empty();
+}
+
+bool probeCoreFpFairPlayAvailable(const std::string &socketPath, double timeoutSec) {
+    CoreFpResp r = coreFpCall(socketPath, kOpStatus, 0, nullptr, 0, timeoutSec);
+    if (!r.transportOk || r.status != kStatusOk || r.body.empty()) {
+        return false;
+    }
+    std::string json(reinterpret_cast<const char *>(r.body.data()), r.body.size());
+    return (json.find("\"kd_fps_decrypt\":true") != std::string::npos ||
+            json.find("\"kd_fps_decrypt\": true") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// MusicFairPlayController::Impl
+// ---------------------------------------------------------------------------
+
+enum class FpCmdOp {
+    Warmup,
+    LoadPlay,
+    Play,
+    Pause,
+    Seek,
+    Volume,
+    Stop,
+};
+
+struct FpCmd {
+    FpCmdOp op = FpCmdOp::Warmup;
+    uint64_t gen = 0;
+    FairPlayTrackRequest trackReq;
+    double seekTime = 0.0;
+    double volume = 1.0;
+};
+
+struct MusicFairPlayController::Impl {
+    MusicFairPlayController *owner = nullptr;
+    FairPlayConfig config;
+    std::string logFilePath;
+
+    mutable std::mutex stateMu;
+    EmeStateSnapshot snapshot;
+    std::string lastCodec;
+
+    mutable std::mutex cmdMu;
+    std::condition_variable cmdCv;
+    std::deque<FpCmd> cmdQueue;
+
+    mutable std::mutex logMu;
+
+    std::atomic<bool> stopEvent{false};
+    std::atomic<uint64_t> generation{0};
+
+    // Active NSURLSession for cancellable HTTP transfers
+    NSURLSession *httpSession = nil;
+    std::mutex activeTaskMu;
+    NSURLSessionDataTask *activeTask = nil;
+
+    // Native CoreAudio sample-buffer output (owned on worker / audioQueue)
+    dispatch_queue_t audioQueue = nil;
+    AVSampleBufferAudioRenderer *renderer = nil;
+    AVSampleBufferRenderSynchronizer *synchronizer = nil;
+    id flushObserver = nil;
+    std::atomic<bool> needsRequeueAfterFlush{false};
+
+    // Cached FairPlay cert & MovieId session in unixnu-corefp-helper
+    std::string cachedBagCertUrl;
+    std::string cachedBagKsmUrl;
+    std::string cachedCertUrl;
+    std::vector<uint8_t> cachedCertBytes;
+    uint32_t cachedMovieSid = 0;
+
+    // Active track streaming state (worker-thread owned)
+    bool trackLoaded = false;
+    std::string activeAdamId;
+    FairPlayTrackRequest activeTrackReq;
+    M3u8Playlist mediaPlaylist;
+    std::string activeInitUrl;
+    M3u8ByteRange activeInitRange;
+    Fmp4InitInfo initInfo;
+    AudioStreamBasicDescription activeAsbd {};
+    CMAudioFormatDescriptionRef activeFormatDesc = nullptr;
+    std::string activeKeyUri;
+    uint32_t activeExchangeSid = 0;
+    uint32_t activeDecryptSid = 0;
+    size_t nextSegmentIdx = 0;
+    bool hasOriginTicks = false;
+    int64_t originTicks = 0;
+    double lastEnqueuedEndSec = 0.0;
+    double seekFloorSec = 0.0;
+    bool allSegmentsEnqueued = false;
+    bool desiredPlay = false;
+    double desiredVolume = 1.0;
+    double virtualClockPos = 0.0;
+    double virtualClockMono = 0.0;
+    bool virtualClockRunning = false;
+
+    std::thread worker;
+
+    Impl(MusicFairPlayController *o, FairPlayConfig cfg)
+        : owner(o), config(std::move(cfg)) {
+        logFilePath = config.logPath.empty() ? defaultLogPath() : config.logPath;
+        snapshot.ok = true;
+        snapshot.chromeReady = false;
+        snapshot.authorized = false;
+        snapshot.playbackState = "none";
+        snapshot.volume = 1.0;
+
+        NSURLSessionConfiguration *sc = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        sc.timeoutIntervalForRequest = config.httpTimeoutSec;
+        sc.timeoutIntervalForResource = std::max(30.0, config.httpTimeoutSec * 2.0);
+        sc.URLCache = nil;
+        sc.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        httpSession = [NSURLSession sessionWithConfiguration:sc];
+
+        audioQueue = dispatch_queue_create("org.unixnu.music-bridge.fairplay-audio", DISPATCH_QUEUE_SERIAL);
+        if (!config.disableAudioOutputForTesting) {
+            setupAudioPipeline();
+        }
+        worker = std::thread(&Impl::runLoop, this);
+    }
+
+    ~Impl() {
+        shutdown();
+    }
+
+    void logLine(const std::string &msg) {
+        os_log(fpLog(), "%{public}s", msg.c_str());
+        std::lock_guard<std::mutex> lk(logMu);
+        if (logFilePath.empty()) return;
+        struct stat st {};
+        if (stat(logFilePath.c_str(), &st) == 0 && static_cast<size_t>(st.st_size) > kLogMaxBytes) {
+            unlink((logFilePath + ".old").c_str());
+            rename(logFilePath.c_str(), (logFilePath + ".old").c_str());
+        }
+        FILE *f = fopen(logFilePath.c_str(), "a");
+        if (!f) return;
+        struct timespec ts {};
+        clock_gettime(CLOCK_REALTIME, &ts);
+        struct tm tm {};
+        localtime_r(&ts.tv_sec, &tm);
+        fprintf(f, "[%02d:%02d:%02d.%03d] %s\n",
+                tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(ts.tv_nsec / 1000000L), msg.c_str());
+        fclose(f);
+    }
+
+    void setupAudioPipeline() {
+        dispatch_sync(audioQueue, ^{
+            @autoreleasepool {
+                if (flushObserver) {
+                    [[NSNotificationCenter defaultCenter] removeObserver:flushObserver];
+                    flushObserver = nil;
+                }
+                if (renderer && synchronizer) {
+                    [synchronizer setRate:0.0f];
+                    [renderer flush];
+                    [synchronizer removeRenderer:renderer atTime:kCMTimeInvalid completionHandler:nil];
+                }
+                renderer = [[AVSampleBufferAudioRenderer alloc] init];
+                synchronizer = [[AVSampleBufferRenderSynchronizer alloc] init];
+                renderer.volume = static_cast<float>(desiredVolume);
+                [synchronizer addRenderer:renderer];
+                Impl *selfPtr = this;
+                flushObserver = [[NSNotificationCenter defaultCenter]
+                    addObserverForName:AVSampleBufferAudioRendererWasFlushedAutomaticallyNotification
+                                object:renderer
+                                 queue:nil
+                            usingBlock:^(NSNotification *note) {
+                                (void)note;
+                                selfPtr->needsRequeueAfterFlush.store(true, std::memory_order_release);
+                                selfPtr->cmdCv.notify_all();
+                            }];
+            }
+        });
+    }
+
+    void teardownAudioPipeline() {
+        if (!audioQueue) return;
+        dispatch_sync(audioQueue, ^{
+            @autoreleasepool {
+                if (flushObserver) {
+                    [[NSNotificationCenter defaultCenter] removeObserver:flushObserver];
+                    flushObserver = nil;
+                }
+                if (synchronizer) {
+                    [synchronizer setRate:0.0f];
+                    if (renderer) {
+                        [renderer flush];
+                        [synchronizer removeRenderer:renderer atTime:kCMTimeInvalid completionHandler:nil];
+                    }
+                }
+                renderer = nil;
+                synchronizer = nil;
+            }
+        });
+    }
+
+    void cancelActiveHttpTask() {
+        std::lock_guard<std::mutex> lk(activeTaskMu);
+        if (activeTask) {
+            [activeTask cancel];
+            activeTask = nil;
+        }
+    }
+
+    void destroyTrackCryptoSessions() {
+        if (activeDecryptSid != 0) {
+            coreFpCall(config.corefpSocketPath, kOpKdDestroyDecrypt, activeDecryptSid, nullptr, 0, 0.25);
+            activeDecryptSid = 0;
+        }
+        if (activeExchangeSid != 0) {
+            coreFpCall(config.corefpSocketPath, kOpKdDestroyExchange, activeExchangeSid, nullptr, 0, 0.25);
+            activeExchangeSid = 0;
+        }
+        activeKeyUri.clear();
+    }
+
+    void destroyAllCryptoSessions() {
+        destroyTrackCryptoSessions();
+        if (cachedMovieSid != 0) {
+            coreFpCall(config.corefpSocketPath, kOpKdDestroyMovieId, cachedMovieSid, nullptr, 0, 0.25);
+            cachedMovieSid = 0;
+        }
+    }
+
+    void releaseActiveFormatDesc() {
+        if (activeFormatDesc) {
+            CFRelease(activeFormatDesc);
+            activeFormatDesc = nullptr;
+        }
+    }
+
+    void submit(FpCmd cmd, bool bumpGen) {
+        if (stopEvent.load(std::memory_order_acquire)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(cmdMu);
+            if (bumpGen) {
+                cmd.gen = generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+            } else {
+                cmd.gen = generation.load(std::memory_order_acquire);
+            }
+            cmdQueue.push_back(std::move(cmd));
+        }
+        if (bumpGen) {
+            cancelActiveHttpTask();
+        }
+        cmdCv.notify_all();
+    }
+
+    bool isCancelled(uint64_t myGen) const noexcept {
+        return stopEvent.load(std::memory_order_acquire) ||
+               generation.load(std::memory_order_acquire) != myGen;
+    }
+
+    double currentPlaybackTime() {
+        if (config.disableAudioOutputForTesting) {
+            double pos = virtualClockPos;
+            if (virtualClockRunning) {
+                pos += std::max(0.0, monotonicNow() - virtualClockMono);
+            }
+            if (mediaPlaylist.totalDurationSec > 0.0) {
+                pos = std::min(pos, mediaPlaylist.totalDurationSec);
+            }
+            return std::max(0.0, pos);
+        }
+        __block double sec = 0.0;
+        dispatch_sync(audioQueue, ^{
+            if (synchronizer) {
+                CMTime t = [synchronizer currentTime];
+                if (CMTIME_IS_NUMERIC(t)) {
+                    double s = CMTimeGetSeconds(t);
+                    if (isfinite(s) && s >= 0.0) {
+                        sec = s;
+                    }
+                }
+            }
+        });
+        return sec;
+    }
+
+    void setPlaybackRateAndTime(bool playing, bool setTime, double timeSec) {
+        if (config.disableAudioOutputForTesting) {
+            double now = monotonicNow();
+            if (setTime) {
+                virtualClockPos = std::max(0.0, timeSec);
+            } else if (virtualClockRunning) {
+                virtualClockPos += std::max(0.0, now - virtualClockMono);
+            }
+            virtualClockMono = now;
+            virtualClockRunning = playing;
+            return;
+        }
+        dispatch_sync(audioQueue, ^{
+            if (!synchronizer) return;
+            if (setTime) {
+                CMTime t = CMTimeMakeWithSeconds(std::max(0.0, timeSec), 1000);
+                [synchronizer setRate:(playing ? 1.0f : 0.0f) time:t];
+            } else {
+                [synchronizer setRate:(playing ? 1.0f : 0.0f)];
+            }
+        });
+    }
+
+    void flushAudioOutput() {
+        if (config.disableAudioOutputForTesting) {
+            return;
+        }
+        dispatch_sync(audioQueue, ^{
+            if (renderer) {
+                [renderer flush];
+            }
+        });
+    }
+
+    void applyAudioVolume(double vol) {
+        desiredVolume = std::max(0.0, std::min(1.0, vol));
+        if (config.disableAudioOutputForTesting) {
+            return;
+        }
+        float fv = static_cast<float>(desiredVolume);
+        dispatch_sync(audioQueue, ^{
+            if (renderer) {
+                renderer.volume = fv;
+            }
+        });
+    }
+
+    bool rendererReadyForMore() {
+        if (config.disableAudioOutputForTesting) {
+            return true;
+        }
+        __block bool ready = true;
+        dispatch_sync(audioQueue, ^{
+            if (renderer) {
+                ready = renderer.isReadyForMoreMediaData;
+            }
+        });
+        return ready;
+    }
+
+    void updateSnapshot(const std::string &playState, const std::string &err = "") {
+        double now = wallNow();
+        double cur = trackLoaded ? currentPlaybackTime() : 0.0;
+        std::lock_guard<std::mutex> lk(stateMu);
+        snapshot.ok = true;
+        snapshot.chromeReady = true;
+        snapshot.authorized = true;
+        snapshot.loginWindowOpen = false;
+        snapshot.adamId = activeAdamId;
+        snapshot.nowPlayingId = trackLoaded ? activeAdamId : "";
+        snapshot.playbackState = playState;
+        snapshot.currentTime = cur;
+        snapshot.timeSampledAt = now;
+        snapshot.duration = mediaPlaylist.totalDurationSec > 0.0 ? mediaPlaylist.totalDurationSec : activeTrackReq.durationSec;
+        snapshot.volume = desiredVolume;
+        snapshot.updatedAt = now;
+        snapshot.error = err;
+        if (!err.empty()) {
+            snapshot.lastError = err;
+            snapshot.lastErrorAt = now;
+        }
+    }
+
+    bool httpGet(const std::string &url, const M3u8ByteRange &range, uint64_t myGen,
+                 std::vector<uint8_t> *outBytes, std::string *outErr) {
+        if (isCancelled(myGen)) {
+            if (outErr) *outErr = "cancelled";
+            return false;
+        }
+        @autoreleasepool {
+            NSString *urlStr = [NSString stringWithUTF8String:url.c_str()];
+            NSURL *nsUrl = urlStr ? [NSURL URLWithString:urlStr] : nil;
+            if (!nsUrl) {
+                if (outErr) *outErr = "invalid_url";
+                return false;
+            }
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsUrl];
+            req.HTTPMethod = @"GET";
+            if (range.valid) {
+                NSString *rng = [NSString stringWithFormat:@"bytes=%llu-%llu",
+                                                           static_cast<unsigned long long>(range.offset),
+                                                           static_cast<unsigned long long>(range.offset + range.length - 1)];
+                [req setValue:rng forHTTPHeaderField:@"Range"];
+            }
+
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSData *respData = nil;
+            __block NSInteger statusCode = 0;
+            __block NSError *respErr = nil;
+
+            NSURLSessionDataTask *task = [httpSession dataTaskWithRequest:req
+                                                        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                                                            respData = d;
+                                                            respErr = e;
+                                                            if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+                                                                statusCode = static_cast<NSHTTPURLResponse *>(r).statusCode;
+                                                            }
+                                                            dispatch_semaphore_signal(sem);
+                                                        }];
+            {
+                std::lock_guard<std::mutex> lk(activeTaskMu);
+                if (isCancelled(myGen)) {
+                    if (outErr) *outErr = "cancelled";
+                    return false;
+                }
+                activeTask = task;
+            }
+            [task resume];
+
+            while (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
+                if (isCancelled(myGen)) {
+                    [task cancel];
+                    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+                    std::lock_guard<std::mutex> lk(activeTaskMu);
+                    if (activeTask == task) activeTask = nil;
+                    if (outErr) *outErr = "cancelled";
+                    return false;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(activeTaskMu);
+                if (activeTask == task) activeTask = nil;
+            }
+
+            if (respErr) {
+                if (outErr) *outErr = std::string("http_err:") + (respErr.localizedDescription.UTF8String ?: "unknown");
+                return false;
+            }
+            if (statusCode < 200 || statusCode >= 300) {
+                if (outErr) *outErr = "http_status_" + std::to_string(statusCode);
+                return false;
+            }
+            if (!respData || respData.length > kMaxHttpBytes) {
+                if (outErr) *outErr = "http_body_invalid";
+                return false;
+            }
+            outBytes->resize(respData.length);
+            if (respData.length > 0) {
+                memcpy(outBytes->data(), respData.bytes, respData.length);
+            }
+            return true;
+        }
+    }
+
+    bool httpPostJson(const std::string &url, const std::string &jsonBody, uint64_t myGen,
+                      std::vector<uint8_t> *outBytes, std::string *outErr) {
+        if (isCancelled(myGen)) {
+            if (outErr) *outErr = "cancelled";
+            return false;
+        }
+        @autoreleasepool {
+            NSString *urlStr = [NSString stringWithUTF8String:url.c_str()];
+            NSURL *nsUrl = urlStr ? [NSURL URLWithString:urlStr] : nil;
+            if (!nsUrl) {
+                if (outErr) *outErr = "invalid_ksm_url";
+                return false;
+            }
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:nsUrl];
+            req.HTTPMethod = @"POST";
+            [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+            [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+            req.HTTPBody = [NSData dataWithBytes:jsonBody.data() length:jsonBody.size()];
+
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSData *respData = nil;
+            __block NSInteger statusCode = 0;
+            __block NSError *respErr = nil;
+
+            NSURLSessionDataTask *task = [httpSession dataTaskWithRequest:req
+                                                        completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                                                            respData = d;
+                                                            respErr = e;
+                                                            if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+                                                                statusCode = static_cast<NSHTTPURLResponse *>(r).statusCode;
+                                                            }
+                                                            dispatch_semaphore_signal(sem);
+                                                        }];
+            {
+                std::lock_guard<std::mutex> lk(activeTaskMu);
+                if (isCancelled(myGen)) {
+                    if (outErr) *outErr = "cancelled";
+                    return false;
+                }
+                activeTask = task;
+            }
+            [task resume];
+
+            while (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
+                if (isCancelled(myGen)) {
+                    [task cancel];
+                    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+                    std::lock_guard<std::mutex> lk(activeTaskMu);
+                    if (activeTask == task) activeTask = nil;
+                    if (outErr) *outErr = "cancelled";
+                    return false;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(activeTaskMu);
+                if (activeTask == task) activeTask = nil;
+            }
+            if (respErr) {
+                if (outErr) *outErr = std::string("ksm_http_err:") + (respErr.localizedDescription.UTF8String ?: "unknown");
+                return false;
+            }
+            if (statusCode < 200 || statusCode >= 300 || !respData) {
+                if (outErr) *outErr = "ksm_http_status_" + std::to_string(statusCode);
+                return false;
+            }
+            outBytes->resize(respData.length);
+            if (respData.length > 0) {
+                memcpy(outBytes->data(), respData.bytes, respData.length);
+            }
+            return true;
+        }
+    }
+
+    std::string resolveFpsCertUrl(const FairPlayTrackRequest &req) {
+        if (!config.testCertUrl.empty()) {
+            return config.testCertUrl;
+        }
+        if (!req.certUrl.empty()) {
+            return req.certUrl;
+        }
+        if (!cachedBagCertUrl.empty()) {
+            return cachedBagCertUrl;
+        }
+        // Try resolving "fps-cert" from iTunesCloud's ICURLBagProvider when running inside Music.app.
+        @autoreleasepool {
+            Class bagProvCls = NSClassFromString(@"ICURLBagProvider");
+            id ctx = req.storeRequestContext;
+            if (bagProvCls && ctx && [bagProvCls respondsToSelector:sel_registerName("sharedBagProvider")]) {
+                using SharedFn = id (*)(Class, SEL);
+                id prov = reinterpret_cast<SharedFn>(objc_msgSend)(bagProvCls, sel_registerName("sharedBagProvider"));
+                SEL getBagSel = sel_registerName("getBagForRequestContext:withCompletionHandler:");
+                if (prov && [prov respondsToSelector:getBagSel]) {
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    __block NSString *bagCertUrl = nil;
+                    __block NSString *bagKsmUrl = nil;
+                    void (^handler)(id, NSError *) = ^(id bag, NSError *err) {
+                        (void)err;
+                        if (bag && [bag respondsToSelector:sel_registerName("urlForBagKey:")]) {
+                            using UrlFn = id (*)(id, SEL, id);
+                            auto grab = [&](NSString *key) -> NSString * {
+                                id u = reinterpret_cast<UrlFn>(objc_msgSend)(bag, sel_registerName("urlForBagKey:"), key);
+                                if ([u isKindOfClass:[NSURL class]]) return static_cast<NSURL *>(u).absoluteString;
+                                if ([u isKindOfClass:[NSString class]]) return static_cast<NSString *>(u);
+                                return nil;
+                            };
+                            bagCertUrl = grab(@"fps-cert");
+                            bagKsmUrl = grab(@"fps-request");
+                        }
+                        dispatch_semaphore_signal(sem);
+                    };
+                    using GetBagFn = void (*)(id, SEL, id, id);
+                    reinterpret_cast<GetBagFn>(objc_msgSend)(prov, getBagSel, ctx, handler);
+                    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+                    if (bagKsmUrl.length > 0) {
+                        cachedBagKsmUrl = bagKsmUrl.UTF8String;
+                    }
+                    if (bagCertUrl.length > 0) {
+                        cachedBagCertUrl = bagCertUrl.UTF8String;
+                        return cachedBagCertUrl;
+                    }
+                }
+            }
+        }
+        return kDefaultAppleFpsCertUrl;
+    }
+
+    bool ensureMovieIdSession(const FairPlayTrackRequest &req, uint64_t myGen, std::string *outErr) {
+        std::string certUrl = resolveFpsCertUrl(req);
+        if (cachedMovieSid != 0 && cachedCertUrl == certUrl && !cachedCertBytes.empty()) {
+            return true;
+        }
+        if (cachedCertUrl != certUrl || cachedCertBytes.empty()) {
+            std::vector<uint8_t> certData;
+            M3u8ByteRange none;
+            if (!httpGet(certUrl, none, myGen, &certData, outErr)) {
+                return false;
+            }
+            if (certData.empty() || (certData.size() >= 5 && memcmp(certData.data(), "<?xml", 5) == 0)) {
+                if (outErr) *outErr = "invalid_fps_cert";
+                return false;
+            }
+            cachedCertUrl = certUrl;
+            cachedCertBytes = std::move(certData);
+        }
+        if (cachedMovieSid != 0) {
+            coreFpCall(config.corefpSocketPath, kOpKdDestroyMovieId, cachedMovieSid, nullptr, 0, 2.0);
+            cachedMovieSid = 0;
+        }
+        std::vector<uint8_t> payload;
+        payload.reserve(4 + cachedCertBytes.size() + 8);
+        appendLE32(payload, static_cast<uint32_t>(cachedCertBytes.size()));
+        payload.insert(payload.end(), cachedCertBytes.begin(), cachedCertBytes.end());
+        appendLE32(payload, 1u); // version count = 1
+        appendLE32(payload, 1u); // version = 1
+        CoreFpResp r = coreFpCall(config.corefpSocketPath, kOpKdGenMovieId, 0,
+                                  payload.data(), static_cast<uint32_t>(payload.size()));
+        if (!r.transportOk || r.status != kStatusOk || r.sessionId == 0) {
+            int32_t rc = (r.body.size() == 4) ? readLE32S(r.body.data()) : static_cast<int32_t>(r.status);
+            if (outErr) *outErr = "kd_gen_movie_id_failed:" + std::to_string(rc);
+            return false;
+        }
+        cachedMovieSid = r.sessionId;
+        return true;
+    }
+
+    bool exchangeSpcForCkc(const FairPlayTrackRequest &req, const std::string &skdUri,
+                           const std::vector<uint8_t> &spc, uint64_t myGen,
+                           std::vector<uint8_t> *outCkc, std::string *outErr) {
+        // Path 1: Explicit HTTP KSM override (used by hermetic host tests and manual debug overrides).
+        if (!config.testKsmHttpUrl.empty()) {
+            @autoreleasepool {
+                NSData *spcData = [NSData dataWithBytes:spc.data() length:spc.size()];
+                NSString *spcB64 = [spcData base64EncodedStringWithOptions:0];
+                NSString *uriStr = [NSString stringWithUTF8String:skdUri.c_str()] ?: @"";
+                NSDictionary *bodyObj = @{
+                    @"fairplay-streaming-request": @{
+                        @"version": @1,
+                        @"streaming-keys": @[@{
+                            @"id": @0,
+                            @"spc": spcB64 ?: @"",
+                            @"uri": uriStr,
+                        }],
+                    },
+                };
+                NSData *jsonData = [NSJSONSerialization dataWithJSONObject:bodyObj options:0 error:nil];
+                if (!jsonData) {
+                    if (outErr) *outErr = "ksm_json_encode_failed";
+                    return false;
+                }
+                std::string jsonStr(reinterpret_cast<const char *>(jsonData.bytes), jsonData.length);
+                std::vector<uint8_t> respBytes;
+                if (!httpPostJson(config.testKsmHttpUrl, jsonStr, myGen, &respBytes, outErr)) {
+                    return false;
+                }
+                NSData *rd = [NSData dataWithBytes:respBytes.data() length:respBytes.size()];
+                id parsed = [NSJSONSerialization JSONObjectWithData:rd options:0 error:nil];
+                if (![parsed isKindOfClass:[NSDictionary class]]) {
+                    if (outErr) *outErr = "ksm_bad_json";
+                    return false;
+                }
+                NSDictionary *root = static_cast<NSDictionary *>(parsed);
+                NSDictionary *item = root;
+                NSDictionary *fpsResp = root[@"fairplay-streaming-response"] ?: root[@"streaming-response"];
+                if ([fpsResp isKindOfClass:[NSDictionary class]]) {
+                    NSArray *keys = fpsResp[@"streaming-keys"];
+                    if ([keys isKindOfClass:[NSArray class]] && keys.count > 0 && [keys[0] isKindOfClass:[NSDictionary class]]) {
+                        item = keys[0];
+                    }
+                }
+                NSString *ckcB64 = item[@"ckc"] ?: item[@"license"];
+                if (![ckcB64 isKindOfClass:[NSString class]] || ckcB64.length == 0) {
+                    if (outErr) *outErr = "ksm_missing_ckc";
+                    return false;
+                }
+                NSData *ckcData = [[NSData alloc] initWithBase64EncodedString:ckcB64 options:0];
+                if (!ckcData || ckcData.length == 0) {
+                    if (outErr) *outErr = "ksm_invalid_ckc_b64";
+                    return false;
+                }
+                outCkc->resize(ckcData.length);
+                memcpy(outCkc->data(), ckcData.bytes, ckcData.length);
+                return true;
+            }
+        }
+
+        // Path 2: Native Music.app iTunesCloud ICSecureKeyDeliveryRequest (uses Music.app's active Apple Account).
+        @autoreleasepool {
+            Class reqCls = NSClassFromString(@"ICSecureKeyDeliveryRequest");
+            if (!reqCls) {
+                if (outErr) *outErr = "itunescloud_unavailable";
+                return false;
+            }
+            id ctx = req.storeRequestContext;
+            if (!ctx) {
+                Class ctxCls = NSClassFromString(@"ICStoreRequestContext");
+                Class idCls = NSClassFromString(@"ICUserIdentity");
+                if (ctxCls && idCls && [idCls respondsToSelector:sel_registerName("activeAccount")]) {
+                    using ActiveFn = id (*)(Class, SEL);
+                    id acct = reinterpret_cast<ActiveFn>(objc_msgSend)(idCls, sel_registerName("activeAccount"));
+                    if (acct) {
+                        using InitCtxFn = id (*)(id, SEL, id);
+                        ctx = reinterpret_cast<InitCtxFn>(objc_msgSend)([ctxCls alloc], sel_registerName("initWithIdentity:"), acct);
+                    }
+                }
+            }
+            if (!ctx) {
+                if (outErr) *outErr = "missing_store_request_context";
+                return false;
+            }
+
+            NSData *spcData = [NSData dataWithBytes:spc.data() length:spc.size()];
+            NSString *uriStr = [NSString stringWithUTF8String:skdUri.c_str()] ?: @"";
+            NSNumber *adamNum = @(atoll(req.adamId.c_str()));
+            NSURL *certNsUrl = cachedCertUrl.empty() ? nil : [NSURL URLWithString:[NSString stringWithUTF8String:cachedCertUrl.c_str()]];
+            std::string effKsmUrl = !req.ksmUrl.empty() ? req.ksmUrl : cachedBagKsmUrl;
+            NSURL *ksmNsUrl = effKsmUrl.empty() ? nil : [NSURL URLWithString:[NSString stringWithUTF8String:effKsmUrl.c_str()]];
+
+            int64_t protoCandidates[2] = {req.keyServerProtocolType, (req.keyServerProtocolType == 0 ? 1 : 0)};
+            std::string lastAttemptErr = "ksm_no_ckc";
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                if (isCancelled(myGen)) {
+                    if (outErr) *outErr = "cancelled";
+                    return false;
+                }
+                using InitReqFn = id (*)(id, SEL, id, id);
+                id kdReq = reinterpret_cast<InitReqFn>(objc_msgSend)(
+                    [reqCls alloc], sel_registerName("initWithRequestContext:serverPlaybackContextData:"), ctx, spcData);
+                if (!kdReq) {
+                    lastAttemptErr = "ksm_req_alloc_failed";
+                    break;
+                }
+                using SetObjFn = void (*)(id, SEL, id);
+                using SetBoolFn = void (*)(id, SEL, BOOL);
+                using SetIntFn = void (*)(id, SEL, int64_t);
+                reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, sel_registerName("setAdamID:"), adamNum);
+                reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, sel_registerName("setContentURI:"), uriStr);
+                if (certNsUrl) {
+                    reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, sel_registerName("setCertificateURL:"), certNsUrl);
+                }
+                if (ksmNsUrl) {
+                    reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, sel_registerName("setKeyServerURL:"), ksmNsUrl);
+                }
+                reinterpret_cast<SetBoolFn>(objc_msgSend)(kdReq, sel_registerName("setIsITunesStoreRequest:"), req.isStoreKeyServer ? YES : NO);
+                reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, sel_registerName("setRequestProtocolType:"), protoCandidates[attempt]);
+                reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, sel_registerName("setLeaseActionType:"), 0);
+
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block NSData *ckcData = nil;
+                __block NSError *respErr = nil;
+                __block int64_t respStatus = 0;
+                __block int64_t respFailure = 0;
+                void (^handler)(id, NSError *) = ^(id resp, NSError *err) {
+                    respErr = err;
+                    if (resp) {
+                        using GetObjFn = id (*)(id, SEL);
+                        using GetIntFn = int64_t (*)(id, SEL);
+                        id ckcObj = reinterpret_cast<GetObjFn>(objc_msgSend)(resp, sel_registerName("contentKeyContextData"));
+                        if ([ckcObj isKindOfClass:[NSData class]]) {
+                            ckcData = static_cast<NSData *>(ckcObj);
+                        }
+                        if ([resp respondsToSelector:sel_registerName("status")]) {
+                            respStatus = reinterpret_cast<GetIntFn>(objc_msgSend)(resp, sel_registerName("status"));
+                        }
+                        if ([resp respondsToSelector:sel_registerName("failureType")]) {
+                            respFailure = reinterpret_cast<GetIntFn>(objc_msgSend)(resp, sel_registerName("failureType"));
+                        }
+                        if (!respErr && [resp respondsToSelector:sel_registerName("serverError")]) {
+                            id se = reinterpret_cast<GetObjFn>(objc_msgSend)(resp, sel_registerName("serverError"));
+                            if ([se isKindOfClass:[NSError class]]) {
+                                respErr = static_cast<NSError *>(se);
+                            }
+                        }
+                    }
+                    dispatch_semaphore_signal(sem);
+                };
+                using PerformFn = void (*)(id, SEL, id);
+                reinterpret_cast<PerformFn>(objc_msgSend)(kdReq, sel_registerName("performWithResponseHandler:"), handler);
+
+                double deadline = monotonicNow() + config.httpTimeoutSec;
+                bool timedOut = false;
+                while (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
+                    if (isCancelled(myGen)) {
+                        if (outErr) *outErr = "cancelled";
+                        return false;
+                    }
+                    if (monotonicNow() >= deadline) {
+                        timedOut = true;
+                        break;
+                    }
+                }
+                if (timedOut) {
+                    lastAttemptErr = "ksm_timeout";
+                    continue;
+                }
+                if (ckcData && ckcData.length > 0) {
+                    outCkc->resize(ckcData.length);
+                    memcpy(outCkc->data(), ckcData.bytes, ckcData.length);
+                    logLine("KSM CKC OK (proto=" + std::to_string(protoCandidates[attempt]) +
+                            ", len=" + std::to_string(ckcData.length) + ")");
+                    return true;
+                }
+                lastAttemptErr = "ksm_fail_proto" + std::to_string(protoCandidates[attempt]) +
+                                 "_st" + std::to_string(respStatus) +
+                                 "_ft" + std::to_string(respFailure);
+                if (respErr && respErr.localizedDescription) {
+                    lastAttemptErr += ":" + std::string(respErr.localizedDescription.UTF8String);
+                }
+                logLine(lastAttemptErr);
+            }
+            if (outErr) *outErr = lastAttemptErr;
+            return false;
+        }
+    }
+
+    bool ensureKeyReadyForSegment(const M3u8KeyInfo &key, uint64_t myGen, std::string *outErr) {
+        if (initInfo.schemeType == 0 || key.uri.empty()) {
+            // Unencrypted segment
+            return true;
+        }
+        if (activeDecryptSid != 0 && activeKeyUri == key.uri) {
+            return true;
+        }
+        destroyTrackCryptoSessions();
+
+        if (!ensureMovieIdSession(activeTrackReq, myGen, outErr)) {
+            return false;
+        }
+        // Build KD_GEN_SPC payload: u32 extra_len(0) | u32 asset_id_len | u8 asset_id[]
+        std::vector<uint8_t> spcReq;
+        spcReq.reserve(8 + key.uri.size());
+        appendLE32(spcReq, 0u);
+        appendLE32(spcReq, static_cast<uint32_t>(key.uri.size()));
+        spcReq.insert(spcReq.end(), key.uri.begin(), key.uri.end());
+
+        CoreFpResp spcResp = coreFpCall(config.corefpSocketPath, kOpKdGenSpc, cachedMovieSid,
+                                        spcReq.data(), static_cast<uint32_t>(spcReq.size()));
+        if (spcResp.transportOk && spcResp.status == kStatusNoSession) {
+            // Helper daemon restarted; recreate MovieId once and retry.
+            cachedMovieSid = 0;
+            if (!ensureMovieIdSession(activeTrackReq, myGen, outErr)) {
+                return false;
+            }
+            spcResp = coreFpCall(config.corefpSocketPath, kOpKdGenSpc, cachedMovieSid,
+                                 spcReq.data(), static_cast<uint32_t>(spcReq.size()));
+        }
+        if (!spcResp.transportOk || spcResp.status != kStatusOk || spcResp.sessionId == 0 || spcResp.body.empty()) {
+            int32_t rc = (spcResp.body.size() == 4) ? readLE32S(spcResp.body.data()) : static_cast<int32_t>(spcResp.status);
+            if (outErr) *outErr = "kd_gen_spc_failed:" + std::to_string(rc);
+            return false;
+        }
+        activeExchangeSid = spcResp.sessionId;
+
+        std::vector<uint8_t> ckc;
+        if (!exchangeSpcForCkc(activeTrackReq, key.uri, spcResp.body, myGen, &ckc, outErr)) {
+            destroyTrackCryptoSessions();
+            return false;
+        }
+
+        CoreFpResp ckcResp = coreFpCall(config.corefpSocketPath, kOpKdProcessCkc, activeExchangeSid,
+                                        ckc.data(), static_cast<uint32_t>(ckc.size()));
+        if (!ckcResp.transportOk || ckcResp.status != kStatusOk || ckcResp.sessionId == 0) {
+            int32_t rc = (ckcResp.body.size() == 4) ? readLE32S(ckcResp.body.data()) : static_cast<int32_t>(ckcResp.status);
+            destroyTrackCryptoSessions();
+            if (outErr) *outErr = "kd_process_ckc_failed:" + std::to_string(rc);
+            return false;
+        }
+        activeDecryptSid = ckcResp.sessionId;
+        activeKeyUri = key.uri;
+        return true;
+    }
+
+    bool decryptSegmentSamples(const std::vector<uint8_t> &segBytes, const Fmp4SegmentInfo &segInfo,
+                               std::vector<std::vector<uint8_t>> *outClear, std::string *outErr) {
+        outClear->resize(segInfo.samples.size());
+        const bool encrypted = (initInfo.schemeType != 0 && activeDecryptSid != 0);
+        if (!encrypted) {
+            for (size_t i = 0; i < segInfo.samples.size(); ++i) {
+                const auto &s = segInfo.samples[i];
+                (*outClear)[i].assign(segBytes.data() + s.offset, segBytes.data() + s.offset + s.size);
+            }
+            return true;
+        }
+
+        // Batch samples >= 16 bytes through KD_DECRYPT_BATCH (flags=1 + 16-byte clear-leader prepend,
+        // verified in Gate 0 to decrypt from byte 0 using the CKC's built-in Key & IV).
+        // Samples < 16 bytes cannot contain an AES block and are copied verbatim without IPC.
+        std::vector<size_t> batchIndices;
+        batchIndices.reserve(kKdMaxBatchSamples);
+        size_t batchBytes = 8;
+
+        auto flushBatch = [&]() -> bool {
+            if (batchIndices.empty()) return true;
+            std::vector<uint8_t> req;
+            req.reserve(batchBytes);
+            appendLE32(req, kKdFlagsAudioSampleAes);
+            appendLE32(req, static_cast<uint32_t>(batchIndices.size()));
+            for (size_t idx : batchIndices) {
+                const auto &s = segInfo.samples[idx];
+                appendLE32(req, s.size + 16u);
+                req.insert(req.end(), 16u, 0u);
+                req.insert(req.end(), segBytes.data() + s.offset, segBytes.data() + s.offset + s.size);
+            }
+            CoreFpResp r = coreFpCall(config.corefpSocketPath, kOpKdDecryptBatch, activeDecryptSid,
+                                      req.data(), static_cast<uint32_t>(req.size()));
+            if (!r.transportOk || r.status != kStatusOk) {
+                int32_t rc = (r.body.size() >= 4) ? readLE32S(r.body.data()) : static_cast<int32_t>(r.status);
+                if (outErr) *outErr = "kd_decrypt_batch_failed:" + std::to_string(rc);
+                return false;
+            }
+            size_t off = 0;
+            for (size_t idx : batchIndices) {
+                if (off + 4 > r.body.size()) {
+                    if (outErr) *outErr = "kd_decrypt_batch_truncated";
+                    return false;
+                }
+                uint32_t outLen = readLE32(r.body.data() + off);
+                off += 4;
+                const auto &s = segInfo.samples[idx];
+                if (outLen != s.size + 16u || off + outLen > r.body.size()) {
+                    if (outErr) *outErr = "kd_decrypt_batch_size_mismatch";
+                    return false;
+                }
+                (*outClear)[idx].assign(r.body.data() + off + 16, r.body.data() + off + outLen);
+                off += outLen;
+            }
+            owner->decryptedSamplesCount_.fetch_add(batchIndices.size(), std::memory_order_relaxed);
+            batchIndices.clear();
+            batchBytes = 8;
+            return true;
+        };
+
+        for (size_t i = 0; i < segInfo.samples.size(); ++i) {
+            const auto &s = segInfo.samples[i];
+            if (s.size < 16u) {
+                (*outClear)[i].assign(segBytes.data() + s.offset, segBytes.data() + s.offset + s.size);
+                continue;
+            }
+            size_t itemBytes = 4u + 16u + s.size;
+            if (!batchIndices.empty() &&
+                (batchIndices.size() >= kKdMaxBatchSamples || batchBytes + itemBytes > kKdMaxBatchBytes)) {
+                if (!flushBatch()) return false;
+            }
+            batchIndices.push_back(i);
+            batchBytes += itemBytes;
+        }
+        return flushBatch();
+    }
+
+    bool enqueueClearSamples(const M3u8Segment &seg, const Fmp4SegmentInfo &segInfo,
+                             const std::vector<std::vector<uint8_t>> &clearSamples, uint64_t myGen,
+                             std::string *outErr) {
+        if (!activeFormatDesc || clearSamples.empty()) {
+            return true;
+        }
+        const uint32_t timescale = initInfo.mdhdTimescale ? initInfo.mdhdTimescale : 44100u;
+        // Anchor segment timeline cleanly to 0-based track seconds.
+        int64_t basePtsTicks = 0;
+        if (segInfo.hasTfdt) {
+            if (!hasOriginTicks && nextSegmentIdx == 0) {
+                originTicks = static_cast<int64_t>(segInfo.firstTfdtTicks);
+                hasOriginTicks = true;
+            }
+            int64_t relTicks = static_cast<int64_t>(segInfo.firstTfdtTicks) - (hasOriginTicks ? originTicks : 0);
+            double relSec = static_cast<double>(relTicks) / static_cast<double>(timescale);
+            if (fabs(relSec - seg.startSec) <= 2.5) {
+                basePtsTicks = relTicks;
+            } else {
+                basePtsTicks = llround(seg.startSec * static_cast<double>(timescale));
+            }
+        } else {
+            basePtsTicks = llround(seg.startSec * static_cast<double>(timescale));
+        }
+
+        // Compute normalized per-sample PTS ticks and skip pre-seek frames (keeping 1 pre-roll frame before seekFloorSec).
+        size_t firstIdx = 0;
+        int64_t curPts = basePtsTicks;
+        std::vector<int64_t> samplePts(segInfo.samples.size());
+        for (size_t i = 0; i < segInfo.samples.size(); ++i) {
+            samplePts[i] = curPts;
+            curPts += static_cast<int64_t>(segInfo.samples[i].durationTicks);
+        }
+        if (seekFloorSec > 0.05) {
+            for (size_t i = 0; i < segInfo.samples.size(); ++i) {
+                double endSec = static_cast<double>(samplePts[i] + segInfo.samples[i].durationTicks) / static_cast<double>(timescale);
+                if (endSec < seekFloorSec) {
+                    firstIdx = (i > 0) ? (i - 1) : 0; // keep 1 pre-roll frame for clean AAC MDCT overlap-add
+                } else {
+                    break;
+                }
+            }
+            seekFloorSec = 0.0;
+        }
+
+        constexpr size_t kChunkFrames = 32;
+        for (size_t i = firstIdx; i < clearSamples.size(); i += kChunkFrames) {
+            if (isCancelled(myGen)) {
+                return false;
+            }
+            while (!rendererReadyForMore()) {
+                if (isCancelled(myGen)) return false;
+                std::unique_lock<std::mutex> lk(cmdMu);
+                cmdCv.wait_for(lk, std::chrono::milliseconds(40));
+            }
+            const size_t cnt = std::min(kChunkFrames, clearSamples.size() - i);
+            size_t totalBytes = 0;
+            for (size_t k = 0; k < cnt; ++k) {
+                totalBytes += clearSamples[i + k].size();
+            }
+            if (totalBytes == 0) continue;
+
+            CMBlockBufferRef blockBuf = nullptr;
+            OSStatus st = CMBlockBufferCreateWithMemoryBlock(
+                kCFAllocatorDefault, nullptr, totalBytes, kCFAllocatorDefault,
+                nullptr, 0, totalBytes, kCMBlockBufferAssureMemoryNowFlag, &blockBuf);
+            if (st != kCMBlockBufferNoErr || !blockBuf) {
+                if (outErr) *outErr = "cmblockbuffer_create_failed";
+                return false;
+            }
+
+            std::vector<AudioStreamPacketDescription> descs(cnt);
+            size_t writeOff = 0;
+            for (size_t k = 0; k < cnt; ++k) {
+                const auto &frame = clearSamples[i + k];
+                st = CMBlockBufferReplaceDataBytes(frame.data(), blockBuf, writeOff, frame.size());
+                if (st != kCMBlockBufferNoErr) {
+                    CFRelease(blockBuf);
+                    if (outErr) *outErr = "cmblockbuffer_write_failed";
+                    return false;
+                }
+                descs[k].mStartOffset = static_cast<SInt64>(writeOff);
+                uint32_t dTicks = segInfo.samples[i + k].durationTicks;
+                descs[k].mVariableFramesInPacket =
+                    (activeAsbd.mFormatID == kAudioFormatAppleLossless && dTicks != activeAsbd.mFramesPerPacket) ? dTicks : 0;
+                descs[k].mDataByteSize = static_cast<UInt32>(frame.size());
+                writeOff += frame.size();
+            }
+
+            CMTime pts = CMTimeMake(samplePts[i], static_cast<int32_t>(timescale));
+            CMSampleBufferRef sbuf = nullptr;
+            st = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                kCFAllocatorDefault,
+                blockBuf,
+                activeFormatDesc,
+                static_cast<CMItemCount>(cnt),
+                pts,
+                descs.data(),
+                &sbuf);
+            CFRelease(blockBuf);
+            if (st != noErr || !sbuf) {
+                if (outErr) *outErr = "cmsamplebuffer_create_failed:" + std::to_string(static_cast<int>(st));
+                return false;
+            }
+
+            __block bool enqueueOk = true;
+            if (!config.disableAudioOutputForTesting) {
+                dispatch_sync(audioQueue, ^{
+                    if (renderer) {
+                        if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+                            enqueueOk = false;
+                        } else {
+                            [renderer enqueueSampleBuffer:sbuf];
+                            if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+                                enqueueOk = false;
+                            }
+                        }
+                    }
+                });
+            }
+            CFRelease(sbuf);
+
+            if (!enqueueOk) {
+                logLine("AVSampleBufferAudioRenderer failed; recreating renderer");
+                setupAudioPipeline();
+                if (outErr) *outErr = "audio_renderer_failed";
+                return false;
+            }
+            owner->enqueuedSamplesCount_.fetch_add(cnt, std::memory_order_relaxed);
+            size_t lastK = i + cnt - 1;
+            lastEnqueuedEndSec = static_cast<double>(samplePts[lastK] + segInfo.samples[lastK].durationTicks) /
+                                 static_cast<double>(timescale);
+        }
+        return true;
+    }
+
+    bool ensureInitLoaded(const M3u8InitMap &initMap, uint64_t myGen, std::string *outErr) {
+        if (!initMap.valid) {
+            return activeFormatDesc != nullptr;
+        }
+        if (activeFormatDesc != nullptr && activeInitUrl == initMap.url &&
+            activeInitRange.valid == initMap.range.valid &&
+            activeInitRange.offset == initMap.range.offset &&
+            activeInitRange.length == initMap.range.length) {
+            return true;
+        }
+        std::vector<uint8_t> initBytes;
+        if (!httpGet(initMap.url, initMap.range, myGen, &initBytes, outErr)) {
+            return false;
+        }
+        Fmp4InitInfo parsed {};
+        if (!parseFmp4InitSegment(initBytes.data(), initBytes.size(), &parsed)) {
+            if (outErr) *outErr = "fmp4_init_parse_failed";
+            return false;
+        }
+        AudioStreamBasicDescription asbd {};
+        CMAudioFormatDescriptionRef fmt = createAudioFormatDescription(parsed, &asbd);
+        if (!fmt) {
+            if (outErr) *outErr = "audio_format_desc_failed:" + fourccToString(parsed.origFormat);
+            return false;
+        }
+        releaseActiveFormatDesc();
+        initInfo = std::move(parsed);
+        activeAsbd = asbd;
+        activeFormatDesc = fmt;
+        activeInitUrl = initMap.url;
+        activeInitRange = initMap.range;
+        {
+            std::lock_guard<std::mutex> lk(stateMu);
+            lastCodec = fourccToString(initInfo.origFormat);
+        }
+        logLine("init loaded codec=" + fourccToString(initInfo.origFormat) +
+                " scheme=" + fourccToString(initInfo.schemeType) +
+                " sr=" + std::to_string(static_cast<int>(activeAsbd.mSampleRate)) +
+                " ch=" + std::to_string(activeAsbd.mChannelsPerFrame));
+        return true;
+    }
+
+    bool pumpOneSegment(uint64_t myGen, std::string *outErr) {
+        if (nextSegmentIdx >= mediaPlaylist.segments.size()) {
+            allSegmentsEnqueued = true;
+            return true;
+        }
+        const M3u8Segment &seg = mediaPlaylist.segments[nextSegmentIdx];
+        if (!ensureInitLoaded(seg.initMap, myGen, outErr)) {
+            return false;
+        }
+        if (!ensureKeyReadyForSegment(seg.key, myGen, outErr)) {
+            return false;
+        }
+        std::vector<uint8_t> segBytes;
+        if (!httpGet(seg.url, seg.range, myGen, &segBytes, outErr)) {
+            return false;
+        }
+        Fmp4SegmentInfo segInfo;
+        if (!parseFmp4MediaSegment(segBytes.data(), segBytes.size(), initInfo, &segInfo)) {
+            if (outErr) *outErr = "fmp4_media_parse_failed";
+            return false;
+        }
+        std::vector<std::vector<uint8_t>> clearSamples;
+        if (!decryptSegmentSamples(segBytes, segInfo, &clearSamples, outErr)) {
+            return false;
+        }
+        if (!enqueueClearSamples(seg, segInfo, clearSamples, myGen, outErr)) {
+            return false;
+        }
+        ++nextSegmentIdx;
+        if (nextSegmentIdx >= mediaPlaylist.segments.size()) {
+            allSegmentsEnqueued = true;
+        }
+        return true;
+    }
+
+    size_t findSegmentForTime(double sec) const {
+        if (mediaPlaylist.segments.empty()) return 0;
+        for (size_t i = 0; i < mediaPlaylist.segments.size(); ++i) {
+            const auto &s = mediaPlaylist.segments[i];
+            if (s.startSec + s.durationSec > sec) {
+                return i;
+            }
+        }
+        return mediaPlaylist.segments.size() - 1;
+    }
+
+    void resetTrackState() {
+        trackLoaded = false;
+        activeAdamId.clear();
+        mediaPlaylist = M3u8Playlist{};
+        activeInitUrl.clear();
+        activeInitRange = M3u8ByteRange{};
+        initInfo = Fmp4InitInfo{};
+        releaseActiveFormatDesc();
+        destroyTrackCryptoSessions();
+        nextSegmentIdx = 0;
+        hasOriginTicks = false;
+        originTicks = 0;
+        lastEnqueuedEndSec = 0.0;
+        seekFloorSec = 0.0;
+        allSegmentsEnqueued = false;
+        needsRequeueAfterFlush.store(false, std::memory_order_release);
+        setPlaybackRateAndTime(false, true, 0.0);
+        flushAudioOutput();
+    }
+
+    void execLoadPlay(const FairPlayTrackRequest &req, uint64_t myGen) {
+        resetTrackState();
+        activeAdamId = req.adamId;
+        activeTrackReq = req;
+        desiredPlay = req.play;
+        applyAudioVolume(req.volume);
+        updateSnapshot("loading");
+
+        if (req.hlsUrl.empty()) {
+            logLine("loadPlay missing hlsUrl for adamId=" + req.adamId);
+            updateSnapshot("error", "missing_hls_url");
+            return;
+        }
+        logLine("loadPlay adamId=" + req.adamId + " start=" + std::to_string(req.startTimeSec) +
+                " play=" + std::string(req.play ? "1" : "0"));
+
+        std::string err;
+        std::vector<uint8_t> m3u8Bytes;
+        M3u8ByteRange none;
+        if (!httpGet(req.hlsUrl, none, myGen, &m3u8Bytes, &err)) {
+            if (!isCancelled(myGen)) {
+                logLine("m3u8 fetch failed: " + err);
+                updateSnapshot("error", err);
+            }
+            return;
+        }
+        std::string m3u8Text(reinterpret_cast<const char *>(m3u8Bytes.data()), m3u8Bytes.size());
+        M3u8Playlist pl = parseM3u8Playlist(m3u8Text, req.hlsUrl);
+        if (pl.isMaster) {
+            int varIdx = selectBestM3u8Variant(pl.variants, config.qualityPreference);
+            if (varIdx < 0) {
+                updateSnapshot("error", "m3u8_no_playable_variant");
+                return;
+            }
+            const auto &v = pl.variants[static_cast<size_t>(varIdx)];
+            logLine("master variant codecs=" + v.codecs + " bw=" + std::to_string(v.bandwidth));
+            std::vector<uint8_t> mediaBytes;
+            if (!httpGet(v.url, none, myGen, &mediaBytes, &err)) {
+                if (!isCancelled(myGen)) {
+                    logLine("media m3u8 fetch failed: " + err);
+                    updateSnapshot("error", err);
+                }
+                return;
+            }
+            std::string mediaText(reinterpret_cast<const char *>(mediaBytes.data()), mediaBytes.size());
+            pl = parseM3u8Playlist(mediaText, v.url);
+        }
+        if (pl.segments.empty()) {
+            updateSnapshot("error", "m3u8_no_segments");
+            return;
+        }
+
+        mediaPlaylist = std::move(pl);
+        double clampedStart = std::max(0.0, req.startTimeSec);
+        if (mediaPlaylist.totalDurationSec > 0.5 && clampedStart > mediaPlaylist.totalDurationSec - 0.5) {
+            clampedStart = std::max(0.0, mediaPlaylist.totalDurationSec - 0.5);
+        }
+        nextSegmentIdx = findSegmentForTime(clampedStart);
+        seekFloorSec = clampedStart;
+        lastEnqueuedEndSec = clampedStart;
+
+        // Fetch, decrypt, and enqueue the initial segment before starting the synchronizer clock.
+        if (!pumpOneSegment(myGen, &err)) {
+            if (!isCancelled(myGen)) {
+                logLine("initial segment pump failed: " + err);
+                updateSnapshot("error", err);
+            }
+            return;
+        }
+        if (isCancelled(myGen)) {
+            return;
+        }
+        trackLoaded = true;
+        setPlaybackRateAndTime(desiredPlay, true, clampedStart);
+        updateSnapshot(desiredPlay ? "playing" : "paused");
+    }
+
+    void execSeek(double sec, uint64_t myGen) {
+        if (!trackLoaded || mediaPlaylist.segments.empty()) {
+            activeTrackReq.startTimeSec = std::max(0.0, sec);
+            return;
+        }
+        double target = std::max(0.0, sec);
+        if (mediaPlaylist.totalDurationSec > 0.0) {
+            target = std::min(target, std::max(0.0, mediaPlaylist.totalDurationSec - 0.1));
+        }
+        setPlaybackRateAndTime(false, true, target);
+        flushAudioOutput();
+        nextSegmentIdx = findSegmentForTime(target);
+        seekFloorSec = target;
+        lastEnqueuedEndSec = target;
+        allSegmentsEnqueued = false;
+        needsRequeueAfterFlush.store(false, std::memory_order_release);
+
+        std::string err;
+        if (!pumpOneSegment(myGen, &err)) {
+            if (!isCancelled(myGen)) {
+                logLine("seek segment pump failed: " + err);
+                updateSnapshot("error", err);
+            }
+            return;
+        }
+        if (isCancelled(myGen)) return;
+        setPlaybackRateAndTime(desiredPlay, true, target);
+        updateSnapshot(desiredPlay ? "playing" : "paused");
+    }
+
+    void handleCommand(const FpCmd &cmd) {
+        uint64_t curGen = generation.load(std::memory_order_acquire);
+        switch (cmd.op) {
+            case FpCmdOp::Warmup: {
+                bool avail = probeCoreFpFairPlayAvailable(config.corefpSocketPath, 1.0);
+                logLine(std::string("warmup corefp kd_fps_decrypt=") + (avail ? "ready" : "unavailable"));
+                std::lock_guard<std::mutex> lk(stateMu);
+                snapshot.chromeReady = avail;
+                snapshot.authorized = avail;
+                snapshot.updatedAt = wallNow();
+                break;
+            }
+            case FpCmdOp::LoadPlay:
+                if (cmd.gen != curGen) break; // Superseded by a newer LoadPlay/Stop/Seek
+                execLoadPlay(cmd.trackReq, cmd.gen);
+                break;
+            case FpCmdOp::Play:
+                if (cmd.gen != curGen) break;
+                desiredPlay = true;
+                if (trackLoaded) {
+                    setPlaybackRateAndTime(true, false, 0.0);
+                    updateSnapshot("playing");
+                }
+                break;
+            case FpCmdOp::Pause:
+                if (cmd.gen != curGen) break;
+                desiredPlay = false;
+                if (trackLoaded) {
+                    setPlaybackRateAndTime(false, false, 0.0);
+                    updateSnapshot("paused");
+                }
+                break;
+            case FpCmdOp::Seek:
+                if (cmd.gen != curGen) break;
+                execSeek(cmd.seekTime, cmd.gen);
+                break;
+            case FpCmdOp::Volume:
+                applyAudioVolume(cmd.volume);
+                if (trackLoaded) {
+                    updateSnapshot(desiredPlay ? "playing" : "paused");
+                }
+                break;
+            case FpCmdOp::Stop:
+                desiredPlay = false;
+                resetTrackState();
+                updateSnapshot("stopped");
+                break;
+        }
+    }
+
+    void runLoop() {
+        while (!stopEvent.load(std::memory_order_acquire)) {
+            FpCmd cmd;
+            bool hasCmd = false;
+            {
+                std::unique_lock<std::mutex> lk(cmdMu);
+                if (cmdQueue.empty()) {
+                    cmdCv.wait_for(lk, std::chrono::milliseconds(120), [&] {
+                        return stopEvent.load(std::memory_order_acquire) || !cmdQueue.empty() ||
+                               needsRequeueAfterFlush.load(std::memory_order_acquire);
+                    });
+                }
+                if (!cmdQueue.empty()) {
+                    cmd = std::move(cmdQueue.front());
+                    cmdQueue.pop_front();
+                    hasCmd = true;
+                }
+            }
+            if (stopEvent.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (hasCmd) {
+                handleCommand(cmd);
+                continue;
+            }
+            if (!trackLoaded) {
+                continue;
+            }
+            uint64_t myGen = generation.load(std::memory_order_acquire);
+            if (needsRequeueAfterFlush.exchange(false, std::memory_order_acq_rel)) {
+                double cur = currentPlaybackTime();
+                logLine("audio renderer flushed automatically; requeueing from " + std::to_string(cur));
+                execSeek(cur, myGen);
+                continue;
+            }
+            double cur = currentPlaybackTime();
+            if (!allSegmentsEnqueued && (lastEnqueuedEndSec - cur) < config.bufferAheadSec) {
+                std::string err;
+                if (!pumpOneSegment(myGen, &err) && !isCancelled(myGen)) {
+                    logLine("background segment pump failed: " + err);
+                    updateSnapshot("error", err);
+                    continue;
+                }
+            }
+            if (allSegmentsEnqueued && desiredPlay && mediaPlaylist.totalDurationSec > 0.0 &&
+                cur >= mediaPlaylist.totalDurationSec - 0.15) {
+                desiredPlay = false;
+                setPlaybackRateAndTime(false, false, 0.0);
+                updateSnapshot("ended");
+            } else {
+                updateSnapshot(desiredPlay ? "playing" : "paused");
+            }
+        }
+        resetTrackState();
+        destroyAllCryptoSessions();
+    }
+
+    void shutdown() {
+        bool expected = false;
+        if (!stopEvent.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        generation.fetch_add(1, std::memory_order_acq_rel);
+        cancelActiveHttpTask();
+        cmdCv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+        if (httpSession) {
+            [httpSession invalidateAndCancel];
+            httpSession = nil;
+        }
+        if (!config.disableAudioOutputForTesting) {
+            teardownAudioPipeline();
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// MusicFairPlayController public wrapper
+// ---------------------------------------------------------------------------
+
+MusicFairPlayController::MusicFairPlayController(FairPlayConfig config)
+    : impl_(std::make_unique<Impl>(this, config)), config_(std::move(config)) {}
+
+MusicFairPlayController::~MusicFairPlayController() {
+    shutdown();
+}
+
+void MusicFairPlayController::setAppFinishedLaunching(bool launched) {
+    appFinishedLaunching_.store(launched, std::memory_order_release);
+}
+
+void MusicFairPlayController::warmup() {
+    FpCmd cmd;
+    cmd.op = FpCmdOp::Warmup;
+    impl_->submit(std::move(cmd), false);
+}
+
+void MusicFairPlayController::loadPlay(const FairPlayTrackRequest &req) {
+    FpCmd cmd;
+    cmd.op = FpCmdOp::LoadPlay;
+    cmd.trackReq = req;
+    impl_->submit(std::move(cmd), /*bumpGen=*/true);
+}
+
+void MusicFairPlayController::play() {
+    FpCmd cmd;
+    cmd.op = FpCmdOp::Play;
+    impl_->submit(std::move(cmd), false);
+}
+
+void MusicFairPlayController::pause() {
+    FpCmd cmd;
+    cmd.op = FpCmdOp::Pause;
+    impl_->submit(std::move(cmd), false);
+}
+
+void MusicFairPlayController::seek(double timeSec) {
+    FpCmd cmd;
+    cmd.op = FpCmdOp::Seek;
+    cmd.seekTime = timeSec;
+    impl_->submit(std::move(cmd), /*bumpGen=*/true);
+}
+
+void MusicFairPlayController::setVolume(double volume) {
+    FpCmd cmd;
+    cmd.op = FpCmdOp::Volume;
+    cmd.volume = volume;
+    impl_->submit(std::move(cmd), false);
+}
+
+void MusicFairPlayController::stop() {
+    FpCmd cmd;
+    cmd.op = FpCmdOp::Stop;
+    impl_->submit(std::move(cmd), /*bumpGen=*/true);
+}
+
+EmeStateSnapshot MusicFairPlayController::getState() const {
+    std::lock_guard<std::mutex> lk(impl_->stateMu);
+    return impl_->snapshot;
+}
+
+void MusicFairPlayController::shutdownSyncForTermination() noexcept {
+    impl_->stopEvent.store(true, std::memory_order_release);
+    impl_->generation.fetch_add(1, std::memory_order_acq_rel);
+    impl_->cancelActiveHttpTask();
+    impl_->cmdCv.notify_all();
+}
+
+void MusicFairPlayController::shutdown() {
+    if (impl_) {
+        impl_->shutdown();
+    }
+}
+
+std::string MusicFairPlayController::lastCodecForTesting() const {
+    std::lock_guard<std::mutex> lk(impl_->stateMu);
+    return impl_->lastCodec;
+}
+
+} // namespace unixnu::music

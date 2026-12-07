@@ -3,17 +3,24 @@
 """Host and arm64e build + end-to-end behavioral tests for MusicBridge.mm + in-process MusicEmeController."""
 from __future__ import annotations
 
+import base64
+import http.server
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import wave
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS_DIR = Path(__file__).resolve().parent
@@ -607,6 +614,518 @@ int main(void) {
 """
 
 
+FAIRPLAY_HARNESS_MM = r"""
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <Foundation/Foundation.h>
+#include "MusicFairPlayController.hpp"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <fstream>
+#include <string>
+#include <vector>
+
+extern "C" void unixnu_music_bridge_install_for_testing(void);
+extern "C" const char *unixnu_music_bridge_backend_name_for_testing(void);
+extern "C" int unixnu_music_bridge_spawned_chrome_pid_for_testing(void);
+extern "C" uint64_t unixnu_music_bridge_fairplay_enqueued_samples_for_testing(void);
+extern "C" void unixnu_music_bridge_shutdown_for_testing(void);
+
+@interface ITAVAsset : NSObject
+@property (nonatomic, copy) NSString *assetURL;
+@property (nonatomic, strong) NSDictionary *hlsMetadataDict;
+@property (nonatomic, strong) AVURLAsset *avAsset;
+@property (nonatomic, assign) int loadOriginalCount;
+- (void)loadAVAsset;
+@end
+
+@implementation ITAVAsset
+- (AVURLAsset *)avAsset {
+    if (!_avAsset) [self loadAVAsset];
+    return _avAsset;
+}
+- (void)loadAVAsset {
+    self.loadOriginalCount += 1;
+    if (self.assetURL.length > 0) {
+        NSURL *u = [NSURL URLWithString:self.assetURL];
+        if (u) self.avAsset = [AVURLAsset URLAssetWithURL:u options:nil];
+    }
+}
+@end
+
+@interface ITMPAVItem : NSObject
+@property (nonatomic, assign) int64_t storeSubscriptionAdamID;
+@property (nonatomic, assign) int64_t storeItemInt64ID;
+@property (nonatomic, assign) double durationFromExternalMetadata;
+@property (nonatomic, assign) BOOL isHLSAsset;
+@property (nonatomic, copy) NSString *sourceURLString;
+@property (nonatomic, strong) ITAVAsset *itavAsset;
+@property (nonatomic, strong) AVURLAsset *asset;
+@property (nonatomic, strong) AVPlayerItem *playerItem;
+@property (nonatomic, assign) int hlsSetupCalls;
+- (void)setupForHLSStreaming:(id)asset contentKeyStore:(id)store isOfflineHLS:(BOOL)offline;
+- (void)prepareProtectedContent;
+- (void)createAVAsset;
+- (void)createAVPlayerItem;
+- (void)_didBecomeActivePlayerItem;
+- (void)_didResignActivePlayerItem;
+@end
+
+@implementation ITMPAVItem
+- (void)setupForHLSStreaming:(id)asset contentKeyStore:(id)store isOfflineHLS:(BOOL)offline {
+    (void)asset; (void)store; (void)offline;
+    self.hlsSetupCalls += 1;
+}
+- (void)prepareProtectedContent {}
+- (void)createAVAsset {
+    self.itavAsset = [[ITAVAsset alloc] init];
+    self.itavAsset.assetURL = self.sourceURLString;
+    AVURLAsset *a = [self.itavAsset avAsset];
+    if (self.isHLSAsset) [self setupForHLSStreaming:a contentKeyStore:nil isOfflineHLS:NO];
+    self.asset = a;
+}
+- (void)createAVPlayerItem {
+    self.playerItem = [AVPlayerItem playerItemWithAsset:self.asset];
+}
+- (void)_didBecomeActivePlayerItem {}
+- (void)_didResignActivePlayerItem {}
+@end
+
+static std::vector<uint8_t> readFileBytes(const char *path) {
+    std::ifstream f(path, std::ios::binary);
+    assert(f.good());
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+static void spinRunLoop(double sec) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:sec]];
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        assert(argc >= 2);
+        const char *mode = argv[1];
+
+        if (strcmp(mode, "parsers") == 0) {
+            assert(argc >= 6);
+            // 1. Master playlist variant selection (auto -> stereo AAC 256k, lossless -> stereo ALAC; skips Atmos)
+            std::string master =
+                "#EXTM3U\n"
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-atmos\",NAME=\"Atmos\",CHANNELS=\"16/JOC\",URI=\"atmos.m3u8\"\n"
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-alac-stereo-44100-16\",NAME=\"ALAC\",CHANNELS=\"2\",URI=\"alac.m3u8\"\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=68000,CODECS=\"mp4a.40.2\",CHANNELS=\"2\"\n"
+                "aac64.m3u8\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=268000,CODECS=\"mp4a.40.2\",CHANNELS=\"2\"\n"
+                "aac256.m3u8\n";
+            auto mpl = unixnu::music::parseM3u8Playlist(master, "https://example.com/hls/master.m3u8");
+            assert(mpl.isMaster);
+            assert(mpl.variants.size() == 4);
+            int idxAuto = unixnu::music::selectBestM3u8Variant(mpl.variants, "auto");
+            int idxLossless = unixnu::music::selectBestM3u8Variant(mpl.variants, "lossless");
+            assert(idxAuto >= 0 && mpl.variants[idxAuto].url == "https://example.com/hls/aac256.m3u8");
+            assert(idxLossless >= 0 && mpl.variants[idxLossless].url == "https://example.com/hls/alac.m3u8");
+
+            // 2. Media playlist with dual Widevine + FairPlay keys and chained byteranges
+            std::string media =
+                "#EXTM3U\n"
+                "#EXT-X-VERSION:7\n"
+                "#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"data:;base64,AAAAAAAAAAAAAAAAAAAAAA==\",KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"\n"
+                "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://itunes.apple.com/test1\",KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"\n"
+                "#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"600@0\"\n"
+                "#EXTINF:2.5,\n"
+                "#EXT-X-BYTERANGE:1000@600\n"
+                "seg.m4s\n"
+                "#EXTINF:2.5,\n"
+                "#EXT-X-BYTERANGE:1200\n"
+                "seg.m4s\n";
+            auto pl = unixnu::music::parseM3u8Playlist(media, "https://example.com/hls/prog.m3u8");
+            assert(!pl.isMaster);
+            assert(pl.segments.size() == 2);
+            assert(pl.segments[0].key.uri == "skd://itunes.apple.com/test1");
+            assert(pl.segments[0].initMap.valid && pl.segments[0].initMap.range.length == 600);
+            assert(pl.segments[0].range.offset == 600 && pl.segments[0].range.length == 1000);
+            assert(pl.segments[1].range.offset == 1600 && pl.segments[1].range.length == 1200);
+
+            // 3. Parse AAC and ALAC synthetic encrypted fMP4 init + media segments
+            auto aacInitBytes = readFileBytes(argv[2]);
+            auto aacSegBytes = readFileBytes(argv[3]);
+            unixnu::music::Fmp4InitInfo aacInit;
+            assert(unixnu::music::parseFmp4InitSegment(aacInitBytes.data(), aacInitBytes.size(), &aacInit));
+            assert(aacInit.origFormat == 0x6d703461u); // 'mp4a'
+            assert(aacInit.schemeType == 0x63626332u); // 'cbc2'
+            assert(!aacInit.esdsCookie.empty());
+            unixnu::music::Fmp4SegmentInfo aacSeg;
+            assert(unixnu::music::parseFmp4MediaSegment(aacSegBytes.data(), aacSegBytes.size(), aacInit, &aacSeg));
+            assert(aacSeg.samples.size() >= 10);
+
+            auto alacInitBytes = readFileBytes(argv[4]);
+            auto alacSegBytes = readFileBytes(argv[5]);
+            unixnu::music::Fmp4InitInfo alacInit;
+            assert(unixnu::music::parseFmp4InitSegment(alacInitBytes.data(), alacInitBytes.size(), &alacInit));
+            assert(alacInit.origFormat == 0x616c6163u); // 'alac'
+            assert(alacInit.schemeType == 0x63626373u); // 'cbcs'
+            assert(alacInit.alacCookie.size() == 24);
+            unixnu::music::Fmp4SegmentInfo alacSeg;
+            assert(unixnu::music::parseFmp4MediaSegment(alacSegBytes.data(), alacSegBytes.size(), alacInit, &alacSeg));
+            assert(alacSeg.samples.size() >= 2);
+            printf("PARSERS_OK aac=%zu alac=%zu\n", aacSeg.samples.size(), alacSeg.samples.size());
+            return 0;
+        }
+
+        if (strcmp(mode, "backend_mode") == 0) {
+            unixnu_music_bridge_install_for_testing();
+            printf("BACKEND=%s\n", unixnu_music_bridge_backend_name_for_testing());
+            unixnu_music_bridge_shutdown_for_testing();
+            return 0;
+        }
+
+        if (strcmp(mode, "bridge_fairplay_e2e") == 0) {
+            assert(argc >= 3);
+            const char *m3u8Url = argv[2];
+            unixnu_music_bridge_install_for_testing();
+            assert(strcmp(unixnu_music_bridge_backend_name_for_testing(), "fairplay") == 0);
+            assert(unixnu_music_bridge_spawned_chrome_pid_for_testing() == 0);
+
+            ITMPAVItem *item = [[ITMPAVItem alloc] init];
+            item.storeSubscriptionAdamID = 1440857786;
+            item.durationFromExternalMetadata = 2.0;
+            item.isHLSAsset = YES;
+            item.sourceURLString = [NSString stringWithUTF8String:m3u8Url];
+            [item createAVAsset];
+            [item createAVPlayerItem];
+            assert(item.hlsSetupCalls == 0);
+            assert(item.itavAsset.loadOriginalCount == 0);
+
+            AVQueuePlayer *qp = [AVQueuePlayer queuePlayerWithItems:@[item.playerItem]];
+            [item _didBecomeActivePlayerItem];
+            [qp play];
+
+            uint64_t enq = 0;
+            for (int i = 0; i < 80; ++i) {
+                spinRunLoop(0.05);
+                enq = unixnu_music_bridge_fairplay_enqueued_samples_for_testing();
+                if (enq >= 10) break;
+            }
+            assert(enq >= 10);
+            [qp setVolume:0.75f];
+            [qp pause];
+            spinRunLoop(0.15);
+            [qp play];
+            [qp seekToTime:CMTimeMakeWithSeconds(0.5, 1000) completionHandler:^(BOOL) {}];
+            spinRunLoop(0.35);
+            assert(unixnu_music_bridge_spawned_chrome_pid_for_testing() == 0);
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationWillTerminateNotification" object:nil];
+            printf("BRIDGE_FP_E2E_OK enqueued=%llu\n", static_cast<unsigned long long>(enq));
+            return 0;
+        }
+
+        if (strcmp(mode, "controller_alac") == 0) {
+            assert(argc >= 6);
+            unixnu::music::FairPlayConfig cfg;
+            cfg.corefpSocketPath = argv[2];
+            cfg.testCertUrl = argv[3];
+            cfg.testKsmHttpUrl = argv[4];
+            cfg.qualityPreference = "lossless";
+            cfg.disableAudioOutputForTesting = true;
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "1440857786";
+            req.hlsUrl = argv[5];
+            req.durationSec = 2.0;
+            req.startTimeSec = 0.0;
+            req.play = true;
+            req.volume = 0.9;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if (st.playbackState == "playing" && ctrl.enqueuedSamplesCountForTesting() >= 2) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "playing" || st.playbackState == "ended");
+            assert(ctrl.lastCodecForTesting() == "alac");
+            assert(ctrl.decryptedSamplesCountForTesting() >= 2);
+            assert(ctrl.enqueuedSamplesCountForTesting() >= 2);
+            ctrl.shutdown();
+            printf("ALAC_OK codec=%s dec=%llu enq=%llu\n",
+                   ctrl.lastCodecForTesting().c_str(),
+                   static_cast<unsigned long long>(ctrl.decryptedSamplesCountForTesting()),
+                   static_cast<unsigned long long>(ctrl.enqueuedSamplesCountForTesting()));
+            return 0;
+        }
+    }
+    return 2;
+}
+"""
+
+
+def _pack_box(btype: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(payload), btype) + payload
+
+
+def _build_synthetic_encrypted_fmp4(codec: str, xor_key: int) -> tuple[bytes, bytes]:
+    """Generate real AAC or ALAC frames via afconvert and wrap them as encrypted cbc2/cbcs fMP4 init+media."""
+    with tempfile.TemporaryDirectory() as td:
+        wav_p = Path(td) / "tone.wav"
+        m4a_p = Path(td) / f"tone_{codec}.m4a"
+        with wave.open(str(wav_p), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(44100)
+            pcm = [int(12000 * math.sin(2.0 * math.pi * 440.0 * i / 44100.0)) for i in range(44100) for _ in range(2)]
+            wf.writeframes(struct.pack(f"<{len(pcm)}h", *pcm))
+        if codec == "aac":
+            subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", "-b", "256000", str(wav_p), str(m4a_p)], check=True)
+        else:
+            subprocess.run(["afconvert", "-f", "m4af", "-d", "alac", str(wav_p), str(m4a_p)], check=True)
+        raw = m4a_p.read_bytes()
+
+    # Extract sample sizes from stsz and raw frame bytes from mdat
+    stsz_idx = raw.find(b"stsz")
+    assert stsz_idx >= 4
+    sample_cnt = struct.unpack_from(">I", raw, stsz_idx + 12)[0]
+    sizes = [struct.unpack_from(">I", raw, stsz_idx + 16 + 4 * i)[0] for i in range(sample_cnt)]
+    mdat_idx = raw.find(b"mdat")
+    assert mdat_idx >= 4
+    off = mdat_idx + 4
+    frames: list[bytes] = []
+    for sz in sizes:
+        frames.append(raw[off : off + sz])
+        off += sz
+
+    if codec == "aac":
+        esds_idx = raw.find(b"esds")
+        esds_sz = struct.unpack_from(">I", raw, esds_idx - 4)[0]
+        codec_box = raw[esds_idx - 4 : esds_idx - 4 + esds_sz]
+        orig_fmt = b"mp4a"
+        scheme = b"cbc2"
+        schi_body = b""
+        def_dur = 1024
+    else:
+        alac_idx1 = raw.find(b"alac")
+        alac_idx2 = raw.find(b"alac", alac_idx1 + 4)
+        alac_sz = struct.unpack_from(">I", raw, alac_idx2 - 4)[0]
+        codec_box = raw[alac_idx2 - 4 : alac_idx2 - 4 + alac_sz]
+        orig_fmt = b"alac"
+        scheme = b"cbcs"
+        tenc = bytes([1, 0, 0, 0, 0, 0, 1, 0]) + (b"\xAA" * 16) + bytes([16]) + (b"\x11" * 16)
+        schi_body = _pack_box(b"tenc", tenc)
+        def_dur = 4096
+
+    sinf = _pack_box(
+        b"sinf",
+        _pack_box(b"frma", orig_fmt)
+        + _pack_box(b"schm", b"\x00\x00\x00\x00" + scheme + b"\x00\x01\x00\x00")
+        + _pack_box(b"schi", schi_body),
+    )
+    # AudioSampleEntry v0 (28B): 6 res + 2 data_ref_idx + 8 res + 2 ch(2) + 2 sampleSize(16) + 4 res + 4 sr(44100<<16)
+    audio_hdr = b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8 + struct.pack(">HHII", 2, 16, 0, 44100 << 16)
+    enca = _pack_box(b"enca", audio_hdr + codec_box + sinf)
+    stsd = _pack_box(b"stsd", struct.pack(">II", 0, 1) + enca)
+    mdhd = _pack_box(b"mdhd", struct.pack(">IIIIII", 0, 0, 0, 44100, 0, 0))
+    trex = _pack_box(b"trex", struct.pack(">IIIIII", 0, 1, 1, def_dur, 0, 0))
+    init_bytes = _pack_box(b"ftyp", b"M4A \x00\x00\x00\x00M4A ") + _pack_box(
+        b"moov",
+        _pack_box(b"trak", _pack_box(b"mdia", mdhd + _pack_box(b"minf", _pack_box(b"stbl", stsd))))
+        + _pack_box(b"mvex", trex),
+    )
+
+    # XOR-encrypt samples >= 16 bytes (matching mock helper decryption)
+    enc_frames = [bytes(b ^ xor_key for b in fr) if len(fr) >= 16 else fr for fr in frames]
+    tfhd = _pack_box(b"tfhd", struct.pack(">III", 0x020008, 1, def_dur))
+    tfdt = _pack_box(b"tfdt", struct.pack(">II", 0, 0))
+    trun_body = struct.pack(">IIi", 0x000201, len(enc_frames), 0) + b"".join(struct.pack(">I", len(f)) for f in enc_frames)
+    draft_moof = _pack_box(b"moof", _pack_box(b"traf", tfhd + tfdt + _pack_box(b"trun", trun_body)))
+    real_trun = struct.pack(">IIi", 0x000201, len(enc_frames), len(draft_moof) + 8) + b"".join(
+        struct.pack(">I", len(f)) for f in enc_frames
+    )
+    moof = _pack_box(b"moof", _pack_box(b"traf", tfhd + tfdt + _pack_box(b"trun", real_trun)))
+    media_bytes = moof + _pack_box(b"mdat", b"".join(enc_frames))
+    return init_bytes, media_bytes
+
+
+class MockCoreFpKdServer:
+    """Minimal unixnu-corefp-helper Unix-socket mock implementing KD/FPS opcodes 2, 30..37."""
+
+    def __init__(self, sock_path: Path, xor_key: int = 0x5A) -> None:
+        self.sock_path = sock_path
+        self.xor_key = xor_key
+        self.lock = threading.Lock()
+        self.next_sid = 1
+        self.active_movie: set[int] = set()
+        self.active_exchange: set[int] = set()
+        self.active_decrypt: set[int] = set()
+        self.batch_calls = 0
+        self.decrypted_samples = 0
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._srv.bind(str(sock_path))
+        self._srv.listen(16)
+        self._srv.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=3.0)
+        self._srv.close()
+
+    @staticmethod
+    def _recv_exact(conn: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    raw_hdr = self._recv_exact(conn, 24)
+                    magic, ver, op, _st, sid, plen, _res = struct.unpack("<IHHIIII", raw_hdr)
+                    payload = self._recv_exact(conn, plen) if plen else b""
+                    st, out_sid, body = self._handle(op, sid, payload)
+                    resp_hdr = struct.pack("<IHHIIII", magic, ver, op, st, out_sid, len(body), 0)
+                    conn.sendall(resp_hdr + body)
+                except Exception:
+                    pass
+
+    def _handle(self, op: int, sid: int, payload: bytes) -> tuple[int, int, bytes]:
+        with self.lock:
+            if op == 2:  # STATUS
+                body = json.dumps({"lib_loaded": True, "apple_modules": {"kd_fps": True, "kd_fps_decrypt": True}}).encode("utf-8")
+                return 0, 0, body
+            if op == 30:  # KD_GEN_MOVIE_ID
+                msid = self.next_sid
+                self.next_sid += 1
+                self.active_movie.add(msid)
+                return 0, msid, struct.pack("<Q", 0x1122334455667788)
+            if op == 31:  # KD_GEN_SPC
+                if sid not in self.active_movie:
+                    return 7, 0, b""
+                esid = self.next_sid
+                self.next_sid += 1
+                self.active_exchange.add(esid)
+                return 0, esid, b"MOCK_FPS_V2_SPC_" + payload
+            if op == 32:  # KD_PROCESS_CKC
+                if sid not in self.active_exchange:
+                    return 7, 0, b""
+                dsid = self.next_sid
+                self.next_sid += 1
+                self.active_decrypt.add(dsid)
+                return 0, dsid, b""
+            if op == 34:  # KD_DECRYPT_BATCH
+                if sid not in self.active_decrypt:
+                    return 7, 0, b""
+                flags, cnt = struct.unpack_from("<II", payload, 0)
+                if flags != 1:
+                    return 5, 0, struct.pack("<iI", -42650, 0)
+                off = 8
+                out_chunks: list[bytes] = []
+                for _ in range(cnt):
+                    slen = struct.unpack_from("<I", payload, off)[0]
+                    off += 4
+                    raw = payload[off : off + slen]
+                    off += slen
+                    # Simulate real KDDecryptOneSampleiTunes(flags=1): keep bytes 0..15 clear, decrypt 16..
+                    dec = raw[:16] + bytes(b ^ self.xor_key for b in raw[16:])
+                    out_chunks.append(struct.pack("<I", len(dec)) + dec)
+                self.batch_calls += 1
+                self.decrypted_samples += cnt
+                return 0, 0, b"".join(out_chunks)
+            if op == 35:
+                self.active_movie.discard(sid)
+                return 0, 0, b""
+            if op == 36:
+                self.active_exchange.discard(sid)
+                return 0, 0, b""
+            if op == 37:
+                self.active_decrypt.discard(sid)
+                return 0, 0, b""
+            return 3, 0, b""
+
+
+class MockFairPlayHttpServer:
+    """Local HTTP server serving master/media HLS playlists, encrypted fMP4 segments, cert, and KSM."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = dict(files)
+        self.ksm_requests: list[dict] = []
+        self.lock = threading.Lock()
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                path = self.path.split("?", 1)[0]
+                data = parent.files.get(path)
+                if data is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    a_s, b_s = rng[6:].split("-", 1)
+                    a, b = int(a_s), int(b_s)
+                    chunk = data[a : b + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(clen) if clen else b"{}"
+                obj = json.loads(body.decode("utf-8"))
+                with parent.lock:
+                    parent.ksm_requests.append(obj)
+                resp = {
+                    "fairplay-streaming-response": {
+                        "version": 1,
+                        "streaming-keys": [
+                            {"id": 0, "status": 0, "ckc": base64.b64encode(b"MOCK_CKC_PAYLOAD").decode("ascii")}
+                        ],
+                    }
+                }
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=3.0)
+
+
 def _compile_harness(source: Path, binary: Path) -> None:
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
     subprocess.run(
@@ -638,6 +1157,7 @@ def _compile_harness(source: Path, binary: Path) -> None:
             "CoreMedia",
             str(ROOT / "scripts/music-bridge/MusicBridge.mm"),
             str(ROOT / "scripts/music-bridge/MusicEmeController.mm"),
+            str(ROOT / "scripts/music-bridge/MusicFairPlayController.mm"),
             str(source),
             "-o",
             str(binary),
@@ -798,6 +1318,146 @@ class MusicBridgeTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError):
                 os.kill(spawned_pid, 0)
             self.assertFalse((state2 / "chrome.pid").exists())
+
+    def test_fairplay_parsers_m3u8_and_fmp4_aac_and_alac_asan(self):
+        aac_init, aac_seg = _build_synthetic_encrypted_fmp4("aac", xor_key=0x5A)
+        alac_init, alac_seg = _build_synthetic_encrypted_fmp4("alac", xor_key=0x3C)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            src = base / "fp_harness.mm"
+            binp = base / "fp_harness"
+            src.write_text(FAIRPLAY_HARNESS_MM, encoding="utf-8")
+            _compile_harness(src, binp)
+            p_ai, p_as = base / "aac_init.mp4", base / "aac_seg.m4s"
+            p_li, p_ls = base / "alac_init.mp4", base / "alac_seg.m4s"
+            p_ai.write_bytes(aac_init)
+            p_as.write_bytes(aac_seg)
+            p_li.write_bytes(alac_init)
+            p_ls.write_bytes(alac_seg)
+            out = subprocess.run(
+                [str(binp), "parsers", str(p_ai), str(p_as), str(p_li), str(p_ls)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=20.0,
+            )
+            self.assertIn("PARSERS_OK", out.stdout)
+
+    def test_fairplay_dual_backend_switch_and_e2e_aac_and_alac_pipeline_asan(self):
+        aac_init, aac_seg = _build_synthetic_encrypted_fmp4("aac", xor_key=0x5A)
+        alac_init, alac_seg = _build_synthetic_encrypted_fmp4("alac", xor_key=0x5A)
+        master_m3u8 = (
+            "#EXTM3U\n"
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-alac-stereo-44100-16",NAME="ALAC",CHANNELS="2",URI="/alac.m3u8"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=268000,CODECS="mp4a.40.2",CHANNELS="2"\n'
+            "/aac.m3u8\n"
+        ).encode("utf-8")
+        aac_m3u8 = (
+            "#EXTM3U\n#EXT-X-VERSION:7\n"
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://test.apple.com/aac1",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+            '#EXT-X-MAP:URI="/aac_init.mp4"\n'
+            "#EXTINF:1.0,\n/aac_seg.m4s\n"
+            "#EXTINF:1.0,\n/aac_seg.m4s\n"
+        ).encode("utf-8")
+        alac_m3u8 = (
+            "#EXTM3U\n#EXT-X-VERSION:7\n"
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://test.apple.com/alac1",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+            '#EXT-X-MAP:URI="/alac_init.mp4"\n'
+            "#EXTINF:1.0,\n/alac_seg.m4s\n"
+        ).encode("utf-8")
+
+        http_srv = MockFairPlayHttpServer(
+            {
+                "/master.m3u8": master_m3u8,
+                "/aac.m3u8": aac_m3u8,
+                "/alac.m3u8": alac_m3u8,
+                "/aac_init.mp4": aac_init,
+                "/aac_seg.m4s": aac_seg,
+                "/alac_init.mp4": alac_init,
+                "/alac_seg.m4s": alac_seg,
+                "/cert.der": b"MOCK_APPLE_FPS_CERT_DER_BYTES_0123456789",
+            }
+        )
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sock_path = base / "corefp.sock"
+            kd_srv = MockCoreFpKdServer(sock_path, xor_key=0x5A)
+            try:
+                src = base / "fp_harness.mm"
+                binp = base / "fp_harness"
+                src.write_text(FAIRPLAY_HARNESS_MM, encoding="utf-8")
+                _compile_harness(src, binp)
+
+                # 1. Auto-select fairplay when corefp-helper socket has kd_fps_decrypt=true
+                env_auto = {k: v for k, v in os.environ.items() if not k.startswith("UNIXNU_MUSIC_")}
+                env_auto["UNIXNU_COREFP_SOCKET"] = str(sock_path)
+                env_auto["UNIXNU_MUSIC_FAIRPLAY_DISABLE_AUDIO"] = "1"
+                out_auto = subprocess.run([str(binp), "backend_mode"], env=env_auto, check=True, capture_output=True, text=True, timeout=15.0)
+                self.assertIn("BACKEND=fairplay", out_auto.stdout)
+
+                # 2. Explicit UNIXNU_MUSIC_BACKEND=widevine switches back to widevine
+                env_wv = dict(env_auto)
+                env_wv["UNIXNU_MUSIC_BACKEND"] = "widevine"
+                env_wv["UNIXNU_MUSIC_SIDECAR_DIR"] = str(base / "wv_state")
+                out_wv = subprocess.run([str(binp), "backend_mode"], env=env_wv, check=True, capture_output=True, text=True, timeout=15.0)
+                self.assertIn("BACKEND=widevine", out_wv.stdout)
+
+                # 3. Missing corefp socket gracefully falls back to widevine
+                env_fb = dict(env_auto)
+                env_fb["UNIXNU_COREFP_SOCKET"] = str(base / "nonexistent.sock")
+                env_fb["UNIXNU_MUSIC_SIDECAR_DIR"] = str(base / "fb_state")
+                out_fb = subprocess.run([str(binp), "backend_mode"], env=env_fb, check=True, capture_output=True, text=True, timeout=15.0)
+                self.assertIn("BACKEND=widevine", out_fb.stdout)
+
+                # 4. Full MusicBridge + ITMPAVItem + AVQueuePlayer -> FairPlay AAC E2E (zero Chrome, zero leaked KD sessions)
+                env_e2e = dict(env_auto)
+                env_e2e["UNIXNU_MUSIC_TEST_CERT_URL"] = f"{http_srv.base_url}/cert.der"
+                env_e2e["UNIXNU_MUSIC_TEST_KSM_URL"] = f"{http_srv.base_url}/ksm"
+                env_e2e["UNIXNU_MUSIC_FAIRPLAY_LOG"] = str(base / "fp_e2e.log")
+                out_e2e = subprocess.run(
+                    [str(binp), "bridge_fairplay_e2e", f"{http_srv.base_url}/master.m3u8"],
+                    env=env_e2e,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn("BRIDGE_FP_E2E_OK", out_e2e.stdout)
+                with kd_srv.lock:
+                    self.assertGreater(kd_srv.batch_calls, 0)
+                    self.assertGreater(kd_srv.decrypted_samples, 10)
+                    self.assertEqual(len(kd_srv.active_decrypt), 0, "decrypt session leaked")
+                    self.assertEqual(len(kd_srv.active_exchange), 0, "exchange session leaked")
+                    self.assertEqual(len(kd_srv.active_movie), 0, "movie_id session leaked")
+                with http_srv.lock:
+                    self.assertGreaterEqual(len(http_srv.ksm_requests), 1)
+                    sk = http_srv.ksm_requests[0]["fairplay-streaming-request"]["streaming-keys"][0]
+                    self.assertEqual(sk["uri"], "skd://test.apple.com/aac1")
+
+                # 5. Lossless ALAC end-to-end through MusicFairPlayController (real ALACSpecificConfig + CMSampleBuffer)
+                out_alac = subprocess.run(
+                    [
+                        str(binp),
+                        "controller_alac",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/ksm",
+                        f"{http_srv.base_url}/master.m3u8",
+                    ],
+                    env=env_auto,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn("ALAC_OK codec=alac", out_alac.stdout)
+                with kd_srv.lock:
+                    self.assertEqual(len(kd_srv.active_decrypt), 0)
+                    self.assertEqual(len(kd_srv.active_exchange), 0)
+                    self.assertEqual(len(kd_srv.active_movie), 0)
+            finally:
+                kd_srv.close()
+                http_srv.close()
 
 
 if __name__ == "__main__":

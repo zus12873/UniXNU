@@ -13,6 +13,7 @@
 #import <objc/runtime.h>
 
 #include "MusicEmeController.hpp"
+#include "MusicFairPlayController.hpp"
 
 #include <dirent.h>
 #include <errno.h>
@@ -34,25 +35,43 @@
 #include <string>
 #include <vector>
 
+@interface UniXNUBridgedTrackMeta : NSObject
+@property (nonatomic, copy) NSString *hlsUrl;
+@property (nonatomic, copy) NSString *certUrl;
+@property (nonatomic, copy) NSString *ksmUrl;
+@property (nonatomic, strong) id storeRequestContext;
+@property (nonatomic, assign) int64_t keyServerProtocolType;
+@end
+
+@implementation UniXNUBridgedTrackMeta
+@end
+
 namespace {
 
 const void *kBridgedAdamIDKey = &kBridgedAdamIDKey;
 const void *kBridgedDurationKey = &kBridgedDurationKey;
+const void *kBridgedTrackMetaKey = &kBridgedTrackMetaKey;
 const void *kITMPPlayerItemKey = &kITMPPlayerItemKey;
 
 thread_local __unsafe_unretained NSURL *tl_silentAssetOverrideURL = nil;
+thread_local __unsafe_unretained UniXNUBridgedTrackMeta *tl_capturedTrackMeta = nil;
 thread_local bool tl_forceUnbridged = false;
 thread_local int tl_internalSeekDepth = 0;
 
 struct ScopedSilentOverride {
     NSURL *held;
     __unsafe_unretained NSURL *prev;
-    explicit ScopedSilentOverride(NSURL *url) : held(url), prev(tl_silentAssetOverrideURL) {
+    UniXNUBridgedTrackMeta *heldMeta;
+    __unsafe_unretained UniXNUBridgedTrackMeta *prevMeta;
+    explicit ScopedSilentOverride(NSURL *url, UniXNUBridgedTrackMeta *meta)
+        : held(url), prev(tl_silentAssetOverrideURL), heldMeta(meta), prevMeta(tl_capturedTrackMeta) {
         tl_silentAssetOverrideURL = held;
+        tl_capturedTrackMeta = heldMeta;
         tl_forceUnbridged = false;
     }
     ~ScopedSilentOverride() {
         tl_silentAssetOverrideURL = prev;
+        tl_capturedTrackMeta = prevMeta;
     }
 };
 
@@ -85,6 +104,8 @@ std::atomic<bool> g_appFinishedLaunching{false};
 std::atomic<bool> g_terminating{false};
 std::atomic<bool> g_terminationStopSent{false};
 std::atomic<unixnu::music::MusicEmeController *> g_emePtr{nullptr};
+std::atomic<unixnu::music::MusicFairPlayController *> g_fpPtr{nullptr};
+std::atomic<int> g_backendMode{0}; // 0 = unset, 1 = FairPlay (Phase B), 2 = Widevine (EME)
 __unsafe_unretained dispatch_queue_t g_pollQueue = nil;
 __unsafe_unretained dispatch_source_t g_pollTimer = nil;
 
@@ -370,15 +391,69 @@ double monotonicSeconds() {
     return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
 
-unixnu::music::MusicEmeController &emeController() {
-    unixnu::music::MusicEmeController *existing = g_emePtr.load(std::memory_order_acquire);
-    if (existing) {
-        return *existing;
+std::string resolveCoreFpSocketPath() {
+    if (const char *v = getenv("UNIXNU_COREFP_SOCKET"); v && v[0] != '\0') {
+        return std::string(v);
+    }
+    return "/private/var/run/unixnu-corefp-helper.sock";
+}
+
+bool shouldSelectFairPlayBackend() {
+    if (const char *env = getenv("UNIXNU_MUSIC_BACKEND"); env && env[0] != '\0') {
+        if (strcasecmp(env, "widevine") == 0 || strcasecmp(env, "eme") == 0 || strcasecmp(env, "chrome") == 0) {
+            return false;
+        }
+        if (strcasecmp(env, "fairplay") == 0 || strcasecmp(env, "native") == 0 || strcasecmp(env, "phaseb") == 0) {
+            return true;
+        }
+    }
+    // Preserve backward compatibility with explicit Widevine CDP / FakeChrome harnesses when
+    // UNIXNU_MUSIC_BACKEND is not explicitly set.
+    if (const char *v = getenv("UNIXNU_MUSIC_EXTERNAL_CDP_HTTP"); v && v[0] != '\0') {
+        return false;
+    }
+    if (const char *v = getenv("UNIXNU_MUSIC_CHROME_BIN"); v && v[0] != '\0') {
+        return false;
+    }
+    // Default to native Phase B FairPlay when unixnu-corefp-helper reports kd_fps_decrypt ready;
+    // gracefully fall back to Widevine EME when proprietary CoreFP blobs are not staged.
+    return unixnu::music::probeCoreFpFairPlayAvailable(resolveCoreFpSocketPath(), 0.5);
+}
+
+int ensureBackendInitialized() {
+    int mode = g_backendMode.load(std::memory_order_acquire);
+    if (mode != 0) {
+        return mode;
     }
     UnfairLockGuard guard(g_emeInitLock);
-    existing = g_emePtr.load(std::memory_order_relaxed);
-    if (existing) {
-        return *existing;
+    mode = g_backendMode.load(std::memory_order_relaxed);
+    if (mode != 0) {
+        return mode;
+    }
+    if (shouldSelectFairPlayBackend()) {
+        unixnu::music::FairPlayConfig cfg;
+        cfg.corefpSocketPath = resolveCoreFpSocketPath();
+        if (const char *v = getenv("UNIXNU_MUSIC_FAIRPLAY_LOG"); v && v[0] != '\0') {
+            cfg.logPath = v;
+        }
+        if (const char *v = getenv("UNIXNU_MUSIC_QUALITY"); v && v[0] != '\0') {
+            cfg.qualityPreference = v;
+        }
+        if (const char *v = getenv("UNIXNU_MUSIC_TEST_CERT_URL"); v && v[0] != '\0') {
+            cfg.testCertUrl = v;
+        }
+        if (const char *v = getenv("UNIXNU_MUSIC_TEST_KSM_URL"); v && v[0] != '\0') {
+            cfg.testKsmHttpUrl = v;
+        }
+        if (const char *v = getenv("UNIXNU_MUSIC_FAIRPLAY_DISABLE_AUDIO"); v && strcmp(v, "1") == 0) {
+            cfg.disableAudioOutputForTesting = true;
+        }
+        auto *created = new unixnu::music::MusicFairPlayController(std::move(cfg));
+        created->setAppFinishedLaunching(g_appFinishedLaunching.load(std::memory_order_acquire));
+        g_fpPtr.store(created, std::memory_order_release);
+        g_backendMode.store(1, std::memory_order_release);
+        os_log(bridgeLog(), "MusicBridge selected native FairPlay Streaming backend (Phase B)");
+        return 1;
     }
     unixnu::music::EmeConfig cfg;
     if (const char *v = getenv("UNIXNU_MUSIC_SIDECAR_DIR"); v && v[0] != '\0') {
@@ -407,12 +482,77 @@ unixnu::music::MusicEmeController &emeController() {
     auto *created = new unixnu::music::MusicEmeController(std::move(cfg));
     created->setAppFinishedLaunching(g_appFinishedLaunching.load(std::memory_order_acquire));
     g_emePtr.store(created, std::memory_order_release);
-    return *created;
+    g_backendMode.store(2, std::memory_order_release);
+    os_log(bridgeLog(), "MusicBridge selected Widevine EME+MSE fallback backend");
+    return 2;
+}
+
+void backendWarmup() {
+    if (ensureBackendInitialized() == 1) {
+        g_fpPtr.load(std::memory_order_acquire)->warmup();
+    } else {
+        g_emePtr.load(std::memory_order_acquire)->warmup();
+    }
+}
+
+void backendLoadPlay(const unixnu::music::FairPlayTrackRequest &req) {
+    if (ensureBackendInitialized() == 1) {
+        g_fpPtr.load(std::memory_order_acquire)->loadPlay(req);
+    } else {
+        g_emePtr.load(std::memory_order_acquire)->loadPlay(req.adamId, req.startTimeSec, req.play, req.volume);
+    }
+}
+
+void backendPlay() {
+    if (ensureBackendInitialized() == 1) {
+        g_fpPtr.load(std::memory_order_acquire)->play();
+    } else {
+        g_emePtr.load(std::memory_order_acquire)->play();
+    }
+}
+
+void backendPause() {
+    if (ensureBackendInitialized() == 1) {
+        g_fpPtr.load(std::memory_order_acquire)->pause();
+    } else {
+        g_emePtr.load(std::memory_order_acquire)->pause();
+    }
+}
+
+void backendSeek(double sec) {
+    if (ensureBackendInitialized() == 1) {
+        g_fpPtr.load(std::memory_order_acquire)->seek(sec);
+    } else {
+        g_emePtr.load(std::memory_order_acquire)->seek(sec);
+    }
+}
+
+void backendSetVolume(double vol) {
+    if (ensureBackendInitialized() == 1) {
+        g_fpPtr.load(std::memory_order_acquire)->setVolume(vol);
+    } else {
+        g_emePtr.load(std::memory_order_acquire)->setVolume(vol);
+    }
+}
+
+void backendStop() {
+    if (ensureBackendInitialized() == 1) {
+        g_fpPtr.load(std::memory_order_acquire)->stop();
+    } else {
+        g_emePtr.load(std::memory_order_acquire)->stop();
+    }
+}
+
+unixnu::music::EmeStateSnapshot backendGetState() {
+    if (ensureBackendInitialized() == 1) {
+        return g_fpPtr.load(std::memory_order_acquire)->getState();
+    }
+    return g_emePtr.load(std::memory_order_acquire)->getState();
 }
 
 // Synchronous teardown on Music.app termination (NSApplicationWillTerminateNotification or atexit).
-// Stops playback and reaps the spawned headless Chrome process group synchronously (< 100 ms) so
-// zero Chrome or helper processes survive Music.app exit.
+// Stops playback and reaps any active controller synchronously (< 100 ms) so
+// zero Chrome or helper sessions survive Music.app exit.
 void sendTerminationStopOnce() {
     g_terminating.store(true, std::memory_order_release);
     bool expected = false;
@@ -426,6 +566,9 @@ void sendTerminationStopOnce() {
         g_lastSentPlaying = false;
         g_playMismatchSinceMono = 0.0;
         clearPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked());
+    }
+    if (unixnu::music::MusicFairPlayController *fp = g_fpPtr.load(std::memory_order_acquire)) {
+        fp->shutdown();
     }
     if (unixnu::music::MusicEmeController *ctrl = g_emePtr.load(std::memory_order_acquire)) {
         ctrl->shutdown();
@@ -674,6 +817,42 @@ void swz_ITMP_prepareProtected(id self, SEL _cmd) {
     g_orig_ITMP_prepareProtected(self, _cmd);
 }
 
+id safeReadObjIvar(id obj, const char *ivarName) {
+    if (!obj || !ivarName) {
+        return nil;
+    }
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    if (!iv) {
+        return nil;
+    }
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (!enc || enc[0] != '@') {
+        return nil;
+    }
+    return object_getIvar(obj, iv);
+}
+
+void captureHlsDictIntoMeta(id dictObj, UniXNUBridgedTrackMeta *meta) {
+    if (!meta || ![dictObj isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSDictionary *d = static_cast<NSDictionary *>(dictObj);
+    auto pickStr = [&](NSArray<NSString *> *keys) -> NSString * {
+        for (NSString *k in keys) {
+            id v = d[k];
+            if ([v isKindOfClass:[NSURL class]]) return static_cast<NSURL *>(v).absoluteString;
+            if ([v isKindOfClass:[NSString class]] && static_cast<NSString *>(v).length > 0) return static_cast<NSString *>(v);
+        }
+        return nil;
+    };
+    if (meta.certUrl.length == 0) {
+        meta.certUrl = pickStr(@[@"hls-key-cert-url", @"mp-hls-key-cert-url", @"keyCertificateURL"]);
+    }
+    if (meta.ksmUrl.length == 0) {
+        meta.ksmUrl = pickStr(@[@"hls-key-server-url", @"mp-hls-key-server-url", @"keyServerURL"]);
+    }
+}
+
 void swz_ITAVAsset_loadAVAsset(id self, SEL _cmd) {
     if (tl_silentAssetOverrideURL != nil) {
         NSURL *origURL = coerceAssetURL(invokeObjSelector(self, sel_registerName("assetURL")));
@@ -684,6 +863,12 @@ void swz_ITAVAsset_loadAVAsset(id self, SEL _cmd) {
                 g_orig_ITAVAsset_loadAVAsset(self, _cmd);
                 return;
             }
+        }
+        if (tl_capturedTrackMeta != nil) {
+            if (origURL != nil && origURL.absoluteString.length > 0) {
+                tl_capturedTrackMeta.hlsUrl = origURL.absoluteString;
+            }
+            captureHlsDictIntoMeta(invokeObjSelector(self, sel_registerName("hlsMetadataDict")), tl_capturedTrackMeta);
         }
         AVURLAsset *silentAsset = [AVURLAsset URLAssetWithURL:tl_silentAssetOverrideURL options:nil];
         if (silentAsset != nil && [self respondsToSelector:sel_registerName("setAvAsset:")]) {
@@ -721,13 +906,53 @@ void swz_ITMP_createAVAsset(id self, SEL _cmd) {
         g_orig_ITMP_createAVAsset(self, _cmd);
         return;
     }
-    ScopedSilentOverride scope(silentURL);
+    UniXNUBridgedTrackMeta *meta = [[UniXNUBridgedTrackMeta alloc] init];
+    ScopedSilentOverride scope(silentURL, meta);
     g_orig_ITMP_createAVAsset(self, _cmd);
     if (tl_forceUnbridged) {
         objc_setAssociatedObject(self, kBridgedAdamIDKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     } else {
+        if (meta.hlsUrl.length == 0) {
+            id itav = invokeObjSelector(self, sel_registerName("itavAsset"));
+            NSURL *u = coerceAssetURL(invokeObjSelector(itav, sel_registerName("assetURL")));
+            if (u && u.absoluteString.length > 0) {
+                meta.hlsUrl = u.absoluteString;
+            }
+            captureHlsDictIntoMeta(invokeObjSelector(itav, sel_registerName("hlsMetadataDict")), meta);
+        }
+        id ctx = safeReadObjIvar(self, "_storeRequestContext");
+        if (ctx) {
+            meta.storeRequestContext = ctx;
+        }
+        objc_setAssociatedObject(self, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(self, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+}
+
+void syncTrackMetaToPlayerItem(id item, AVPlayerItem *pi) {
+    if (!item || !pi) {
+        return;
+    }
+    UniXNUBridgedTrackMeta *meta = objc_getAssociatedObject(item, kBridgedTrackMetaKey);
+    if (!meta) {
+        meta = [[UniXNUBridgedTrackMeta alloc] init];
+    }
+    if (meta.hlsUrl.length == 0) {
+        id itav = invokeObjSelector(item, sel_registerName("itavAsset"));
+        NSURL *u = coerceAssetURL(invokeObjSelector(itav, sel_registerName("assetURL")));
+        if (u && u.absoluteString.length > 0) {
+            meta.hlsUrl = u.absoluteString;
+        }
+        captureHlsDictIntoMeta(invokeObjSelector(itav, sel_registerName("hlsMetadataDict")), meta);
+    }
+    if (!meta.storeRequestContext) {
+        id ctx = safeReadObjIvar(item, "_storeRequestContext");
+        if (ctx) {
+            meta.storeRequestContext = ctx;
+        }
+    }
+    objc_setAssociatedObject(item, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(pi, kBridgedTrackMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 void swz_ITMP_createAVPlayerItem(id self, SEL _cmd) {
@@ -746,6 +971,7 @@ void swz_ITMP_createAVPlayerItem(id self, SEL _cmd) {
         if (dur) {
             objc_setAssociatedObject(pi, kBridgedDurationKey, dur, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        syncTrackMetaToPlayerItem(self, pi);
     }
 }
 
@@ -778,7 +1004,22 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay, 
         vol = g_desiredVolume;
     }
     if (!g_terminating.load(std::memory_order_acquire)) {
-        emeController().loadPlay(std::to_string(adamID), startSec, wantPlay, vol);
+        unixnu::music::FairPlayTrackRequest req;
+        req.adamId = std::to_string(adamID);
+        req.startTimeSec = startSec;
+        req.play = wantPlay;
+        req.volume = vol;
+        if (NSNumber *dur = objc_getAssociatedObject(pi, kBridgedDurationKey)) {
+            req.durationSec = dur.doubleValue;
+        }
+        if (UniXNUBridgedTrackMeta *meta = objc_getAssociatedObject(pi, kBridgedTrackMetaKey)) {
+            if (meta.hlsUrl.length > 0) req.hlsUrl = meta.hlsUrl.UTF8String;
+            if (meta.certUrl.length > 0) req.certUrl = meta.certUrl.UTF8String;
+            if (meta.ksmUrl.length > 0) req.ksmUrl = meta.ksmUrl.UTF8String;
+            req.keyServerProtocolType = meta.keyServerProtocolType;
+            req.storeRequestContext = meta.storeRequestContext;
+        }
+        backendLoadPlay(req);
     }
 }
 
@@ -804,12 +1045,13 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
             }
         }
         if (shouldStop && !g_terminating.load(std::memory_order_acquire)) {
-            emeController().stop();
+            backendStop();
         }
         return;
     }
     if (pi) {
         objc_setAssociatedObject(pi, kBridgedAdamIDKey, @(adamID), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        syncTrackMetaToPlayerItem(self, pi);
         double curSec = CMTimeGetSeconds(pi.currentTime);
         bool alreadyActive = false;
         bool wantPlay = false;
@@ -839,9 +1081,9 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
             activateBridgedPlayerItem(pi, adamID, wantPlay);
         } else if (needToggle && !g_terminating.load(std::memory_order_acquire)) {
             if (wantPlay) {
-                emeController().play();
+                backendPlay();
             } else {
-                emeController().pause();
+                backendPause();
             }
         }
     }
@@ -891,7 +1133,7 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
             }
         }
         if (shouldStop && !g_terminating.load(std::memory_order_acquire)) {
-            emeController().stop();
+            backendStop();
         }
         return;
     }
@@ -920,9 +1162,9 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
         activateBridgedPlayerItem(cur, adamID, playing);
     } else if (needToggle && !g_terminating.load(std::memory_order_acquire)) {
         if (playing) {
-            emeController().play();
+            backendPlay();
         } else {
-            emeController().pause();
+            backendPause();
         }
     }
 }
@@ -957,7 +1199,7 @@ void maybeStopOnObservedPlayerItemChange(AVPlayer *player, AVPlayerItem *prevIte
         }
     }
     if (shouldStop && !g_terminating.load(std::memory_order_acquire)) {
-        emeController().stop();
+        backendStop();
     }
 }
 
@@ -1020,7 +1262,7 @@ void forwardVolume(float vol) {
         }
     }
     if (!g_terminating.load(std::memory_order_acquire)) {
-        emeController().setVolume(clamped);
+        backendSetVolume(clamped);
     }
 }
 
@@ -1079,7 +1321,7 @@ void swz_AVPlayerItem_seek(id self, SEL _cmd, CMTime time, CMTime before, CMTime
         }
     }
     if (isActive && !g_terminating.load(std::memory_order_acquire)) {
-        emeController().seek(sec);
+        backendSeek(sec);
     }
 }
 
@@ -1100,7 +1342,7 @@ void pollSidecarAndSyncClock() {
         return;
     }
 
-    unixnu::music::EmeStateSnapshot st = emeController().getState();
+    unixnu::music::EmeStateSnapshot st = backendGetState();
     bool stateOk = st.ok;
     BOOL chromeReady = stateOk && st.chromeReady;
     BOOL authorized = stateOk && st.authorized;
@@ -1178,11 +1420,11 @@ void pollSidecarAndSyncClock() {
             }
         }
         if (act == PlayStateAction::Play && !g_terminating.load(std::memory_order_acquire)) {
-            os_log(bridgeLog(), "resend play for %lld: Music plays but the EME page is paused", (long long)activeAdam);
-            emeController().play();
+            os_log(bridgeLog(), "resend play for %lld: Music plays but the playback backend is paused", (long long)activeAdam);
+            backendPlay();
         } else if (act == PlayStateAction::Pause && !g_terminating.load(std::memory_order_acquire)) {
-            os_log(bridgeLog(), "resend pause for %lld: Music is paused but the EME page plays", (long long)activeAdam);
-            emeController().pause();
+            os_log(bridgeLog(), "resend pause for %lld: Music is paused but the playback backend plays", (long long)activeAdam);
+            backendPause();
         }
     }
 
@@ -1412,6 +1654,9 @@ void installMusicBridgeHooks() {
                         if (!g_appFinishedLaunching.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
                             return;
                         }
+                        if (unixnu::music::MusicFairPlayController *fp = g_fpPtr.load(std::memory_order_acquire)) {
+                            fp->setAppFinishedLaunching(true);
+                        }
                         if (unixnu::music::MusicEmeController *ctrl = g_emePtr.load(std::memory_order_acquire)) {
                             ctrl->setAppFinishedLaunching(true);
                         }
@@ -1423,7 +1668,7 @@ void installMusicBridgeHooks() {
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
                                        dispatch_get_main_queue(), ^{
                                            if (!g_terminating.load(std::memory_order_acquire)) {
-                                               emeController().warmup();
+                                               backendWarmup();
                                            }
                                        });
                     }];
@@ -1564,8 +1809,19 @@ extern "C" __attribute__((visibility("default"))) double unixnu_music_bridge_sam
 
 extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_warmup_for_testing(void) {
     if (!g_terminating.load(std::memory_order_acquire)) {
-        emeController().warmup();
+        backendWarmup();
     }
+}
+
+extern "C" __attribute__((visibility("default"))) const char *unixnu_music_bridge_backend_name_for_testing(void) {
+    return (ensureBackendInitialized() == 1) ? "fairplay" : "widevine";
+}
+
+extern "C" __attribute__((visibility("default"))) uint64_t unixnu_music_bridge_fairplay_enqueued_samples_for_testing(void) {
+    if (unixnu::music::MusicFairPlayController *fp = g_fpPtr.load(std::memory_order_acquire)) {
+        return fp->enqueuedSamplesCountForTesting();
+    }
+    return 0;
 }
 
 extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_spawned_chrome_pid_for_testing(void) {

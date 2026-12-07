@@ -59,6 +59,7 @@ def main() -> None:
             "CoreMedia",
             str(ROOT / "MusicBridge.mm"),
             str(ROOT / "MusicEmeController.mm"),
+            str(ROOT / "MusicFairPlayController.mm"),
             "-o",
             str(dylib),
         ],
