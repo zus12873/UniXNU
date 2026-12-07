@@ -2378,36 +2378,30 @@ static void handle_request(corefp_ipc_server_t *srv,
                 resp->status = COREFP_STATUS_NO_SESSION;
                 return;
             }
-            if (!req_payload || req->payload_len < 12u) {
+            // Request: u32 flags | u32 sample_len | u8 src_sample[sample_len]
+            // C ABI: KDDecryptOneSampleiTunes(decrypt_ctx, flags, const uint8_t *src, uint8_t *dst, uint32_t len)
+            if (!req_payload || req->payload_len < 8u) {
                 resp->status = COREFP_STATUS_INVALID_ARG;
                 return;
             }
             uint32_t flags = 0;
-            uint32_t iv_len = 0;
-            memcpy(&flags, req_payload, 4u);
-            memcpy(&iv_len, req_payload + 4u, 4u);
-            if (iv_len > 256u || iv_len > req->payload_len - 12u) {
-                resp->status = COREFP_STATUS_INVALID_ARG;
-                return;
-            }
-            const uint8_t *iv_ptr = iv_len > 0u ? (req_payload + 8u) : NULL;
-            size_t samp_off = 8u + (size_t)iv_len;
             uint32_t samp_len = 0;
-            memcpy(&samp_len, req_payload + samp_off, 4u);
-            if (samp_len == 0u || samp_off + 4u + (size_t)samp_len != (size_t)req->payload_len) {
+            memcpy(&flags, req_payload, 4u);
+            memcpy(&samp_len, req_payload + 4u, 4u);
+            if (samp_len == 0u || 8u + (size_t)samp_len != (size_t)req->payload_len) {
                 resp->status = COREFP_STATUS_INVALID_ARG;
                 return;
             }
-            uint8_t *out_buf = (uint8_t *)malloc(samp_len);
+            const uint8_t *src_ptr = req_payload + 8u;
+            uint8_t *out_buf = (uint8_t *)calloc(1u, samp_len);
             if (!out_buf) {
                 resp->status = COREFP_STATUS_INTERNAL_ERROR;
                 return;
             }
-            memcpy(out_buf, req_payload + samp_off + 4u, samp_len);
             int32_t rc = (int32_t)corefp_x18_call5(srv->fn_kd_decrypt_sample,
                                                    dec_sess->guest_ctx,
                                                    flags,
-                                                   (uintptr_t)iv_ptr,
+                                                   (uintptr_t)src_ptr,
                                                    (uintptr_t)out_buf,
                                                    samp_len);
             if (rc != 0) {
@@ -2441,6 +2435,7 @@ static void handle_request(corefp_ipc_server_t *srv,
                 resp->status = COREFP_STATUS_NO_SESSION;
                 return;
             }
+            // Request: u32 flags | u32 sample_count | (u32 sample_len | u8 src_sample[sample_len]) * sample_count
             if (!req_payload || req->payload_len < 8u) {
                 resp->status = COREFP_STATUS_INVALID_ARG;
                 return;
@@ -2457,18 +2452,10 @@ static void handle_request(corefp_ipc_server_t *srv,
             size_t off = 8u;
             size_t total_out = 0u;
             for (uint32_t i = 0; i < sample_count; ++i) {
-                if (off + 8u > (size_t)req->payload_len) {
+                if (off + 4u > (size_t)req->payload_len) {
                     resp->status = COREFP_STATUS_INVALID_ARG;
                     return;
                 }
-                uint32_t iv_len = 0;
-                memcpy(&iv_len, req_payload + off, 4u);
-                off += 4u;
-                if (iv_len > 256u || off + (size_t)iv_len + 4u > (size_t)req->payload_len) {
-                    resp->status = COREFP_STATUS_INVALID_ARG;
-                    return;
-                }
-                off += (size_t)iv_len;
                 uint32_t samp_len = 0;
                 memcpy(&samp_len, req_payload + off, 4u);
                 off += 4u;
@@ -2488,32 +2475,27 @@ static void handle_request(corefp_ipc_server_t *srv,
                 resp->status = COREFP_STATUS_INVALID_ARG;
                 return;
             }
-            uint8_t *out_buf = (uint8_t *)malloc(total_out);
+            uint8_t *out_buf = (uint8_t *)calloc(1u, total_out);
             if (!out_buf) {
                 resp->status = COREFP_STATUS_INTERNAL_ERROR;
                 return;
             }
-            // Pass 2: decrypt each sample in place inside out_buf.
+            // Pass 2: decrypt each sample from req_payload directly into out_buf.
             off = 8u;
             size_t out_off = 0u;
             for (uint32_t i = 0; i < sample_count; ++i) {
-                uint32_t iv_len = 0;
-                memcpy(&iv_len, req_payload + off, 4u);
-                off += 4u;
-                const uint8_t *iv_ptr = iv_len > 0u ? (req_payload + off) : NULL;
-                off += (size_t)iv_len;
                 uint32_t samp_len = 0;
                 memcpy(&samp_len, req_payload + off, 4u);
                 off += 4u;
+                const uint8_t *src = req_payload + off;
+                off += (size_t)samp_len;
                 memcpy(out_buf + out_off, &samp_len, 4u);
                 out_off += 4u;
                 uint8_t *dst = out_buf + out_off;
-                memcpy(dst, req_payload + off, samp_len);
-                off += (size_t)samp_len;
                 int32_t rc = (int32_t)corefp_x18_call5(srv->fn_kd_decrypt_sample,
                                                        dec_sess->guest_ctx,
                                                        flags,
-                                                       (uintptr_t)iv_ptr,
+                                                       (uintptr_t)src,
                                                        (uintptr_t)dst,
                                                        samp_len);
                 if (rc != 0) {
