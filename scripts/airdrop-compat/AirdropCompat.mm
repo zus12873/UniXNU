@@ -12,20 +12,24 @@
 //        "RPPairingDistributedActor-*") matches iCloud-synced SameAccountDevice (RPIdentity type 2)
 //        keys, suppressing the 6-digit AirDrop Code (< PairingMode AirDropUsable >) fallback.
 //
-// Solution (strictly scoped to /usr/libexec/rapportd + unregistered IDS + "RPPairing*" PairVerify):
+// Solution (strictly scoped to /usr/libexec/rapportd + unregistered IDS + RPPairing):
 //   1. Client & server RPPairing* PairVerify verification skips ONLY SameAccountDevice (type 2)
 //      identities (returning kNotFoundErr = -6727) while passing through all paired/ad-hoc/friend
 //      identities (Temporary=10, SessionPaired=13, AdHocPairedDevice=15, FriendDevice=6,
 //      PairedDevice=8), so unpaired same-Apple-ID peers surface for 6-digit AirDrop Code pairing
 //      and paired peers verify normally afterwards.
-//   2. Server RPPairing* PairVerifyServer (sessionType=4) substitutes ONLY iCloud-synced Self
-//      (RPIdentity type 1) M2 signatures with a persistent local-only Ed25519 keypair (stored
-//      locally with mode 0600, never synced to iCloud Keychain) while preserving TemporarySelf
-//      (RPIdentity type 14) signatures untouched, so same-Apple-ID MacBook/iPhone peers receive
-//      -6727 and surface the board in Finder/iOS AirDrop without breaking 6-digit temporary pairing.
-//   3. CLinkCnx-* (CompanionLink, AirPlay, HomePod), PairSetup (sessionType 1/2), iCloud Keychain,
-//      non-rapportd processes, and boards with registered com.apple.private.alloy.nearby are
-//      100% untouched.
+//   2. RPPairing's RPClient identity queries (getIdentitiesWithFlags:completion: /
+//      getIdentitiesWithCompletion:) and RPPairing* PairVerify (sessionType 3 & 4) sign handlers
+//      consistently substitute ONLY iCloud-synced Self (RPIdentity type 1) Ed25519 keys/signatures
+//      with a persistent local-only Ed25519 keypair (stored locally with mode 0600, never synced
+//      to iCloud Keychain) while preserving TemporarySelf (RPIdentity type 14) untouched. That way:
+//        - Pre-pairing M2 is unknown to same-Apple-ID peers -> -6727 -> surfaces Tablet in AirDrop;
+//        - 6-digit AirDrop Code pairing returns the matching local-only public key as AdHocPaired;
+//        - All subsequent sends in BOTH directions verify against that saved AdHocPaired key
+//          with zero code prompts and zero "Waiting..." stalls.
+//   3. CLinkCnx-* (CompanionLink, AirPlay, HomePod — which reads RPIdentityDaemon in-process and
+//      uses CLinkCnx-* labels), PairSetup (sessionType 1/2), iCloud Keychain, non-rapportd
+//      processes, and boards with registered com.apple.private.alloy.nearby are 100% untouched.
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
@@ -93,6 +97,9 @@ using VerifySignatureBlock = BOOL (^)(uint32_t flags,
                                       NSData *data,
                                       NSData *signature,
                                       NSError *__autoreleasing *outError);
+using GetIdentitiesCompletionBlock = void (^)(NSArray *identities, NSError *error);
+using RpClientGetIdentitiesFlagsFn = void (*)(id, SEL, unsigned int, id);
+using RpClientGetIdentitiesFn = void (*)(id, SEL, id);
 
 VoidNoArgFn g_origCuActivate = nullptr;
 VerifySigObjFn g_origRpVerifySignature = nullptr;
@@ -102,6 +109,8 @@ SignDataPtrFn g_origRpSignDataPtr = nullptr;
 IdNoArgFn g_origRpEdPKData = nullptr;
 SetIdFn g_origRpSetEdPKData = nullptr;
 IdNoArgFn g_origRpEdSKData = nullptr;
+RpClientGetIdentitiesFlagsFn g_origRpClientGetIdentitiesFlags = nullptr;
+RpClientGetIdentitiesFn g_origRpClientGetIdentities = nullptr;
 IdsInit1Fn g_origIdsInit1 = nullptr;
 IdsInit2IdFn g_origIdsInit2Id = nullptr;
 IdsInit2BoolFn g_origIdsInit2Bool = nullptr;
@@ -123,6 +132,8 @@ std::atomic<uint32_t> g_sameAccountSuppressedCount{0};
 std::atomic<uint32_t> g_serverLocalSignCount{0};
 std::atomic<uint32_t> g_serverTempSelfPassthroughCount{0};
 std::atomic<uint32_t> g_scopedSessionsCount{0};
+std::atomic<uint32_t> g_rpClientSelfSubstitutedCount{0};
+std::atomic<uint32_t> g_rpClientLogCount{0};
 
 os_unfair_lock g_keyLock = OS_UNFAIR_LOCK_INIT;
 os_unfair_lock g_idsLock = OS_UNFAIR_LOCK_INIT;
@@ -160,6 +171,7 @@ thread_local uint32_t t_rpPairingVerifyDepth = 0;
 thread_local uint32_t t_rpPairingServerSignDepth = 0;
 thread_local uint32_t t_internalCryptoDepth = 0;
 thread_local uint32_t t_idsInitDepth = 0;
+thread_local uint32_t t_rpClientGetDepth = 0;
 thread_local ServerSignOutcome t_serverSignOutcome = ServerSignOutcome::None;
 
 struct ScopedVerifyDepth {
@@ -181,6 +193,13 @@ struct ScopedIdsInitDepth {
     ~ScopedIdsInitDepth() { --t_idsInitDepth; }
     ScopedIdsInitDepth(const ScopedIdsInitDepth &) = delete;
     ScopedIdsInitDepth &operator=(const ScopedIdsInitDepth &) = delete;
+};
+
+struct ScopedRpClientGetDepth {
+    ScopedRpClientGetDepth() { ++t_rpClientGetDepth; }
+    ~ScopedRpClientGetDepth() { --t_rpClientGetDepth; }
+    ScopedRpClientGetDepth(const ScopedRpClientGetDepth &) = delete;
+    ScopedRpClientGetDepth &operator=(const ScopedRpClientGetDepth &) = delete;
 };
 
 struct ScopedServerSignScope {
@@ -738,7 +757,7 @@ id loadOrCreateLocalIdentityLocked(void) {
                 id loaded = buildAndVerifyRpIdentity(pk, sk);
                 if (loaded) {
                     objs.localIdentity = loaded;
-                    os_log_info(compatLog(), "loaded persistent local-only AirDrop Ed25519 identity");
+                    os_log(compatLog(), "loaded persistent local-only AirDrop Ed25519 identity");
                     return objs.localIdentity;
                 }
             } else {
@@ -783,9 +802,9 @@ id loadOrCreateLocalIdentityLocked(void) {
         bool saved = persistLocalKeyFile(keyPath, fileBuf, sizeof(fileBuf));
         secureZero(fileBuf, sizeof(fileBuf));
         if (saved) {
-            os_log_info(compatLog(), "generated and persisted local-only AirDrop Ed25519 identity");
+            os_log(compatLog(), "generated and persisted local-only AirDrop Ed25519 identity");
         } else {
-            os_log_info(compatLog(), "generated in-memory local-only AirDrop Ed25519 identity (persist skipped)");
+            os_log(compatLog(), "generated in-memory local-only AirDrop Ed25519 identity (persist skipped)");
         }
     }
 
@@ -836,8 +855,8 @@ BOOL signPtrWithLocalIdentity(const void *dataPtr,
 void noteServerLocalSign(void) {
     uint32_t count = g_serverLocalSignCount.fetch_add(1, std::memory_order_relaxed) + 1;
     if (count == 1) {
-        os_log_info(compatLog(),
-                    "substituted RPPairing PairVerifyServer Self (type 1) M2 signature with persistent local Ed25519");
+        os_log(compatLog(),
+               "substituted RPPairing PairVerify Self (type 1) signature with persistent local Ed25519");
     }
 }
 
@@ -846,6 +865,138 @@ int getRpIdentityType(id rpIdentity) {
         return 0;
     }
     return reinterpret_cast<IntNoArgFn>(objc_msgSend)(rpIdentity, @selector(type));
+}
+
+void rewriteRpClientIdentities(NSArray *identities, unsigned int flags, bool hasFlags) {
+    if (!isAirdropCompatActive() || !identities || ![identities isKindOfClass:[NSArray class]] ||
+        identities.count == 0) {
+        return;
+    }
+    id localIdent = nil;
+    NSData *localPk = nil;
+    NSData *localSk = nil;
+    uint32_t selfRewritten = 0;
+    uint32_t selfWithSk = 0;
+    uint32_t tempSelfObserved = 0;
+
+    ScopedInternalCrypto internalGuard;
+    for (id ident in identities) {
+        if (!ident || ![ident respondsToSelector:@selector(type)]) {
+            continue;
+        }
+        int identType = getRpIdentityType(ident);
+        if (identType == kRPIdentityTypeTemporarySelf) {
+            if ([ident respondsToSelector:@selector(edPKData)]) {
+                id pk = g_origRpEdPKData ? g_origRpEdPKData(ident, @selector(edPKData))
+                                         : reinterpret_cast<IdNoArgFn>(objc_msgSend)(ident, @selector(edPKData));
+                if ([pk isKindOfClass:[NSData class]]) {
+                    recordObservedTempSelfPK(static_cast<NSData *>(pk));
+                    ++tempSelfObserved;
+                }
+            }
+            continue;
+        }
+        if (identType != kRPIdentityTypeSelf) {
+            continue;
+        }
+        if (!localIdent) {
+            localIdent = getLocalSigningIdentity();
+            if (localIdent) {
+                id pkObj = g_origRpEdPKData ? g_origRpEdPKData(localIdent, @selector(edPKData))
+                                            : reinterpret_cast<IdNoArgFn>(objc_msgSend)(localIdent, @selector(edPKData));
+                id skObj = g_origRpEdSKData ? g_origRpEdSKData(localIdent, @selector(edSKData))
+                                            : reinterpret_cast<IdNoArgFn>(objc_msgSend)(localIdent, @selector(edSKData));
+                if ([pkObj isKindOfClass:[NSData class]] && static_cast<NSData *>(pkObj).length == kEd25519KeyLen &&
+                    [skObj isKindOfClass:[NSData class]] && static_cast<NSData *>(skObj).length == kEd25519KeyLen) {
+                    localPk = static_cast<NSData *>(pkObj);
+                    localSk = static_cast<NSData *>(skObj);
+                }
+            }
+        }
+        if (!localPk || !localSk) {
+            continue;
+        }
+
+        // Only replace keys that were already populated on this fresh XPC-decoded RPIdentity copy;
+        // never leak localSk into a public-only query where edSKData is nil.
+        bool changed = false;
+        if ([ident respondsToSelector:@selector(edPKData)] && [ident respondsToSelector:@selector(setEdPKData:)]) {
+            id origPk = g_origRpEdPKData ? g_origRpEdPKData(ident, @selector(edPKData))
+                                         : reinterpret_cast<IdNoArgFn>(objc_msgSend)(ident, @selector(edPKData));
+            if ([origPk isKindOfClass:[NSData class]] && static_cast<NSData *>(origPk).length == kEd25519KeyLen) {
+                if (g_origRpSetEdPKData) {
+                    g_origRpSetEdPKData(ident, @selector(setEdPKData:), localPk);
+                } else {
+                    reinterpret_cast<SetIdFn>(objc_msgSend)(ident, @selector(setEdPKData:), localPk);
+                }
+                changed = true;
+            }
+        }
+        if ([ident respondsToSelector:@selector(edSKData)] && [ident respondsToSelector:@selector(setEdSKData:)]) {
+            id origSk = g_origRpEdSKData ? g_origRpEdSKData(ident, @selector(edSKData))
+                                         : reinterpret_cast<IdNoArgFn>(objc_msgSend)(ident, @selector(edSKData));
+            if ([origSk isKindOfClass:[NSData class]] && static_cast<NSData *>(origSk).length == kEd25519KeyLen) {
+                reinterpret_cast<SetIdFn>(objc_msgSend)(ident, @selector(setEdSKData:), localSk);
+                ++selfWithSk;
+                changed = true;
+            }
+        }
+        if (changed) {
+            ++selfRewritten;
+            g_rpClientSelfSubstitutedCount.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    if (selfRewritten > 0 || tempSelfObserved > 0) {
+        uint32_t logIdx = g_rpClientLogCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (logIdx <= 4) {
+            os_log(compatLog(),
+                   "RPClient getIdentities rewrite: hasFlags=%{public}d flags=0x%{public}x total=%{public}lu "
+                   "selfSub=%{public}u selfWithSk=%{public}u tempSelfObs=%{public}u",
+                   hasFlags ? 1 : 0, flags, static_cast<unsigned long>(identities.count), selfRewritten, selfWithSk,
+                   tempSelfObserved);
+        }
+    }
+}
+
+void swizzled_rpClientGetIdentitiesFlags(id self, SEL _cmd, unsigned int flags, id completionObj) {
+    if (!g_origRpClientGetIdentitiesFlags) {
+        return;
+    }
+    if (t_rpClientGetDepth > 0 || !completionObj || !isAirdropCompatActive()) {
+        ScopedRpClientGetDepth depthGuard;
+        g_origRpClientGetIdentitiesFlags(self, _cmd, flags, completionObj);
+        return;
+    }
+    GetIdentitiesCompletionBlock origCompletion = [static_cast<GetIdentitiesCompletionBlock>(completionObj) copy];
+    GetIdentitiesCompletionBlock wrappedCompletion = ^(NSArray *identities, NSError *error) {
+        if (!error && identities) {
+            rewriteRpClientIdentities(identities, flags, true);
+        }
+        origCompletion(identities, error);
+    };
+    ScopedRpClientGetDepth depthGuard;
+    g_origRpClientGetIdentitiesFlags(self, _cmd, flags, wrappedCompletion);
+}
+
+void swizzled_rpClientGetIdentities(id self, SEL _cmd, id completionObj) {
+    if (!g_origRpClientGetIdentities) {
+        return;
+    }
+    if (t_rpClientGetDepth > 0 || !completionObj || !isAirdropCompatActive()) {
+        ScopedRpClientGetDepth depthGuard;
+        g_origRpClientGetIdentities(self, _cmd, completionObj);
+        return;
+    }
+    GetIdentitiesCompletionBlock origCompletion = [static_cast<GetIdentitiesCompletionBlock>(completionObj) copy];
+    GetIdentitiesCompletionBlock wrappedCompletion = ^(NSArray *identities, NSError *error) {
+        if (!error && identities) {
+            rewriteRpClientIdentities(identities, 0u, false);
+        }
+        origCompletion(identities, error);
+    };
+    ScopedRpClientGetDepth depthGuard;
+    g_origRpClientGetIdentities(self, _cmd, wrappedCompletion);
 }
 
 bool shouldSuppressVerifyIdentity(id rpIdentity) {
@@ -858,8 +1009,8 @@ BOOL swizzled_rpVerifySignature(id self, SEL _cmd, NSData *signature, NSData *da
         if (identType == kRPIdentityTypeSameAccountDevice) {
             uint32_t count = g_sameAccountSuppressedCount.fetch_add(1, std::memory_order_relaxed) + 1;
             if (count == 1) {
-                os_log_info(compatLog(),
-                            "suppressed SameAccountDevice RPIdentity match during RPPairing PairVerify -> -6727");
+                os_log(compatLog(),
+                       "suppressed SameAccountDevice RPIdentity match during RPPairing PairVerify -> -6727");
             }
             if (error) {
                 *error = makeNotFoundError();
@@ -868,8 +1019,8 @@ BOOL swizzled_rpVerifySignature(id self, SEL _cmd, NSData *signature, NSData *da
         }
         BOOL ok = g_origRpVerifySignature ? g_origRpVerifySignature(self, _cmd, signature, data, error) : NO;
         if (ok && (identType == 10 || identType == 13 || identType == 15)) {
-            os_log_info(compatLog(), "passed through paired RPIdentity type=%{public}d during RPPairing PairVerify",
-                        identType);
+            os_log(compatLog(), "passed through paired RPIdentity type=%{public}d during RPPairing PairVerify",
+                   identType);
         }
         return ok;
     }
@@ -888,8 +1039,8 @@ BOOL swizzled_rpVerifySignaturePtr(id self,
         if (identType == kRPIdentityTypeSameAccountDevice) {
             uint32_t count = g_sameAccountSuppressedCount.fetch_add(1, std::memory_order_relaxed) + 1;
             if (count == 1) {
-                os_log_info(compatLog(),
-                            "suppressed SameAccountDevice RPIdentity ptr match during RPPairing PairVerify -> -6727");
+                os_log(compatLog(),
+                       "suppressed SameAccountDevice RPIdentity ptr match during RPPairing PairVerify -> -6727");
             }
             if (error) {
                 *error = makeNotFoundError();
@@ -900,8 +1051,8 @@ BOOL swizzled_rpVerifySignaturePtr(id self,
                       ? g_origRpVerifySignaturePtr(self, _cmd, sigPtr, sigLen, dataPtr, dataLen, error)
                       : NO;
         if (ok && (identType == 10 || identType == 13 || identType == 15)) {
-            os_log_info(compatLog(), "passed through paired RPIdentity ptr type=%{public}d during RPPairing PairVerify",
-                        identType);
+            os_log(compatLog(), "passed through paired RPIdentity ptr type=%{public}d during RPPairing PairVerify",
+                   identType);
         }
         return ok;
     }
@@ -1065,11 +1216,13 @@ void swizzled_cuActivate(id self, SEL _cmd) {
             reinterpret_cast<SetIdFn>(objc_msgSend)(self, @selector(setVerifySignatureHandler:), wrappedVerify);
         }
 
-        // 2. Wrap signDataHandler ONLY for RPPairing* PairVerifyServer (4) so iCloud-synced Self
-        //    (type 1) M2 signatures are replaced with our persistent local-only Ed25519 key while
-        //    TemporarySelf (type 14) signatures are preserved untouched. PairVerifyClient (3) M3
-        //    stays unwrapped because M3 only runs after M2 matched a non-SameAccountDevice peer.
-        if (sessionType == kCUPairingSessionTypePairVerifyServer) {
+        // 2. Wrap signDataHandler for BOTH RPPairing* PairVerifyServer (4, M2) and PairVerifyClient
+        //    (3, M3) so iCloud-synced Self (type 1) signatures consistently use our persistent
+        //    local-only Ed25519 key (matching the public key returned by RPClient getIdentities
+        //    during 6-digit AirDrop Code pairing) while TemporarySelf (type 14) passes through
+        //    untouched. CLinkCnx-* / AirPlay / PairSetup are never scoped here.
+        if (sessionType == kCUPairingSessionTypePairVerifyServer ||
+            sessionType == kCUPairingSessionTypePairVerifyClient) {
             id signObj = reinterpret_cast<IdNoArgFn>(objc_msgSend)(self, @selector(signDataHandler));
             if (signObj) {
                 SignDataBlock origSign = [static_cast<SignDataBlock>(signObj) copy];
@@ -1091,8 +1244,8 @@ void swizzled_cuActivate(id self, SEL _cmd) {
                     if (outcome == ServerSignOutcome::TempSelfPassthrough) {
                         uint32_t n = g_serverTempSelfPassthroughCount.fetch_add(1, std::memory_order_relaxed) + 1;
                         if (n == 1) {
-                            os_log_info(compatLog(),
-                                        "preserved TemporarySelf (type 14) M2 signature during RPPairing PairVerifyServer");
+                            os_log(compatLog(),
+                                   "preserved TemporarySelf (type 14) signature during RPPairing PairVerify");
                         }
                         return origResult;
                     }
@@ -1109,8 +1262,8 @@ void swizzled_cuActivate(id self, SEL _cmd) {
                     if (signatureMatchesObservedTempSelf(origResult, data)) {
                         uint32_t n = g_serverTempSelfPassthroughCount.fetch_add(1, std::memory_order_relaxed) + 1;
                         if (n == 1) {
-                            os_log_info(compatLog(),
-                                        "preserved cached TemporarySelf (type 14) M2 signature during RPPairing PairVerifyServer");
+                            os_log(compatLog(),
+                                   "preserved cached TemporarySelf (type 14) signature during RPPairing PairVerify");
                         }
                         return origResult;
                     }
@@ -1202,10 +1355,18 @@ bool installAirdropCompatHooks(void) {
         (void)swizzleMethod(rpIdCls, @selector(setEdPKData:), swizzled_rpSetEdPKData, &g_origRpSetEdPKData);
         ok = swizzleMethod(rpIdCls, @selector(edSKData), swizzled_rpEdSKData, &g_origRpEdSKData) && ok;
 
+        Class rpClientCls = objc_getClass("RPClient");
+        if (rpClientCls) {
+            (void)swizzleMethod(rpClientCls, @selector(getIdentitiesWithFlags:completion:),
+                                swizzled_rpClientGetIdentitiesFlags, &g_origRpClientGetIdentitiesFlags);
+            (void)swizzleMethod(rpClientCls, @selector(getIdentitiesWithCompletion:), swizzled_rpClientGetIdentities,
+                                &g_origRpClientGetIdentities);
+        }
+
         if (ok) {
             installIdsObserverHooks();
             g_hooksInstalled.store(true, std::memory_order_release);
-            os_log_info(compatLog(), "installed rapportd same-Apple-ID AirDrop compatibility hooks");
+            os_log(compatLog(), "installed rapportd same-Apple-ID AirDrop compatibility hooks");
         } else {
             os_log_error(compatLog(), "failed to install one or more rapportd AirDrop compatibility hooks");
         }
@@ -1322,6 +1483,17 @@ extern "C" __attribute__((visibility("default"))) uint32_t unixnu_airdrop_compat
 extern "C" __attribute__((visibility("default"))) uint32_t unixnu_airdrop_compat_scoped_sessions_count_for_testing(
     void) {
     return g_scopedSessionsCount.load(std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) uint32_t
+unixnu_airdrop_compat_rpclient_self_substituted_count_for_testing(void) {
+    return g_rpClientSelfSubstitutedCount.load(std::memory_order_relaxed);
+}
+
+extern "C" __attribute__((visibility("default"))) void unixnu_airdrop_compat_rewrite_rpclient_identities_for_testing(
+    NSArray *identities,
+    unsigned int flags) {
+    rewriteRpClientIdentities(identities, flags, true);
 }
 
 extern "C" __attribute__((visibility("default"))) int unixnu_airdrop_compat_is_active_for_testing(void) {

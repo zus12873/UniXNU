@@ -43,6 +43,8 @@ extern "C" uint32_t unixnu_airdrop_compat_suppressed_count_for_testing(void);
 extern "C" uint32_t unixnu_airdrop_compat_server_sign_count_for_testing(void);
 extern "C" uint32_t unixnu_airdrop_compat_temp_self_passthrough_count_for_testing(void);
 extern "C" uint32_t unixnu_airdrop_compat_scoped_sessions_count_for_testing(void);
+extern "C" uint32_t unixnu_airdrop_compat_rpclient_self_substituted_count_for_testing(void);
+extern "C" void unixnu_airdrop_compat_rewrite_rpclient_identities_for_testing(NSArray *identities, unsigned int flags);
 extern "C" int unixnu_airdrop_compat_is_active_for_testing(void);
 extern "C" int unixnu_airdrop_compat_hooks_installed_for_testing(void);
 
@@ -337,16 +339,30 @@ int main(int argc, char **argv) {
         }
 
         // 3. RPPairingClient passes through ALL non-SameAccountDevice paired types even with SameAccountDevice present
+        //    and signs M3 symmetrically with local Ed25519 for Self (type 1) while preserving TemporarySelf (14).
         {
+            NSData *localPK = unixnu_airdrop_compat_copy_local_public_key_for_testing();
+            assert(localPK != nil && localPK.length == 32);
+            id peerHoldingLocalPK = makeRpVerifyOnly(15, localPK);
+
             NSArray *pairedTypes = @[peerTemp, peerAdHoc, peerSession, peerFriend, peerPaired];
             for (id paired in pairedTypes) {
                 HandshakeResult r = runPairVerify(@"RPPairingClient", @"RemotePeer", @[peerSameAcct, paired],
-                                                  tabletSelf, paired, @[tabletSelf], false, 0);
+                                                  tabletSelf, paired, @[peerHoldingLocalPK], false, 0);
                 assert(r.clientErrCode == 0);
                 assert(r.serverErrCode == 0);
                 assert(r.clientSawNilEdPKOnSameAcct);
                 assert(r.clientSawValidEdPKOnPaired);
             }
+
+            // RPPairingClient M3 with TemporarySelf (14) must pass through untouched
+            NSData *tempSelfPK = ((NSData *(*)(id, SEL))objc_msgSend)(tabletTempSelf, sel_registerName("edPKData"));
+            id peerHoldingTempSelf = makeRpVerifyOnly(15, tempSelfPK);
+            uint32_t tmpBefore = unixnu_airdrop_compat_temp_self_passthrough_count_for_testing();
+            HandshakeResult rTmpClient = runPairVerify(@"RPPairingClient", @"RemotePeer", @[peerSameAcct, peerAdHoc],
+                                                       tabletTempSelf, peerAdHoc, @[peerHoldingTempSelf], false, 0);
+            assert(rTmpClient.clientErrCode == 0 && rTmpClient.serverErrCode == 0);
+            assert(unixnu_airdrop_compat_temp_self_passthrough_count_for_testing() == tmpBefore + 1);
         }
 
         // 4. RPPairingDistributedActor-* server local Ed25519 signing for Self (type 1) across all 4 sign modes
@@ -643,6 +659,84 @@ int main(int argc, char **argv) {
             assert(selfOk == YES);
         }
 
+        // 5e. End-to-end 2-round Same-Apple-ID lifecycle via RPClient getIdentities:
+        //   - Round 1 (unpaired): MacBook holding only iCloud Self PK fails M2 with -6727 -> triggers 6-digit Code;
+        //   - 6-digit Code: Tablet RPPairing returns RPClient-fetched Self PK -> MacBook saves it as AdHocPairedDevice;
+        //   - Round 2 (post-pairing, 2nd+ send): BOTH MacBook -> Tablet (PairVerifyServer M2) AND Tablet -> MacBook
+        //     (PairVerifyClient M3) succeed without re-entering 6-digit Code, while public-only Self never leaks SK,
+        //     TemporarySelf (14) stays untouched, and in-process CLinkCnx-* Self stays iCloud-original.
+        {
+            NSData *localPK = unixnu_airdrop_compat_copy_local_public_key_for_testing();
+            assert(localPK != nil && localPK.length == 32);
+
+            id xpcSelfCopy = makeRpIdentity(1);       // fresh XPC-decoded copy with PK + SK
+            NSData *origIcloudSelfPK = [((NSData *(*)(id, SEL))objc_msgSend)(xpcSelfCopy, sel_registerName("edPKData")) copy];
+            NSData *origIcloudSelfSK = [((NSData *(*)(id, SEL))objc_msgSend)(xpcSelfCopy, sel_registerName("edSKData")) copy];
+            id xpcSelfPubOnly = makeRpVerifyOnly(1, origIcloudSelfPK);  // edSKData == nil
+            id xpcTempSelf = makeRpIdentity(14);
+            NSData *origTempSelfPK = [((NSData *(*)(id, SEL))objc_msgSend)(xpcTempSelf, sel_registerName("edPKData")) copy];
+            id xpcPeerSameAcct = makeRpVerifyOnly(2, sameAcctPK);
+
+            uint32_t subBefore = unixnu_airdrop_compat_rpclient_self_substituted_count_for_testing();
+            NSArray *returned = @[xpcSelfCopy, xpcSelfPubOnly, xpcTempSelf, xpcPeerSameAcct];
+            unixnu_airdrop_compat_rewrite_rpclient_identities_for_testing(returned, 0x1u);
+            assert(unixnu_airdrop_compat_rpclient_self_substituted_count_for_testing() == subBefore + 2);
+
+            // Full Self copy has localPK + localSK; public-only Self has localPK and nil SK (no SK leak!).
+            NSData *rewrittenPK = ((NSData *(*)(id, SEL))objc_msgSend)(xpcSelfCopy, sel_registerName("edPKData"));
+            NSData *rewrittenSK = ((NSData *(*)(id, SEL))objc_msgSend)(xpcSelfCopy, sel_registerName("edSKData"));
+            assert([rewrittenPK isEqualToData:localPK]);
+            assert(rewrittenSK != nil && rewrittenSK.length == 32 && ![rewrittenSK isEqualToData:origIcloudSelfSK]);
+
+            NSData *pubOnlyPK = ((NSData *(*)(id, SEL))objc_msgSend)(xpcSelfPubOnly, sel_registerName("edPKData"));
+            NSData *pubOnlySK = ((NSData *(*)(id, SEL))objc_msgSend)(xpcSelfPubOnly, sel_registerName("edSKData"));
+            assert([pubOnlyPK isEqualToData:localPK]);
+            assert(pubOnlySK == nil);
+
+            // TemporarySelf (14) and SameAccountDevice (2) must remain untouched; TempSelf PK recorded for fallback.
+            NSData *tempPKAfter = ((NSData *(*)(id, SEL))objc_msgSend)(xpcTempSelf, sel_registerName("edPKData"));
+            assert([tempPKAfter isEqualToData:origTempSelfPK]);
+            NSData *samePKAfter = ((NSData *(*)(id, SEL))objc_msgSend)(xpcPeerSameAcct, sel_registerName("edPKData"));
+            assert([samePKAfter isEqualToData:sameAcctPK]);
+
+            // Round 1 (unpaired MacBook -> Tablet): MacBook holds only Tablet's iCloud Self -> -6727
+            id macHoldingOldIcloudSelf = makeRpVerifyOnly(2, origIcloudSelfPK);
+            HandshakeResult rPre = runPairVerify(@"RemoteMacClient", @"RPPairingDistributedActor-R1",
+                                                 @[macHoldingOldIcloudSelf], peerSameAcct, xpcSelfCopy, @[peerAdHoc],
+                                                 false, 0);
+            assert(rPre.clientErrCode == -6727);
+
+            // 6-digit Code succeeds: MacBook saves rewrittenPK (from xpcSelfCopy) as AdHocPairedDevice!
+            id macSavedAdHocForTablet = makeRpVerifyOnly(15, rewrittenPK);
+
+            // Round 2a (2nd+ send MacBook -> Tablet): PairVerifyServer M2 matches macSavedAdHocForTablet!
+            HandshakeResult r2MacToTab = runPairVerify(@"RemoteMacClient", @"RPPairingDistributedActor-R2",
+                                                       @[macHoldingOldIcloudSelf, macSavedAdHocForTablet], peerAdHoc,
+                                                       xpcSelfCopy, @[peerSameAcct, peerAdHoc], false, 0);
+            assert(r2MacToTab.clientErrCode == 0 && r2MacToTab.serverErrCode == 0);
+
+            // Round 2b (2nd+ send Tablet -> MacBook): PairVerifyClient skips SameAccount, verifies peerAdHoc M2,
+            // and signs M3 with localSK matching macSavedAdHocForTablet!
+            HandshakeResult r2TabToMac = runPairVerify(@"RPPairingClient", @"RemoteMacServer",
+                                                       @[peerSameAcct, peerAdHoc], xpcSelfCopy, peerAdHoc,
+                                                       @[macHoldingOldIcloudSelf, macSavedAdHocForTablet], false, 0);
+            assert(r2TabToMac.clientErrCode == 0 && r2TabToMac.serverErrCode == 0);
+
+            // Round 2c: Also verify real in-process tabletSelf (never passed through RPClient) stays untouched for CLinkCnx-*
+            HandshakeResult rClinkIntact = runPairVerify(@"CLinkCnx-777", @"CLinkCnx-778", @[peerSameAcct],
+                                                         tabletSelf, peerSameAcct, @[tabletSelf], false, 0);
+            assert(rClinkIntact.clientErrCode == 0 && rClinkIntact.serverErrCode == 0);
+
+            // Stand-down check: when IDS is registered, RPClient rewrite must be a complete no-op.
+            id xpcSelfWhenIdsOn = makeRpIdentity(1);
+            NSData *idsOnOrigPK = [((NSData *(*)(id, SEL))objc_msgSend)(xpcSelfWhenIdsOn, sel_registerName("edPKData")) copy];
+            unixnu_airdrop_compat_set_nearby_ids_registered_for_testing(1);
+            unixnu_airdrop_compat_rewrite_rpclient_identities_for_testing(@[xpcSelfWhenIdsOn], 0x1u);
+            unixnu_airdrop_compat_set_nearby_ids_registered_for_testing(0);
+            NSData *idsOnPKAfter = ((NSData *(*)(id, SEL))objc_msgSend)(xpcSelfWhenIdsOn, sel_registerName("edPKData"));
+            assert([idsOnPKAfter isEqualToData:idsOnOrigPK]);
+        }
+
         // 6. Key file persistence, 0600 permissions, corruption recovery, and read-only path fallback
         {
             const char *keyPath = getenv("UNIXNU_AIRDROP_COMPAT_KEY_PATH");
@@ -767,11 +861,12 @@ int main(int argc, char **argv) {
             assert(unixnu_airdrop_compat_is_active_for_testing() == 1);
         }
 
-        printf("PASS: airdrop-compat suppressed=%u server_local=%u temp_self_pass=%u scoped=%u\n",
+        printf("PASS: airdrop-compat suppressed=%u server_local=%u temp_self_pass=%u scoped=%u rpclient_sub=%u\n",
                unixnu_airdrop_compat_suppressed_count_for_testing(),
                unixnu_airdrop_compat_server_sign_count_for_testing(),
                unixnu_airdrop_compat_temp_self_passthrough_count_for_testing(),
-               unixnu_airdrop_compat_scoped_sessions_count_for_testing());
+               unixnu_airdrop_compat_scoped_sessions_count_for_testing(),
+               unixnu_airdrop_compat_rpclient_self_substituted_count_for_testing());
     }
     return 0;
 }
@@ -852,6 +947,9 @@ class AirdropCompatTests(unittest.TestCase):
             'kLocalKeyDirName[] = "org.unixnu.airdrop-compat"',
             "initWithService:serviceDomain:",
             "ScopedIdsInitDepth",
+            "getIdentitiesWithFlags:completion:",
+            "getIdentitiesWithCompletion:",
+            "ScopedRpClientGetDepth",
         ):
             self.assertIn(marker, src)
 
