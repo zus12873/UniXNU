@@ -21,7 +21,7 @@ cleanly under real desktop workloads:
   macOS APFS Data volumes without MNT_CPROTECT reject with EINVAL unless owner-dataprotect emulates it.
 
 On XNU_TARGET_OS_OSX: align VM_CHECK_MEMORYSTATUS to AVAILABLE_NON_COMPRESSED_MEMORY; trigger proactive
-swapout once the in-core compressor pool reaches vm_swap_high_pct (default 60%, boot-arg clamped 30..90%,
+swapout once the in-core compressor pool reaches vm_swap_high_pct (default 60% on <=8 GiB or 75% on >8 GiB usable RAM, boot-arg clamped 30..90%,
 exposed via sysctl vm.compressor.swap_high_pct) and wake c_compressor_swap_trigger from c_current_seg_filled();
 promote VM_swapout to T0_PASSIVE (limit=6) at >=vm_swap_high_pct and unthrottled T0 (limit=8) at urgent
 >=85% (92% if vm_swap_high_pct>=85) or vm_compressor_low_on_space(); report vm_swap_low_on_space() on
@@ -134,11 +134,14 @@ diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 index 729ee54..408795f 100644
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
-@@ -1012,6 +1012,19 @@ vm_compressor_init(void)
+@@ -1012,6 +1012,22 @@ vm_compressor_init(void)
  	vm_swapin_iotier_boost_enabled = vm_swapin_iotier_boost_enabled != 0;
  	printf("vm: Demand swap-in transient I/O priority %s\n",
  	    vm_swapin_iotier_boost_enabled ? "enabled" : "disabled");
 +#if XNU_TARGET_OS_OSX && defined(__arm64__) && !defined(ARM_LARGE_MEMORY)
++	if (max_mem > (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
++		vm_swap_high_pct = 75;
++	}
 +	uint32_t swap_high_pct = vm_swap_high_pct;
 +	if (PE_parse_boot_argn("vm_swap_high_pct", &swap_high_pct, sizeof(swap_high_pct))) {
 +		if (swap_high_pct < 30) {
@@ -154,7 +157,7 @@ index 729ee54..408795f 100644
  #if RECORD_THE_COMPRESSED_DATA
  	vm_size_t       c_compressed_record_sbuf_size = 0;
  #endif /* RECORD_THE_COMPRESSED_DATA */
-@@ -2833,6 +2846,53 @@ vm_compressor_swapout_is_ripe()
+@@ -2833,6 +2849,53 @@ vm_compressor_swapout_is_ripe()
  	return is_ripe;
  }
  
@@ -208,7 +211,7 @@ index 729ee54..408795f 100644
  bool
  vm_compressor_swapout_conditions_met(void)
  {
-@@ -2841,6 +2901,16 @@ vm_compressor_swapout_conditions_met(void)
+@@ -2841,6 +2904,16 @@ vm_compressor_swapout_conditions_met(void)
  		should_swap = true;
  		vmcs_stats.compressor_swap_threshold_exceeded++;
  	}
@@ -225,7 +228,7 @@ index 729ee54..408795f 100644
  	if (VM_PAGE_Q_THROTTLED(&vm_pageout_queue_external) && vm_page_anonymous_count < (vm_page_inactive_count / 20)) {
  		should_swap = true;
  		vmcs_stats.external_q_throttled++;
-@@ -2897,6 +2967,35 @@ compressor_needs_to_swap()
+@@ -2897,6 +2970,35 @@ compressor_needs_to_swap()
  check_if_low_space:
  
  #if CONFIG_JETSAM
@@ -261,7 +264,7 @@ index 729ee54..408795f 100644
  	if (compressor_is_thrashing || vm_compressor_low_on_space()) {
  		if (vm_compressor_thrashing_detected == FALSE) {
  			vm_compressor_thrashing_detected = TRUE;
-@@ -2927,6 +3026,7 @@ check_if_low_space:
+@@ -2927,6 +3029,7 @@ check_if_low_space:
  			memorystatus_respond_to_swap_exhaustion();
  		}
  	}
@@ -269,7 +272,7 @@ index 729ee54..408795f 100644
  #else /* CONFIG_JETSAM */
  	if (should_swap && vm_swap_low_on_space()) {
  		memorystatus_respond_to_swap_exhaustion();
-@@ -4751,6 +4851,23 @@ c_current_seg_filled(c_segment_t c_seg, c_segment_t *current_chead)
+@@ -4751,6 +4854,23 @@ c_current_seg_filled(c_segment_t c_seg, c_segment_t *current_chead)
  		c_seg_need_delayed_compaction(c_seg, TRUE);
  	}
  
@@ -293,7 +296,7 @@ index 729ee54..408795f 100644
  	lck_mtx_unlock_always(c_list_lock);
  
  	if (wakeup_swapout_thread) {
-@@ -5442,7 +5559,15 @@ sv_compression:
+@@ -5442,7 +5562,15 @@ sv_compression:
  #endif /* DEVELOPMENT || DEBUG */
  
  	if (nearing_limits) {
