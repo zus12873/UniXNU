@@ -32,10 +32,16 @@ struct FairPlayConfig {
     double bufferAheadSec = 24.0;
     double httpTimeoutSec = 15.0;
     bool disableAudioOutputForTesting = false;
+    // Optional testing knob: when > 0 with disableAudioOutputForTesting=true, simulate an
+    // AVSampleBufferAudioRenderer whose readyForMoreMediaData drops to NO once this many
+    // frames are buffered while paused, draining as virtual playback time advances.
+    size_t testRendererPausedFrameCap = 0;
 };
 
 struct FairPlayTrackRequest {
     std::string adamId;
+    std::string keyServerAdamId;
+    std::string secondaryAdamId;
     std::string hlsUrl;
     std::string certUrl;
     std::string ksmUrl;
@@ -67,6 +73,11 @@ std::vector<FpsKsmAttempt> planFpsKsmAttempts(const std::string &reqKsmUrl,
                                               const std::string &bagFpsRequestUrl,
                                               int64_t reqProtocolType = -1,
                                               int64_t reqLeaseActionType = 2);
+
+// Extract the numeric per-track asset ID from an Apple Music skd:// URI (e.g.
+// "skd://itunes.apple.com/p1501184737/c6" -> "1501184737"). Returns empty for shared
+// prefetch keys such as "P000000000/s1/e1" or non-matching URIs.
+std::string extractSkdAssetAdamId(const std::string &skdUri);
 
 // Return true when a FairPlay controller error reflects a non-transient KSM/CoreFP/DRM failure
 // (e.g. ICKeyServerError -1002, HTTP 400 / ICError -7101/-7102, KD_PROCESS_CKC failure) that

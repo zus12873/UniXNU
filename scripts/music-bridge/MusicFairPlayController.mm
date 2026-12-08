@@ -1147,6 +1147,36 @@ std::vector<FpsKsmAttempt> planFpsKsmAttempts(const std::string &reqKsmUrl,
     return attempts;
 }
 
+std::string extractSkdAssetAdamId(const std::string &skdUri) {
+    // Match "/p<digits>" or "/P<digits>" path segment in skd:// URIs
+    // (e.g. "skd://itunes.apple.com/p1501184737/c6" -> "1501184737").
+    // Ignore all-zero shared prefetch IDs such as "P000000000".
+    for (size_t i = 0; i + 2 < skdUri.size(); ++i) {
+        if (skdUri[i] == '/' && (skdUri[i + 1] == 'p' || skdUri[i + 1] == 'P')) {
+            size_t start = i + 2;
+            size_t end = start;
+            while (end < skdUri.size() && skdUri[end] >= '0' && skdUri[end] <= '9') {
+                ++end;
+            }
+            if (end > start &&
+                (end == skdUri.size() || skdUri[end] == '/' || skdUri[end] == '?' || skdUri[end] == '_')) {
+                std::string digits = skdUri.substr(start, end - start);
+                bool anyNonZero = false;
+                for (char c : digits) {
+                    if (c != '0') {
+                        anyNonZero = true;
+                        break;
+                    }
+                }
+                if (anyNonZero) {
+                    return digits;
+                }
+            }
+        }
+    }
+    return "";
+}
+
 bool isFairPlayFallbackWorthyError(const std::string &err) {
     if (err.empty() || err == "cancelled" || err == "ksm_timeout" || err == "audio_renderer_failed") {
         return false;
@@ -1279,6 +1309,18 @@ struct MusicFairPlayController::Impl {
     double virtualClockPos = 0.0;
     double virtualClockMono = 0.0;
     bool virtualClockRunning = false;
+
+    // Pending decrypted frames from the current segment waiting for AVSampleBufferAudioRenderer
+    // to report readyForMoreMediaData (avoids blocking worker thread when renderer is paused/full).
+    std::vector<std::vector<uint8_t>> pendingClearSamples;
+    std::vector<int64_t> pendingSamplePts;
+    std::vector<uint32_t> pendingSampleDurs;
+    uint32_t pendingTimescale = 44100;
+    size_t pendingNextIdx = 0;
+
+    // Virtual renderer backpressure counters (used only when testRendererPausedFrameCap > 0).
+    size_t testEnqueuedSinceFlush = 0;
+    double testFlushClockBase = 0.0;
 
     std::thread worker;
 
@@ -1470,6 +1512,7 @@ struct MusicFairPlayController::Impl {
             double now = monotonicNow();
             if (setTime) {
                 virtualClockPos = std::max(0.0, timeSec);
+                testFlushClockBase = virtualClockPos;
             } else if (virtualClockRunning) {
                 virtualClockPos += std::max(0.0, now - virtualClockMono);
             }
@@ -1490,6 +1533,8 @@ struct MusicFairPlayController::Impl {
 
     void flushAudioOutput() {
         if (config.disableAudioOutputForTesting) {
+            testEnqueuedSinceFlush = 0;
+            testFlushClockBase = virtualClockPos;
             return;
         }
         dispatch_sync(audioQueue, ^{
@@ -1514,7 +1559,16 @@ struct MusicFairPlayController::Impl {
 
     bool rendererReadyForMore() {
         if (config.disableAudioOutputForTesting) {
-            return true;
+            if (config.testRendererPausedFrameCap == 0) {
+                return true;
+            }
+            if (!virtualClockRunning) {
+                return testEnqueuedSinceFlush < config.testRendererPausedFrameCap;
+            }
+            double playedSec = std::max(0.0, currentPlaybackTime() - testFlushClockBase);
+            size_t drained = static_cast<size_t>(playedSec * 44.0);
+            size_t queued = (testEnqueuedSinceFlush > drained) ? (testEnqueuedSinceFlush - drained) : 0;
+            return queued < config.testRendererPausedFrameCap;
         }
         __block bool ready = true;
         dispatch_sync(audioQueue, ^{
@@ -1523,6 +1577,17 @@ struct MusicFairPlayController::Impl {
             }
         });
         return ready;
+    }
+
+    void clearPendingSamples() {
+        pendingClearSamples.clear();
+        pendingSamplePts.clear();
+        pendingSampleDurs.clear();
+        pendingNextIdx = 0;
+    }
+
+    bool hasPendingSamples() const noexcept {
+        return pendingNextIdx < pendingClearSamples.size();
     }
 
     void updateSnapshot(const std::string &playState, const std::string &err = "") {
@@ -2044,7 +2109,18 @@ struct MusicFairPlayController::Impl {
 
                 NSData *spcData = [NSData dataWithBytes:spc.data() length:spc.size()];
                 NSString *uriStr = [NSString stringWithUTF8String:skdUri.c_str()] ?: @"";
-                NSNumber *adamNum = @(atoll(req.adamId.c_str()));
+                std::string primaryAdamStr = !req.keyServerAdamId.empty() ? req.keyServerAdamId : req.adamId;
+                std::vector<std::string> altAdamIds;
+                auto addAltAdam = [&](const std::string &cand) {
+                    if (cand.empty() || cand == primaryAdamStr) return;
+                    for (const auto &e : altAdamIds) {
+                        if (e == cand) return;
+                    }
+                    altAdamIds.push_back(cand);
+                };
+                addAltAdam(req.adamId);
+                addAltAdam(extractSkdAssetAdamId(skdUri));
+                addAltAdam(req.secondaryAdamId);
 
                 std::string effCertUrl = !cachedCertUrl.empty() ? cachedCertUrl : resolveFpsCertUrl(req, myGen);
                 certNsUrl = nsUrlFromStdString(effCertUrl);
@@ -2061,17 +2137,10 @@ struct MusicFairPlayController::Impl {
                     attempts.push_back({kDefaultAppleFpsKsmUrl, 0, 2});
                 }
 
-                std::string lastAttemptErr = "ksm_no_ckc";
-                std::string firstRejectErr;
-                std::string timedOutUrl;
-                for (const auto &att : attempts) {
-                    if (isCancelled(myGen)) {
-                        if (outErr) *outErr = "cancelled";
-                        return false;
-                    }
-                    if (!timedOutUrl.empty() && att.url == timedOutUrl) {
-                        continue;
-                    }
+                auto performOneSkd = [&](const FpsKsmAttempt &att, const std::string &adamStr,
+                                         bool *outTimedOut, bool *outIs1003, std::string *outAttemptErr) -> bool {
+                    *outTimedOut = false;
+                    *outIs1003 = false;
                     ksmNsUrl = nsUrlFromStdString(att.url);
                     if (!ksmNsUrl) {
                         ksmNsUrl = nsUrlFromStdString(kDefaultAppleFpsKsmUrl);
@@ -2079,8 +2148,8 @@ struct MusicFairPlayController::Impl {
                     using InitReqFn = id (*)(id, SEL, id, id);
                     id kdReq = reinterpret_cast<InitReqFn>(objc_msgSend)([reqCls alloc], initReqSel, ctx, spcData);
                     if (!kdReq) {
-                        lastAttemptErr = "ksm_req_alloc_failed";
-                        break;
+                        *outAttemptErr = "ksm_req_alloc_failed";
+                        return false;
                     }
                     using SetObjFn = void (*)(id, SEL, id);
                     using SetBoolFn = void (*)(id, SEL, BOOL);
@@ -2089,9 +2158,11 @@ struct MusicFairPlayController::Impl {
                     SEL setUriSel = sel_registerName("setContentURI:");
                     SEL setCertSel = sel_registerName("setCertificateURL:");
                     SEL setKsmSel = sel_registerName("setKeyServerURL:");
+                    SEL setGuidSel = sel_registerName("setShouldIncludeDeviceGUID:");
                     SEL setStoreSel = sel_registerName("setITunesStoreRequest:");
                     SEL setProtoSel = sel_registerName("setRequestProtocolType:");
                     SEL setLeaseSel = sel_registerName("setLeaseActionType:");
+                    NSNumber *adamNum = @(atoll(adamStr.c_str()));
                     if ([kdReq respondsToSelector:setAdamSel]) {
                         reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, setAdamSel, adamNum);
                     }
@@ -2103,6 +2174,11 @@ struct MusicFairPlayController::Impl {
                     }
                     if (ksmNsUrl && [kdReq respondsToSelector:setKsmSel]) {
                         reinterpret_cast<SetObjFn>(objc_msgSend)(kdReq, setKsmSel, ksmNsUrl);
+                    }
+                    // Match native ICMusicContentKeySession / ICContentKeySession: always include
+                    // device GUID ("guid") so MZPlay.woa/music/fps validates per-track streaming leases.
+                    if ([kdReq respondsToSelector:setGuidSel]) {
+                        reinterpret_cast<SetBoolFn>(objc_msgSend)(kdReq, setGuidSel, YES);
                     }
                     if ([kdReq respondsToSelector:setStoreSel]) {
                         reinterpret_cast<SetBoolFn>(objc_msgSend)(kdReq, setStoreSel, req.isStoreKeyServer ? YES : NO);
@@ -2158,7 +2234,7 @@ struct MusicFairPlayController::Impl {
                     bool timedOut = false;
                     while (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) != 0) {
                         if (isCancelled(myGen)) {
-                            if (outErr) *outErr = "cancelled";
+                            *outAttemptErr = "cancelled";
                             return false;
                         }
                         if (monotonicNow() >= deadline) {
@@ -2167,13 +2243,14 @@ struct MusicFairPlayController::Impl {
                         }
                     }
                     if (timedOut) {
-                        lastAttemptErr = "ksm_timeout";
-                        timedOutUrl = att.url;
-                        logLine(lastAttemptErr + " proto=" + std::to_string(att.protocolType) +
+                        *outTimedOut = true;
+                        *outAttemptErr = "ksm_timeout";
+                        logLine(*outAttemptErr + " proto=" + std::to_string(att.protocolType) +
                                 " lease=" + std::to_string(att.leaseActionType) +
+                                " adamId=" + adamStr +
                                 " certUrl=" + describeUrlHostPresence(certNsUrl) +
                                 " ksmUrl=" + describeUrlHostPresence(ksmNsUrl));
-                        continue;
+                        return false;
                     }
                     if (handlerExReason) {
                         logLine(std::string("KSM response handler exception: ") +
@@ -2184,23 +2261,94 @@ struct MusicFairPlayController::Impl {
                         memcpy(outCkc->data(), ckcData.bytes, ckcData.length);
                         logLine("KSM CKC OK (proto=" + std::to_string(att.protocolType) +
                                 ", lease=" + std::to_string(att.leaseActionType) +
+                                ", adamId=" + adamStr +
                                 ", ksmUrl=" + describeUrlHostPresence(ksmNsUrl) +
                                 ", len=" + std::to_string(ckcData.length) + ")");
                         return true;
                     }
+                    *outIs1003 = (respStatus == -1003) ||
+                                 (respErr && respErr.code == -1003 &&
+                                  respErr.domain && [respErr.domain isEqualToString:@"ICKeyServerError"]);
                     std::string errDetail = formatNsErrorDetail(respErr);
-                    lastAttemptErr = "ksm_fail_proto" + std::to_string(att.protocolType) +
+                    *outAttemptErr = "ksm_fail_proto" + std::to_string(att.protocolType) +
                                      "_lease" + std::to_string(att.leaseActionType) +
                                      "_st" + std::to_string(respStatus) +
                                      "_ft" + std::to_string(respFailure);
                     if (!errDetail.empty()) {
-                        lastAttemptErr += ":" + errDetail;
+                        *outAttemptErr += ":" + errDetail;
+                    }
+                    logLine(*outAttemptErr + " adamId=" + adamStr +
+                            " certUrl=" + describeUrlHostPresence(certNsUrl) +
+                            " ksmUrl=" + describeUrlHostPresence(ksmNsUrl));
+                    return false;
+                };
+
+                std::string lastAttemptErr = "ksm_no_ckc";
+                std::string firstRejectErr;
+                std::string timedOutUrl;
+                bool triedAltAdams = false;
+                for (const auto &att : attempts) {
+                    if (isCancelled(myGen)) {
+                        if (outErr) *outErr = "cancelled";
+                        return false;
+                    }
+                    if (!timedOutUrl.empty() && att.url == timedOutUrl) {
+                        continue;
+                    }
+                    bool timedOut = false;
+                    bool is1003 = false;
+                    std::string attemptErr;
+                    if (performOneSkd(att, primaryAdamStr, &timedOut, &is1003, &attemptErr)) {
+                        return true;
+                    }
+                    if (attemptErr == "cancelled") {
+                        if (outErr) *outErr = "cancelled";
+                        return false;
+                    }
+                    lastAttemptErr = attemptErr;
+                    if (attemptErr == "ksm_req_alloc_failed") {
+                        break;
+                    }
+                    if (timedOut) {
+                        timedOutUrl = att.url;
+                        continue;
                     }
                     if (firstRejectErr.empty() && isFairPlayFallbackWorthyError(lastAttemptErr)) {
                         firstRejectErr = lastAttemptErr;
                     }
-                    logLine(lastAttemptErr + " certUrl=" + describeUrlHostPresence(certNsUrl) +
-                            " ksmUrl=" + describeUrlHostPresence(ksmNsUrl));
+                    // If MZPlay.woa/music/fps (proto=1) returned -1003 on a per-track URI (e.g.
+                    // skd://itunes.apple.com/p<digits>/c6) whose asset ID differs from primaryAdamStr,
+                    // retry once per alternate adamId with device GUID enabled before falling back.
+                    if (!triedAltAdams && is1003 && att.protocolType == 1 && isEnhancedAudioFpsUrl(att.url) &&
+                        !altAdamIds.empty()) {
+                        triedAltAdams = true;
+                        for (const auto &altAdam : altAdamIds) {
+                            if (isCancelled(myGen)) {
+                                if (outErr) *outErr = "cancelled";
+                                return false;
+                            }
+                            logLine("KSM -1003 retry with alt adamId=" + altAdam +
+                                    " ksmUrl=" + describeUrlHostPresence(ksmNsUrl));
+                            bool retryTimedOut = false;
+                            bool retry1003 = false;
+                            std::string retryErr;
+                            if (performOneSkd(att, altAdam, &retryTimedOut, &retry1003, &retryErr)) {
+                                return true;
+                            }
+                            if (retryErr == "cancelled") {
+                                if (outErr) *outErr = "cancelled";
+                                return false;
+                            }
+                            lastAttemptErr = retryErr;
+                            if (retryTimedOut) {
+                                timedOutUrl = att.url;
+                                break;
+                            }
+                            if (firstRejectErr.empty() && isFairPlayFallbackWorthyError(lastAttemptErr)) {
+                                firstRejectErr = lastAttemptErr;
+                            }
+                        }
+                    }
                 }
                 if (outErr) {
                     *outErr = !firstRejectErr.empty() ? firstRejectErr : lastAttemptErr;
@@ -2353,7 +2501,7 @@ struct MusicFairPlayController::Impl {
     }
 
     bool enqueueClearSamples(const M3u8Segment &seg, const Fmp4SegmentInfo &segInfo,
-                             const std::vector<std::vector<uint8_t>> &clearSamples, uint64_t myGen,
+                             std::vector<std::vector<uint8_t>> &&clearSamples, uint64_t myGen,
                              std::string *outErr) {
         if (!activeFormatDesc || clearSamples.empty()) {
             return true;
@@ -2397,28 +2545,53 @@ struct MusicFairPlayController::Impl {
             seekFloorSec = 0.0;
         }
 
+        // Queue remaining frames into worker-owned pending buffers and drain only while
+        // rendererReadyForMore() is YES. Never block execLoadPlay/execSeek or command handling
+        // on a paused/full AVSampleBufferAudioRenderer!
+        clearPendingSamples();
+        const size_t remain = clearSamples.size() - firstIdx;
+        pendingClearSamples.reserve(remain);
+        pendingSamplePts.reserve(remain);
+        pendingSampleDurs.reserve(remain);
+        pendingTimescale = timescale;
+        for (size_t i = firstIdx; i < clearSamples.size(); ++i) {
+            pendingClearSamples.push_back(std::move(clearSamples[i]));
+            pendingSamplePts.push_back(samplePts[i]);
+            pendingSampleDurs.push_back(segInfo.samples[i].durationTicks);
+        }
+        pendingNextIdx = 0;
+        return drainPendingSamples(myGen, outErr);
+    }
+
+    bool drainPendingSamples(uint64_t myGen, std::string *outErr) {
+        if (!activeFormatDesc) {
+            clearPendingSamples();
+            return true;
+        }
         constexpr size_t kChunkFrames = 32;
-        for (size_t i = firstIdx; i < clearSamples.size(); i += kChunkFrames) {
+        while (pendingNextIdx < pendingClearSamples.size()) {
             if (isCancelled(myGen)) {
                 return false;
             }
-            while (!rendererReadyForMore()) {
-                if (isCancelled(myGen)) return false;
-                std::unique_lock<std::mutex> lk(cmdMu);
-                cmdCv.wait_for(lk, std::chrono::milliseconds(40));
+            if (!rendererReadyForMore()) {
+                return true;
             }
-            const size_t cnt = std::min(kChunkFrames, clearSamples.size() - i);
+            const size_t cnt = std::min(kChunkFrames, pendingClearSamples.size() - pendingNextIdx);
             size_t totalBytes = 0;
             for (size_t k = 0; k < cnt; ++k) {
-                totalBytes += clearSamples[i + k].size();
+                totalBytes += pendingClearSamples[pendingNextIdx + k].size();
             }
-            if (totalBytes == 0) continue;
+            if (totalBytes == 0) {
+                pendingNextIdx += cnt;
+                continue;
+            }
 
             CMBlockBufferRef blockBuf = nullptr;
             OSStatus st = CMBlockBufferCreateWithMemoryBlock(
                 kCFAllocatorDefault, nullptr, totalBytes, kCFAllocatorDefault,
                 nullptr, 0, totalBytes, kCMBlockBufferAssureMemoryNowFlag, &blockBuf);
             if (st != kCMBlockBufferNoErr || !blockBuf) {
+                clearPendingSamples();
                 if (outErr) *outErr = "cmblockbuffer_create_failed";
                 return false;
             }
@@ -2426,22 +2599,23 @@ struct MusicFairPlayController::Impl {
             std::vector<AudioStreamPacketDescription> descs(cnt);
             size_t writeOff = 0;
             for (size_t k = 0; k < cnt; ++k) {
-                const auto &frame = clearSamples[i + k];
+                const auto &frame = pendingClearSamples[pendingNextIdx + k];
                 st = CMBlockBufferReplaceDataBytes(frame.data(), blockBuf, writeOff, frame.size());
                 if (st != kCMBlockBufferNoErr) {
                     CFRelease(blockBuf);
+                    clearPendingSamples();
                     if (outErr) *outErr = "cmblockbuffer_write_failed";
                     return false;
                 }
                 descs[k].mStartOffset = static_cast<SInt64>(writeOff);
-                uint32_t dTicks = segInfo.samples[i + k].durationTicks;
+                uint32_t dTicks = pendingSampleDurs[pendingNextIdx + k];
                 descs[k].mVariableFramesInPacket =
                     (activeAsbd.mFormatID == kAudioFormatAppleLossless && dTicks != activeAsbd.mFramesPerPacket) ? dTicks : 0;
                 descs[k].mDataByteSize = static_cast<UInt32>(frame.size());
                 writeOff += frame.size();
             }
 
-            CMTime pts = CMTimeMake(samplePts[i], static_cast<int32_t>(timescale));
+            CMTime pts = CMTimeMake(pendingSamplePts[pendingNextIdx], static_cast<int32_t>(pendingTimescale));
             CMSampleBufferRef sbuf = nullptr;
             st = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
                 kCFAllocatorDefault,
@@ -2453,6 +2627,7 @@ struct MusicFairPlayController::Impl {
                 &sbuf);
             CFRelease(blockBuf);
             if (st != noErr || !sbuf) {
+                clearPendingSamples();
                 if (outErr) *outErr = "cmsamplebuffer_create_failed:" + std::to_string(static_cast<int>(st));
                 return false;
             }
@@ -2476,15 +2651,21 @@ struct MusicFairPlayController::Impl {
 
             if (!enqueueOk) {
                 logLine("AVSampleBufferAudioRenderer failed; recreating renderer");
+                clearPendingSamples();
                 setupAudioPipeline();
                 if (outErr) *outErr = "audio_renderer_failed";
                 return false;
             }
+            if (config.disableAudioOutputForTesting) {
+                testEnqueuedSinceFlush += cnt;
+            }
             owner->enqueuedSamplesCount_.fetch_add(cnt, std::memory_order_relaxed);
-            size_t lastK = i + cnt - 1;
-            lastEnqueuedEndSec = static_cast<double>(samplePts[lastK] + segInfo.samples[lastK].durationTicks) /
-                                 static_cast<double>(timescale);
+            size_t lastK = pendingNextIdx + cnt - 1;
+            lastEnqueuedEndSec = static_cast<double>(pendingSamplePts[lastK] + pendingSampleDurs[lastK]) /
+                                 static_cast<double>(pendingTimescale);
+            pendingNextIdx += cnt;
         }
+        clearPendingSamples();
         return true;
     }
 
@@ -2555,7 +2736,7 @@ struct MusicFairPlayController::Impl {
         if (!decryptSegmentSamples(segBytes, segInfo, &clearSamples, outErr)) {
             return false;
         }
-        if (!enqueueClearSamples(seg, segInfo, clearSamples, myGen, outErr)) {
+        if (!enqueueClearSamples(seg, segInfo, std::move(clearSamples), myGen, outErr)) {
             return false;
         }
         ++nextSegmentIdx;
@@ -2592,6 +2773,7 @@ struct MusicFairPlayController::Impl {
         seekFloorSec = 0.0;
         allSegmentsEnqueued = false;
         needsRequeueAfterFlush.store(false, std::memory_order_release);
+        clearPendingSamples();
         setPlaybackRateAndTime(false, true, 0.0);
         flushAudioOutput();
     }
@@ -2682,6 +2864,7 @@ struct MusicFairPlayController::Impl {
         if (mediaPlaylist.totalDurationSec > 0.0) {
             target = std::min(target, std::max(0.0, mediaPlaylist.totalDurationSec - 0.1));
         }
+        clearPendingSamples();
         setPlaybackRateAndTime(false, true, target);
         flushAudioOutput();
         nextSegmentIdx = findSegmentForTime(target);
@@ -2760,7 +2943,10 @@ struct MusicFairPlayController::Impl {
             {
                 std::unique_lock<std::mutex> lk(cmdMu);
                 if (cmdQueue.empty()) {
-                    cmdCv.wait_for(lk, std::chrono::milliseconds(120), [&] {
+                    auto waitMs = (trackLoaded && hasPendingSamples() && desiredPlay)
+                                      ? std::chrono::milliseconds(40)
+                                      : std::chrono::milliseconds(120);
+                    cmdCv.wait_for(lk, waitMs, [&] {
                         return stopEvent.load(std::memory_order_acquire) || !cmdQueue.empty() ||
                                needsRequeueAfterFlush.load(std::memory_order_acquire);
                     });
@@ -2788,16 +2974,30 @@ struct MusicFairPlayController::Impl {
                 execSeek(cur, myGen);
                 continue;
             }
-            double cur = currentPlaybackTime();
-            if (!allSegmentsEnqueued && (lastEnqueuedEndSec - cur) < config.bufferAheadSec) {
+            if (hasPendingSamples()) {
                 std::string err;
-                if (!pumpOneSegment(myGen, &err) && !isCancelled(myGen)) {
-                    logLine("background segment pump failed: " + err);
+                if (!drainPendingSamples(myGen, &err) && !isCancelled(myGen)) {
+                    logLine("background sample drain failed: " + err);
+                    trackLoaded = false;
+                    clearPendingSamples();
                     updateSnapshot("error", err);
                     continue;
                 }
             }
-            if (allSegmentsEnqueued && desiredPlay && mediaPlaylist.totalDurationSec > 0.0 &&
+            double cur = currentPlaybackTime();
+            if (!hasPendingSamples() && !allSegmentsEnqueued && (lastEnqueuedEndSec - cur) < config.bufferAheadSec) {
+                std::string err;
+                if (!pumpOneSegment(myGen, &err) && !isCancelled(myGen)) {
+                    logLine("background segment pump failed: " + err);
+                    // Halt background pumping after error so we never spam duplicate SKD calls
+                    // while MusicBridge handles the failure or switches to Widevine fallback.
+                    trackLoaded = false;
+                    clearPendingSamples();
+                    updateSnapshot("error", err);
+                    continue;
+                }
+            }
+            if (allSegmentsEnqueued && !hasPendingSamples() && desiredPlay && mediaPlaylist.totalDurationSec > 0.0 &&
                 cur >= mediaPlaylist.totalDurationSec - 0.15) {
                 desiredPlay = false;
                 setPlaybackRateAndTime(false, false, 0.0);

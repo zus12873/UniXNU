@@ -837,6 +837,13 @@ int main(int argc, char **argv) {
             assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing(
                        "ksm_fail_proto1_lease2_st0_ft0:domain=ICError code=-7009 underlying=(domain=NSURLErrorDomain code=-1009)") == 0);
 
+            // 6. extractSkdAssetAdamId: extract per-track p<digits> asset ID, ignore shared P000000000.
+            assert(unixnu::music::extractSkdAssetAdamId("skd://itunes.apple.com/p1501184737/c6") == "1501184737");
+            assert(unixnu::music::extractSkdAssetAdamId("skd://itunes.apple.com/P1390632966/s1/e1") == "1390632966");
+            assert(unixnu::music::extractSkdAssetAdamId("skd://itunes.apple.com/P000000000/s1/e1").empty());
+            assert(unixnu::music::extractSkdAssetAdamId("skd://test.apple.com/aac1").empty());
+            assert(unixnu::music::extractSkdAssetAdamId("").empty());
+
             printf("KSM_POLICY_OK\n");
             return 0;
         }
@@ -1005,6 +1012,78 @@ int main(int argc, char **argv) {
                    static_cast<unsigned long long>(ctrl.enqueuedSamplesCountForTesting()));
             return 0;
         }
+
+        if (strcmp(mode, "paused_renderer_no_deadlock") == 0) {
+            // Regression for cd88bh Bug #1: execLoadPlay(start=0.0, play=0) against a renderer whose
+            // paused buffer fills at 32 frames (< 1 full 43-frame AAC segment) must NOT deadlock!
+            // Must transition cleanly to "paused", then drain remaining frames & pump segment 2 on play().
+            assert(argc >= 6);
+            unixnu::music::FairPlayConfig cfg;
+            cfg.corefpSocketPath = argv[2];
+            cfg.testCertUrl = argv[3];
+            cfg.testKsmHttpUrl = argv[4];
+            cfg.qualityPreference = "auto";
+            cfg.disableAudioOutputForTesting = true;
+            cfg.testRendererPausedFrameCap = 32;
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "1667133819";
+            req.hlsUrl = argv[5];
+            req.durationSec = 2.0;
+            req.startTimeSec = 0.0;
+            req.play = false;
+            req.volume = 0.8;
+            ctrl.loadPlay(req);
+
+            bool pausedReady = false;
+            for (int i = 0; i < 40; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if (st.playbackState == "paused" && st.nowPlayingId == "1667133819") {
+                    pausedReady = true;
+                    break;
+                }
+            }
+            assert(pausedReady);
+            uint64_t pausedEnq = ctrl.enqueuedSamplesCountForTesting();
+            assert(pausedEnq == 32);
+
+            // Now press play(): worker must immediately process Play, drain the remaining pending frames,
+            // and pump segment 2 without wedging.
+            ctrl.play();
+            bool drainedMore = false;
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if ((st.playbackState == "playing" || st.playbackState == "ended") &&
+                    ctrl.enqueuedSamplesCountForTesting() >= 64) {
+                    drainedMore = true;
+                    break;
+                }
+            }
+            assert(drainedMore);
+
+            // Pause + seek(0.0) while paused must also complete promptly without deadlock.
+            ctrl.pause();
+            usleep(100000);
+            ctrl.seek(0.0);
+            bool seekPausedOk = false;
+            for (int i = 0; i < 40; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if (st.playbackState == "paused" && st.nowPlayingId == "1667133819") {
+                    seekPausedOk = true;
+                    break;
+                }
+            }
+            assert(seekPausedOk);
+            uint64_t finalEnq = ctrl.enqueuedSamplesCountForTesting();
+            ctrl.shutdown();
+            printf("PAUSED_NO_DEADLOCK_OK paused_enq=%llu final_enq=%llu\n",
+                   static_cast<unsigned long long>(pausedEnq),
+                   static_cast<unsigned long long>(finalEnq));
+            return 0;
+        }
     }
     return 2;
 }
@@ -1083,6 +1162,8 @@ extern "C" const char *unixnu_music_bridge_backend_name_for_testing(void);
 
 static std::atomic<int> gSetITunesStoreCalls{0};
 static std::atomic<int> gSetITunesStoreLastVal{-1};
+static std::atomic<int> gSetGuidCalls{0};
+static std::atomic<int> gSetGuidLastVal{-1};
 static std::atomic<int> gPerformCalls{0};
 static std::atomic<int> gMissingUrl7101Count{0};
 static std::atomic<int> gBagQueryCount{0};
@@ -1094,6 +1175,8 @@ static std::atomic<bool> gBagProvideNestedEnhanced{false};
 static std::atomic<bool> gBagProvideFlatEnhanced{false};
 static std::atomic<bool> gRejectEnhancedAndAcceptLegacyProto0{false};
 static std::atomic<bool> gRejectAllWith1002And7101{false};
+static std::atomic<bool> gPerTrack1003RequireGuidAndAssetAdamId{false};
+static std::atomic<bool> gRejectPerTrackAlways1003{false};
 static std::mutex gCaptureMu;
 static std::string gBagCertUrl;
 static std::string gBagEnhancedKsmUrl;
@@ -1104,8 +1187,11 @@ static int64_t gLastProto = -1;
 static int64_t gLastLease = -1;
 struct AttemptRecord {
     std::string ksmUrl;
+    std::string uri;
+    int64_t adamId;
     int64_t proto;
     int64_t lease;
+    bool includeGuid;
 };
 static std::vector<AttemptRecord> gAttempts;
 
@@ -1225,6 +1311,7 @@ static std::vector<AttemptRecord> gAttempts;
 @property (nonatomic, copy) NSString *contentURI;
 @property (nonatomic, copy) NSURL *certificateURL;
 @property (nonatomic, copy) NSURL *keyServerURL;
+@property (nonatomic, assign) BOOL shouldIncludeDeviceGUID;
 @property (nonatomic, assign, getter=isITunesStoreRequest) BOOL ITunesStoreRequest;
 @property (nonatomic, assign) int64_t requestProtocolType;
 @property (nonatomic, assign) int64_t leaseActionType;
@@ -1248,9 +1335,16 @@ static std::vector<AttemptRecord> gAttempts;
     gSetITunesStoreCalls.fetch_add(1);
     gSetITunesStoreLastVal.store(val ? 1 : 0);
 }
+- (void)setShouldIncludeDeviceGUID:(BOOL)val {
+    _shouldIncludeDeviceGUID = val;
+    gSetGuidCalls.fetch_add(1);
+    gSetGuidLastVal.store(val ? 1 : 0);
+}
 - (void)performWithResponseHandler:(void (^)(ICSecureKeyDeliveryResponse *resp, NSError *err))handler {
     gPerformCalls.fetch_add(1);
     std::string curKsm;
+    std::string curUri;
+    int64_t curAdam = self.adamID ? self.adamID.longLongValue : 0;
     {
         std::lock_guard<std::mutex> lk(gCaptureMu);
         gLastCertUrl = (self.certificateURL && self.certificateURL.absoluteString.UTF8String)
@@ -1260,9 +1354,11 @@ static std::vector<AttemptRecord> gAttempts;
                           ? self.keyServerURL.absoluteString.UTF8String
                           : "";
         curKsm = gLastKsmUrl;
+        curUri = (self.contentURI && self.contentURI.UTF8String) ? self.contentURI.UTF8String : "";
         gLastProto = self.requestProtocolType;
         gLastLease = self.leaseActionType;
-        gAttempts.push_back({gLastKsmUrl, self.requestProtocolType, self.leaseActionType});
+        gAttempts.push_back({gLastKsmUrl, curUri, curAdam, self.requestProtocolType, self.leaseActionType,
+                             self.shouldIncludeDeviceGUID ? true : false});
     }
     if (gThrowInPerform.load()) {
         @throw [NSException exceptionWithName:NSInvalidArgumentException
@@ -1280,6 +1376,28 @@ static std::vector<AttemptRecord> gAttempts;
                                               }];
         if (handler) handler(nil, missingErr);
         return;
+    }
+    if (gPerTrack1003RequireGuidAndAssetAdamId.load()) {
+        // Mirror MZPlay.woa/music/fps: shared P000000000/s1/e1 succeeds; per-track p1501184737/c6
+        // requires shouldIncludeDeviceGUID=YES, proto=1, and adamID==1501184737 (returns -1003 otherwise).
+        if (curUri.find("p1501184737/c6") != std::string::npos) {
+            if (!self.shouldIncludeDeviceGUID || self.requestProtocolType != 1 || curAdam != 1501184737) {
+                NSError *err1003 = [NSError errorWithDomain:@"ICKeyServerError"
+                                                       code:-1003
+                                                   userInfo:@{NSLocalizedDescriptionKey: @"Key server returned non-zero status in response"}];
+                if (handler) handler(nil, err1003);
+                return;
+            }
+        }
+    }
+    if (gRejectPerTrackAlways1003.load()) {
+        if (curUri.find("p1501184737/c6") != std::string::npos) {
+            NSError *err1003 = [NSError errorWithDomain:@"ICKeyServerError"
+                                                   code:-1003
+                                               userInfo:@{NSLocalizedDescriptionKey: @"Key server returned non-zero status in response"}];
+            if (handler) handler(nil, err1003);
+            return;
+        }
     }
     if (gRejectAllWith1002And7101.load()) {
         NSError *err = nil;
@@ -1355,6 +1473,93 @@ int main(int argc, char **argv) {
         gBagProvideFlatEnhanced.store(false);
         gRejectEnhancedAndAcceptLegacyProto0.store(false);
         gRejectAllWith1002And7101.store(false);
+        gPerTrack1003RequireGuidAndAssetAdamId.store(false);
+        gRejectPerTrackAlways1003.store(false);
+
+        if (strcmp(mode, "per_track_1003_retry_with_guid") == 0) {
+            // Regression for cd88bh Bug #2: segment 0 uses P000000000/s1/e1, segment 1 rotates to
+            // skd://itunes.apple.com/p1501184737/c6 on adamId=1537336695. Must set shouldIncludeDeviceGUID=YES
+            // and retry -1003 with adamID=1501184737, decrypting both segments cleanly!
+            gThrowInPerform.store(false);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(false);
+            gBagProvideNestedEnhanced.store(true);
+            gPerTrack1003RequireGuidAndAssetAdamId.store(true);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "1537336695";
+            req.hlsUrl = argv[4];
+            req.certUrl = argv[3];
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if ((st.playbackState == "playing" || st.playbackState == "ended") &&
+                    ctrl.enqueuedSamplesCountForTesting() >= 80) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "playing" || st.playbackState == "ended");
+            assert(ctrl.enqueuedSamplesCountForTesting() >= 80);
+            assert(gSetGuidCalls.load() >= 3);
+            assert(gSetGuidLastVal.load() == 1);
+            {
+                std::lock_guard<std::mutex> lk(gCaptureMu);
+                assert(gAttempts.size() == 3);
+                assert(gAttempts[0].uri == "skd://itunes.apple.com/P000000000/s1/e1" &&
+                       gAttempts[0].adamId == 1537336695 && gAttempts[0].proto == 1 && gAttempts[0].includeGuid);
+                assert(gAttempts[1].uri == "skd://itunes.apple.com/p1501184737/c6" &&
+                       gAttempts[1].adamId == 1537336695 && gAttempts[1].proto == 1 && gAttempts[1].includeGuid);
+                assert(gAttempts[2].uri == "skd://itunes.apple.com/p1501184737/c6" &&
+                       gAttempts[2].adamId == 1501184737 && gAttempts[2].proto == 1 && gAttempts[2].includeGuid);
+            }
+            ctrl.shutdown();
+            printf("IC_PER_TRACK_1003_RETRY_OK attempts=%zu enq=%llu guid_calls=%d\n",
+                   gAttempts.size(), static_cast<unsigned long long>(ctrl.enqueuedSamplesCountForTesting()),
+                   gSetGuidCalls.load());
+            return 0;
+        }
+
+        if (strcmp(mode, "bg_pump_error_no_spam") == 0) {
+            // Regression for cd88bh Bug #2b: after background segment 1 fails SKD, runLoop() must halt
+            // background pumping so zero duplicate SKD calls fire while MusicBridge handles the error.
+            gThrowInPerform.store(false);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(false);
+            gBagProvideNestedEnhanced.store(true);
+            gRejectPerTrackAlways1003.store(true);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "1537336695";
+            req.hlsUrl = argv[4];
+            req.certUrl = argv[3];
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if (st.playbackState == "error" && !st.error.empty()) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "error");
+            assert(st.error.find("code=-1003") != std::string::npos);
+            int callsAtErr = gPerformCalls.load();
+            assert(callsAtErr == 6); // seg0(1) + seg1(MZPlay proto1 primary + alt + proto0 + fpsRequest proto0 + proto1 = 5)
+            // Wait across multiple 120ms runLoop ticks: zero additional SKD calls may occur!
+            usleep(500000);
+            assert(gPerformCalls.load() == callsAtErr);
+            ctrl.shutdown();
+            printf("IC_BG_ERR_NO_SPAM_OK calls=%d\n", callsAtErr);
+            return 0;
+        }
 
         if (strcmp(mode, "bridge_ic_1002_auto_fallback") == 0) {
             // Live #91 failure reproduction through full MusicBridge + ICSecureKeyDeliveryRequest:
@@ -1442,10 +1647,12 @@ int main(int argc, char **argv) {
                 assert(gLastKsmUrl == "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps");
                 assert(gLastProto == 1);
                 assert(gLastLease == 2);
+                assert(!gAttempts.empty() && gAttempts[0].includeGuid);
             }
             ctrl.shutdown();
-            printf("IC_KSM_ENHANCED_NESTED_OK ksm=%s proto=%lld lease=%lld\n",
-                   gLastKsmUrl.c_str(), static_cast<long long>(gLastProto), static_cast<long long>(gLastLease));
+            printf("IC_KSM_ENHANCED_NESTED_OK ksm=%s proto=%lld lease=%lld guid=%d\n",
+                   gLastKsmUrl.c_str(), static_cast<long long>(gLastProto), static_cast<long long>(gLastLease),
+                   gSetGuidLastVal.load());
             return 0;
         }
 
@@ -2348,6 +2555,28 @@ class MusicBridgeTests(unittest.TestCase):
                     self.assertEqual(len(kd_srv.active_exchange), 0)
                     self.assertEqual(len(kd_srv.active_movie), 0)
 
+                # 5b. Regression (cd88bh Bug #1): loadPlay(start=0.0, play=0) with full paused renderer buffer -> zero deadlock!
+                out_paused = subprocess.run(
+                    [
+                        str(binp),
+                        "paused_renderer_no_deadlock",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/ksm",
+                        f"{http_srv.base_url}/aac.m3u8",
+                    ],
+                    env=env_auto,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                )
+                self.assertIn("PAUSED_NO_DEADLOCK_OK paused_enq=32", out_paused.stdout)
+                with kd_srv.lock:
+                    self.assertEqual(len(kd_srv.active_decrypt), 0)
+                    self.assertEqual(len(kd_srv.active_exchange), 0)
+                    self.assertEqual(len(kd_srv.active_movie), 0)
+
                 # 6. Strict UNIXNU_MUSIC_BACKEND=fairplay: FairPlay error releases bufferHold immediately and does NOT fall back
                 env_err = dict(env_auto)
                 env_err["UNIXNU_MUSIC_BACKEND"] = "fairplay"
@@ -2420,6 +2649,7 @@ class MusicBridgeTests(unittest.TestCase):
         self.assertIn("kDefaultAppleFpsKsmUrl", src_text)
         self.assertIn("https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps", src_text)
         self.assertIn("enhanced-audio.hls-key-server-url", src_text)
+        self.assertIn('sel_registerName("setShouldIncludeDeviceGUID:")', src_text)
         bridge_text = (ROOT / "scripts/music-bridge/MusicBridge.mm").read_text(encoding="utf-8")
         self.assertNotIn("EME engine reports another track", bridge_text)
 
@@ -2430,9 +2660,18 @@ class MusicBridgeTests(unittest.TestCase):
             '#EXT-X-MAP:URI="/aac_init.mp4"\n'
             "#EXTINF:1.0,\n/aac_seg.m4s\n"
         ).encode("utf-8")
+        aac_rotate_m3u8 = (
+            "#EXTM3U\n#EXT-X-VERSION:7\n"
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/P000000000/s1/e1",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+            '#EXT-X-MAP:URI="/aac_init.mp4"\n'
+            "#EXTINF:1.0,\n/aac_seg.m4s\n"
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://itunes.apple.com/p1501184737/c6",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+            "#EXTINF:1.0,\n/aac_seg.m4s\n"
+        ).encode("utf-8")
         http_srv = MockFairPlayHttpServer(
             {
                 "/aac.m3u8": aac_m3u8,
+                "/aac_rotate.m3u8": aac_rotate_m3u8,
                 "/aac_init.mp4": aac_init,
                 "/aac_seg.m4s": aac_seg,
                 "/cert.der": b"MOCK_APPLE_FPS_CERT_DER_BYTES_0123456789",
@@ -2465,9 +2704,51 @@ class MusicBridgeTests(unittest.TestCase):
                     timeout=20.0,
                 )
                 self.assertIn(
-                    "IC_KSM_ENHANCED_NESTED_OK ksm=https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps proto=1 lease=2",
+                    "IC_KSM_ENHANCED_NESTED_OK ksm=https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps proto=1 lease=2 guid=1",
                     out_enh_nested.stdout,
                 )
+
+                # Regression (cd88bh Bug #2): setShouldIncludeDeviceGUID=YES + -1003 retry on per-track p<digits>/c6 key rotation!
+                out_1003_retry = subprocess.run(
+                    [
+                        str(binp),
+                        "per_track_1003_retry_with_guid",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac_rotate.m3u8",
+                        str(base / "ic_1003_retry.log"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn("IC_PER_TRACK_1003_RETRY_OK attempts=3", out_1003_retry.stdout)
+                with kd_srv.lock:
+                    self.assertEqual(len(kd_srv.active_decrypt), 0)
+                    self.assertEqual(len(kd_srv.active_exchange), 0)
+                    self.assertEqual(len(kd_srv.active_movie), 0)
+
+                # Regression (cd88bh Bug #2b): background pump error halts runLoop() so zero duplicate SKD calls spam!
+                out_no_spam = subprocess.run(
+                    [
+                        str(binp),
+                        "bg_pump_error_no_spam",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac_rotate.m3u8",
+                        str(base / "ic_bg_no_spam.log"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn("IC_BG_ERR_NO_SPAM_OK calls=6", out_no_spam.stdout)
+                with kd_srv.lock:
+                    self.assertEqual(len(kd_srv.active_decrypt), 0)
+                    self.assertEqual(len(kd_srv.active_exchange), 0)
+                    self.assertEqual(len(kd_srv.active_movie), 0)
 
                 # URLBag precedence: flat dotted enhanced-audio.hls-key-server-url ahead of fps-request.
                 out_enh_flat = subprocess.run(

@@ -41,6 +41,8 @@
 @property (nonatomic, copy) NSString *ksmUrl;
 @property (nonatomic, strong) id storeRequestContext;
 @property (nonatomic, assign) int64_t keyServerProtocolType;
+@property (nonatomic, assign) int64_t keyServerAdamID;
+@property (nonatomic, assign) int64_t secondaryAdamID;
 @end
 
 @implementation UniXNUBridgedTrackMeta
@@ -882,6 +884,34 @@ id safeReadObjIvar(id obj, const char *ivarName) {
     return object_getIvar(obj, iv);
 }
 
+int64_t safeReadInt64OrNumberSelector(id obj, SEL sel) {
+    if (!obj || !sel || ![obj respondsToSelector:sel]) {
+        return 0;
+    }
+    Method m = class_getInstanceMethod(object_getClass(obj), sel);
+    if (!m) {
+        return 0;
+    }
+    char retType[16] = {};
+    method_getReturnType(m, retType, sizeof(retType));
+    if (retType[0] == '@') {
+        id v = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(obj, sel);
+        if ([v isKindOfClass:[NSNumber class]]) {
+            return static_cast<NSNumber *>(v).longLongValue;
+        }
+        if ([v isKindOfClass:[NSString class]]) {
+            const char *s = static_cast<NSString *>(v).UTF8String;
+            return s ? atoll(s) : 0;
+        }
+        return 0;
+    }
+    if (retType[0] == 'q' || retType[0] == 'Q' || retType[0] == 'l' || retType[0] == 'L' ||
+        retType[0] == 'i' || retType[0] == 'I') {
+        return reinterpret_cast<int64_t (*)(id, SEL)>(objc_msgSend)(obj, sel);
+    }
+    return 0;
+}
+
 void captureHlsDictIntoMeta(id dictObj, UniXNUBridgedTrackMeta *meta) {
     if (!meta || ![dictObj isKindOfClass:[NSDictionary class]]) {
         return;
@@ -902,6 +932,48 @@ void captureHlsDictIntoMeta(id dictObj, UniXNUBridgedTrackMeta *meta) {
         meta.ksmUrl = pickStr(@[@"enhanced-audio.hls-key-server-url", @"hls-key-server-url",
                                 @"mp-hls-key-server-url", @"keyServerURL"]);
     }
+    if (meta.keyServerAdamID <= 0) {
+        for (NSString *k in @[@"hls-key-server-adam-id", @"key-server-adam-id", @"keyServerAdamID",
+                              @"asset-adam-id", @"songId"]) {
+            id v = d[k];
+            int64_t cand = 0;
+            if ([v isKindOfClass:[NSNumber class]]) {
+                cand = static_cast<NSNumber *>(v).longLongValue;
+            } else if ([v isKindOfClass:[NSString class]]) {
+                const char *s = static_cast<NSString *>(v).UTF8String;
+                cand = s ? atoll(s) : 0;
+            }
+            if (cand > 0) {
+                meta.keyServerAdamID = cand;
+                break;
+            }
+        }
+    }
+}
+
+void captureKeyServerAdamIdFromObjects(id item, id itavAsset, UniXNUBridgedTrackMeta *meta) {
+    if (!meta) {
+        return;
+    }
+    if (meta.keyServerAdamID <= 0) {
+        int64_t ks = 0;
+        if (itavAsset) {
+            ks = safeReadInt64OrNumberSelector(itavAsset, sel_registerName("keyServerAdamID"));
+        }
+        if (ks <= 0 && item) {
+            ks = safeReadInt64OrNumberSelector(item, sel_registerName("keyServerAdamID"));
+        }
+        if (ks > 0) {
+            meta.keyServerAdamID = ks;
+        }
+    }
+    if (meta.secondaryAdamID <= 0 && item) {
+        int64_t itemID = invokeInt64Selector(item, sel_registerName("storeItemInt64ID"));
+        int64_t subID = invokeInt64Selector(item, sel_registerName("storeSubscriptionAdamID"));
+        if (itemID > 0 && subID > 0 && itemID != subID) {
+            meta.secondaryAdamID = itemID;
+        }
+    }
 }
 
 void swz_ITAVAsset_loadAVAsset(id self, SEL _cmd) {
@@ -920,6 +992,7 @@ void swz_ITAVAsset_loadAVAsset(id self, SEL _cmd) {
                 tl_capturedTrackMeta.hlsUrl = origURL.absoluteString;
             }
             captureHlsDictIntoMeta(invokeObjSelector(self, sel_registerName("hlsMetadataDict")), tl_capturedTrackMeta);
+            captureKeyServerAdamIdFromObjects(nil, self, tl_capturedTrackMeta);
         }
         AVURLAsset *silentAsset = [AVURLAsset URLAssetWithURL:tl_silentAssetOverrideURL options:nil];
         if (silentAsset != nil && [self respondsToSelector:sel_registerName("setAvAsset:")]) {
@@ -963,14 +1036,15 @@ void swz_ITMP_createAVAsset(id self, SEL _cmd) {
     if (tl_forceUnbridged) {
         objc_setAssociatedObject(self, kBridgedAdamIDKey, @(0), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     } else {
+        id itav = invokeObjSelector(self, sel_registerName("itavAsset"));
         if (meta.hlsUrl.length == 0) {
-            id itav = invokeObjSelector(self, sel_registerName("itavAsset"));
             NSURL *u = coerceAssetURL(invokeObjSelector(itav, sel_registerName("assetURL")));
             if (u && u.absoluteString.length > 0) {
                 meta.hlsUrl = u.absoluteString;
             }
             captureHlsDictIntoMeta(invokeObjSelector(itav, sel_registerName("hlsMetadataDict")), meta);
         }
+        captureKeyServerAdamIdFromObjects(self, itav, meta);
         id ctx = safeReadObjIvar(self, "_storeRequestContext");
         if (ctx) {
             meta.storeRequestContext = ctx;
@@ -988,14 +1062,15 @@ void syncTrackMetaToPlayerItem(id item, AVPlayerItem *pi) {
     if (!meta) {
         meta = [[UniXNUBridgedTrackMeta alloc] init];
     }
+    id itav = invokeObjSelector(item, sel_registerName("itavAsset"));
     if (meta.hlsUrl.length == 0) {
-        id itav = invokeObjSelector(item, sel_registerName("itavAsset"));
         NSURL *u = coerceAssetURL(invokeObjSelector(itav, sel_registerName("assetURL")));
         if (u && u.absoluteString.length > 0) {
             meta.hlsUrl = u.absoluteString;
         }
         captureHlsDictIntoMeta(invokeObjSelector(itav, sel_registerName("hlsMetadataDict")), meta);
     }
+    captureKeyServerAdamIdFromObjects(item, itav, meta);
     if (!meta.storeRequestContext) {
         id ctx = safeReadObjIvar(item, "_storeRequestContext");
         if (ctx) {
@@ -1071,6 +1146,8 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay,
             if (meta.hlsUrl.length > 0) req.hlsUrl = meta.hlsUrl.UTF8String;
             if (meta.certUrl.length > 0) req.certUrl = meta.certUrl.UTF8String;
             if (meta.ksmUrl.length > 0) req.ksmUrl = meta.ksmUrl.UTF8String;
+            if (meta.keyServerAdamID > 0) req.keyServerAdamId = std::to_string(meta.keyServerAdamID);
+            if (meta.secondaryAdamID > 0) req.secondaryAdamId = std::to_string(meta.secondaryAdamID);
             req.keyServerProtocolType = meta.keyServerProtocolType;
             req.storeRequestContext = meta.storeRequestContext;
         }
