@@ -39,7 +39,10 @@ struct FairPlayTrackRequest {
     std::string hlsUrl;
     std::string certUrl;
     std::string ksmUrl;
-    int64_t keyServerProtocolType = 0;
+    // -1 = auto by endpoint URL (1 for /music/fps enhanced-audio KSM, 0 for legacy fpsRequest).
+    int64_t keyServerProtocolType = -1;
+    // 2 = ICStoreLeaseActionTypeStart (matches native Music.app ICSecureKeyDeliveryRequest).
+    int64_t leaseActionType = 2;
     bool isStoreKeyServer = true;
     double durationSec = 0.0;
     double startTimeSec = 0.0;
@@ -49,6 +52,26 @@ struct FairPlayTrackRequest {
     id storeRequestContext = nullptr;
 #endif
 };
+
+struct FpsKsmAttempt {
+    std::string url;
+    int64_t protocolType = 1;
+    int64_t leaseActionType = 2;
+};
+
+// Build the ordered, deduplicated list of FairPlay KSM (url, requestProtocolType, leaseActionType)
+// attempts. Precedence: reqKsmUrl > ICURLBag enhanced-audio.hls-key-server-url > ICURLBag fps-request
+// > default MZPlay.woa/music/fps.
+std::vector<FpsKsmAttempt> planFpsKsmAttempts(const std::string &reqKsmUrl,
+                                              const std::string &bagEnhancedKsmUrl,
+                                              const std::string &bagFpsRequestUrl,
+                                              int64_t reqProtocolType = -1,
+                                              int64_t reqLeaseActionType = 2);
+
+// Return true when a FairPlay controller error reflects a non-transient KSM/CoreFP/DRM failure
+// (e.g. ICKeyServerError -1002, HTTP 400 / ICError -7101/-7102, KD_PROCESS_CKC failure) that
+// warrants automatic runtime fallback to Widevine EME in auto mode.
+bool isFairPlayFallbackWorthyError(const std::string &err);
 
 // ---------------------------------------------------------------------------
 // Pure HLS m3u8 + fMP4 parser types (exposed for deterministic host unit tests)

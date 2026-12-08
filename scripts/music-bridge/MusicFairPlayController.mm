@@ -61,7 +61,7 @@ constexpr size_t kLogMaxBytes = 256u * 1024u;
 
 constexpr const char *kDefaultAppleFpsCertUrl = "https://s.mzstatic.com/skdtool_2021_certbundle.bin";
 constexpr const char *kDefaultAppleFpsKsmUrl =
-    "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest";
+    "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps";
 
 constexpr uint32_t fourcc(char a, char b, char c, char d) noexcept {
     return (static_cast<uint32_t>(static_cast<uint8_t>(a)) << 24) |
@@ -180,6 +180,11 @@ std::string trimAscii(const std::string &s) {
         --b;
     }
     return s.substr(a, b - a);
+}
+
+bool isEnhancedAudioFpsUrl(const std::string &url) {
+    std::string lower = toLowerAscii(url);
+    return lower.find("/music/fps") != std::string::npos;
 }
 
 std::string resolveRelativeUrl(const std::string &rel, const std::string &baseUrl) {
@@ -1090,6 +1095,104 @@ bool probeCoreFpFairPlayAvailable(const std::string &socketPath, double timeoutS
             json.find("\"kd_fps_decrypt\": true") != std::string::npos);
 }
 
+std::vector<FpsKsmAttempt> planFpsKsmAttempts(const std::string &reqKsmUrl,
+                                              const std::string &bagEnhancedKsmUrl,
+                                              const std::string &bagFpsRequestUrl,
+                                              int64_t reqProtocolType,
+                                              int64_t reqLeaseActionType) {
+    struct UrlCandidate {
+        std::string url;
+        bool isEnhancedAudio = false;
+    };
+    std::vector<UrlCandidate> urls;
+    auto addUrl = [&](const std::string &u, bool enhancedHint) {
+        std::string trimmed = trimAscii(u);
+        if (trimmed.empty()) {
+            return;
+        }
+        for (auto &existing : urls) {
+            if (existing.url == trimmed) {
+                existing.isEnhancedAudio = existing.isEnhancedAudio || enhancedHint;
+                return;
+            }
+        }
+        urls.push_back({std::move(trimmed), enhancedHint || isEnhancedAudioFpsUrl(u)});
+    };
+
+    // Precedence:
+    // 1. Explicit track metadata KSM URL (if provided by ITAVAsset.hlsMetadataDict)
+    // 2. ICURLBag enhanced-audio.hls-key-server-url (Apple Music MZPlay.woa/music/fps)
+    // 3. ICURLBag fps-request (secondary fallback when enhanced-audio is absent or fails)
+    // 4. Default kDefaultAppleFpsKsmUrl (MZPlay.woa/music/fps) if neither 1 nor 2 was present
+    addUrl(reqKsmUrl, false);
+    addUrl(bagEnhancedKsmUrl, true);
+    addUrl(bagFpsRequestUrl, false);
+    if (trimAscii(reqKsmUrl).empty() && trimAscii(bagEnhancedKsmUrl).empty()) {
+        addUrl(kDefaultAppleFpsKsmUrl, true);
+    }
+
+    const int64_t lease = (reqLeaseActionType >= 0) ? reqLeaseActionType : 2;
+    std::vector<FpsKsmAttempt> attempts;
+    attempts.reserve(urls.size() * 2);
+    for (size_t i = 0; i < urls.size(); ++i) {
+        const auto &cand = urls[i];
+        int64_t primaryProto = cand.isEnhancedAudio ? 1 : 0;
+        if (i == 0 && reqProtocolType >= 0) {
+            primaryProto = reqProtocolType;
+        }
+        int64_t secondaryProto = (primaryProto == 1) ? 0 : 1;
+        attempts.push_back({cand.url, primaryProto, lease});
+        attempts.push_back({cand.url, secondaryProto, lease});
+    }
+    return attempts;
+}
+
+bool isFairPlayFallbackWorthyError(const std::string &err) {
+    if (err.empty() || err == "cancelled" || err == "ksm_timeout" || err == "audio_renderer_failed") {
+        return false;
+    }
+    if (err.rfind("http_err:", 0) == 0 || err.rfind("ksm_http_err:", 0) == 0) {
+        return false;
+    }
+    // Purely transient NSURL transport/offline failures (e.g. Wi-Fi down) should not permanently
+    // abandon FairPlay for the session unless accompanied by an explicit KSM/server rejection.
+    const bool hasNsUrlErr = (err.find("domain=NSURLErrorDomain") != std::string::npos);
+    const bool hasKeyServerReject =
+        (err.find("domain=ICKeyServerError") != std::string::npos) ||
+        (err.find("code=-7101") != std::string::npos) ||
+        (err.find("code=-7102") != std::string::npos) ||
+        (err.find("status code 400") != std::string::npos) ||
+        (err.find("status code 401") != std::string::npos) ||
+        (err.find("status code 403") != std::string::npos);
+    if (hasNsUrlErr && !hasKeyServerReject) {
+        return false;
+    }
+    if (err.rfind("ksm_fail_", 0) == 0 ||
+        err.rfind("ksm_http_status_", 0) == 0 ||
+        err.rfind("ksm_objc_exception:", 0) == 0 ||
+        err == "ksm_no_ckc" ||
+        err == "ksm_missing_ckc" ||
+        err == "ksm_bad_json" ||
+        err == "ksm_invalid_ckc_b64" ||
+        err == "ksm_req_alloc_failed" ||
+        err == "itunescloud_unavailable" ||
+        err == "missing_store_request_context" ||
+        err == "itunescloud_missing_required_selectors" ||
+        err == "invalid_fps_cert" ||
+        err.rfind("kd_gen_movie_id_failed:", 0) == 0 ||
+        err.rfind("kd_gen_spc_failed:", 0) == 0 ||
+        err.rfind("kd_process_ckc_failed:", 0) == 0 ||
+        err.rfind("kd_decrypt_batch_failed:", 0) == 0 ||
+        err == "missing_hls_url" ||
+        err == "m3u8_no_playable_variant" ||
+        err == "m3u8_no_segments" ||
+        err == "fmp4_init_parse_failed" ||
+        err.rfind("audio_format_desc_failed:", 0) == 0) {
+        return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // MusicFairPlayController::Impl
 // ---------------------------------------------------------------------------
@@ -1126,6 +1229,7 @@ struct MusicFairPlayController::Impl {
     std::deque<FpCmd> cmdQueue;
 
     mutable std::mutex logMu;
+    std::mutex shutdownMu;
 
     std::atomic<bool> stopEvent{false};
     std::atomic<uint64_t> generation{0};
@@ -1144,7 +1248,8 @@ struct MusicFairPlayController::Impl {
 
     // Cached FairPlay cert & MovieId session in unixnu-corefp-helper
     std::string cachedBagCertUrl;
-    std::string cachedBagKsmUrl;
+    std::string cachedBagEnhancedKsmUrl;
+    std::string cachedBagFpsRequestUrl;
     double lastBagAttemptMono = -1000.0;
     std::string cachedCertUrl;
     std::vector<uint8_t> cachedCertBytes;
@@ -1625,7 +1730,8 @@ struct MusicFairPlayController::Impl {
 
     void populateFpsBagUrlsIfNeeded(const FairPlayTrackRequest &req, uint64_t myGen) {
         const bool needCertFromBag = config.testCertUrl.empty() && req.certUrl.empty() && cachedBagCertUrl.empty();
-        const bool needKsmFromBag = config.testKsmHttpUrl.empty() && req.ksmUrl.empty() && cachedBagKsmUrl.empty();
+        const bool needKsmFromBag = config.testKsmHttpUrl.empty() && req.ksmUrl.empty() &&
+                                    cachedBagEnhancedKsmUrl.empty() && cachedBagFpsRequestUrl.empty();
         if (!needCertFromBag && !needKsmFromBag) {
             return;
         }
@@ -1633,8 +1739,9 @@ struct MusicFairPlayController::Impl {
         if ((nowMono - lastBagAttemptMono) < 5.0) {
             return;
         }
-        // Resolve both "fps-cert" and "fps-request" from iTunesCloud's ICURLBagProvider whenever
-        // either URL is missing (never skip bag lookup just because req.certUrl was populated).
+        // Resolve "fps-cert", "enhanced-audio.hls-key-server-url" (via enhancedAudioConfiguration,
+        // nested "enhanced-audio" dictionary, or flat dotted bag key), and secondary "fps-request"
+        // from iTunesCloud's ICURLBagProvider whenever either cert or KSM URL is missing.
         @autoreleasepool {
             @try {
                 Class bagProvCls = NSClassFromString(@"ICURLBagProvider");
@@ -1654,39 +1761,88 @@ struct MusicFairPlayController::Impl {
                 lastBagAttemptMono = nowMono;
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                 __block NSString *bagCertUrl = nil;
-                __block NSString *bagKsmUrl = nil;
+                __block NSString *bagEnhancedKsmUrl = nil;
+                __block NSString *bagFpsRequestUrl = nil;
                 __block NSError *bagErr = nil;
                 __block NSString *bagExReason = nil;
                 void (^handler)(id, NSError *) = ^(id bag, NSError *err) {
                     @try {
                         bagErr = err;
                         if (bag) {
+                            auto coerceUrlStr = [](id v) -> NSString * {
+                                if ([v isKindOfClass:[NSURL class]]) {
+                                    NSString *abs = static_cast<NSURL *>(v).absoluteString;
+                                    return abs.length > 0 ? abs : nil;
+                                }
+                                if ([v isKindOfClass:[NSString class]]) {
+                                    NSString *s = static_cast<NSString *>(v);
+                                    return s.length > 0 ? s : nil;
+                                }
+                                return nil;
+                            };
                             SEL urlSel = sel_registerName("urlForBagKey:");
                             SEL strSel = sel_registerName("stringForBagKey:");
+                            SEL dictSel = sel_registerName("dictionaryForBagKey:");
+                            SEL valSel = sel_registerName("valueForBagKey:");
+                            SEL eaCfgSel = sel_registerName("enhancedAudioConfiguration");
+                            using GetObjFn = id (*)(id, SEL);
                             using BagKeyFn = id (*)(id, SEL, id);
                             auto grab = [&](NSString *key) -> NSString * {
                                 if ([bag respondsToSelector:urlSel]) {
-                                    id u = reinterpret_cast<BagKeyFn>(objc_msgSend)(bag, urlSel, key);
-                                    if ([u isKindOfClass:[NSURL class]]) {
-                                        NSString *abs = static_cast<NSURL *>(u).absoluteString;
-                                        if (abs.length > 0) return abs;
-                                    } else if ([u isKindOfClass:[NSString class]] && static_cast<NSString *>(u).length > 0) {
-                                        return static_cast<NSString *>(u);
+                                    if (NSString *s = coerceUrlStr(reinterpret_cast<BagKeyFn>(objc_msgSend)(bag, urlSel, key))) {
+                                        return s;
                                     }
                                 }
                                 if ([bag respondsToSelector:strSel]) {
-                                    id s = reinterpret_cast<BagKeyFn>(objc_msgSend)(bag, strSel, key);
-                                    if ([s isKindOfClass:[NSURL class]]) {
-                                        NSString *abs = static_cast<NSURL *>(s).absoluteString;
-                                        if (abs.length > 0) return abs;
-                                    } else if ([s isKindOfClass:[NSString class]] && static_cast<NSString *>(s).length > 0) {
-                                        return static_cast<NSString *>(s);
+                                    if (NSString *s = coerceUrlStr(reinterpret_cast<BagKeyFn>(objc_msgSend)(bag, strSel, key))) {
+                                        return s;
                                     }
                                 }
                                 return nil;
                             };
-                            bagCertUrl = grab(@"fps-cert");
-                            bagKsmUrl = grab(@"fps-request");
+
+                            // 1. Native macOS iTunesCloud ICURLBagEnhancedAudioConfiguration (nested "enhanced-audio" dict).
+                            NSString *eaCertUrl = nil;
+                            if ([bag respondsToSelector:eaCfgSel]) {
+                                id eaCfg = reinterpret_cast<GetObjFn>(objc_msgSend)(bag, eaCfgSel);
+                                if (eaCfg) {
+                                    SEL eaKsmSel = sel_registerName("keyServerURL");
+                                    SEL eaCertSel = sel_registerName("certificateURL");
+                                    if ([eaCfg respondsToSelector:eaKsmSel]) {
+                                        bagEnhancedKsmUrl = coerceUrlStr(reinterpret_cast<GetObjFn>(objc_msgSend)(eaCfg, eaKsmSel));
+                                    }
+                                    if ([eaCfg respondsToSelector:eaCertSel]) {
+                                        eaCertUrl = coerceUrlStr(reinterpret_cast<GetObjFn>(objc_msgSend)(eaCfg, eaCertSel));
+                                    }
+                                }
+                            }
+
+                            // 2. Direct nested dictionary lookup: bag["enhanced-audio"]["hls-key-server-url"].
+                            if (!bagEnhancedKsmUrl) {
+                                id eaDictObj = nil;
+                                if ([bag respondsToSelector:dictSel]) {
+                                    eaDictObj = reinterpret_cast<BagKeyFn>(objc_msgSend)(bag, dictSel, @"enhanced-audio");
+                                }
+                                if (!eaDictObj && [bag respondsToSelector:valSel]) {
+                                    eaDictObj = reinterpret_cast<BagKeyFn>(objc_msgSend)(bag, valSel, @"enhanced-audio");
+                                }
+                                if ([eaDictObj isKindOfClass:[NSDictionary class]]) {
+                                    NSDictionary *eaDict = static_cast<NSDictionary *>(eaDictObj);
+                                    bagEnhancedKsmUrl = coerceUrlStr(eaDict[@"hls-key-server-url"]);
+                                    if (!eaCertUrl) {
+                                        eaCertUrl = coerceUrlStr(eaDict[@"hls-key-cert-url"] ?: eaDict[@"certificate-url"]);
+                                    }
+                                }
+                            }
+
+                            // 3. Flat dotted bag key lookup ("enhanced-audio.hls-key-server-url").
+                            if (!bagEnhancedKsmUrl) {
+                                bagEnhancedKsmUrl = grab(@"enhanced-audio.hls-key-server-url");
+                            }
+
+                            // 4. Certificate URL & legacy secondary KSM URL ("fps-request").
+                            bagCertUrl = eaCertUrl ?: grab(@"fps-cert");
+                            bagFpsRequestUrl = grab(@"fps-request");
                         }
                     } @catch (NSException *ex) {
                         bagExReason = ex.reason ?: @"unknown";
@@ -1708,7 +1864,7 @@ struct MusicFairPlayController::Impl {
                 }
                 if (!signaled) {
                     if (!isCancelled(myGen)) {
-                        logLine("ICURLBagProvider timeout waiting for fps-cert/fps-request");
+                        logLine("ICURLBagProvider timeout waiting for fps-cert/enhanced-audio/fps-request");
                     }
                     return;
                 }
@@ -1722,14 +1878,19 @@ struct MusicFairPlayController::Impl {
                 if (bagCertUrl.length > 0 && bagCertUrl.UTF8String) {
                     cachedBagCertUrl = bagCertUrl.UTF8String;
                 }
-                if (bagKsmUrl.length > 0 && bagKsmUrl.UTF8String) {
-                    cachedBagKsmUrl = bagKsmUrl.UTF8String;
+                if (bagEnhancedKsmUrl.length > 0 && bagEnhancedKsmUrl.UTF8String) {
+                    cachedBagEnhancedKsmUrl = bagEnhancedKsmUrl.UTF8String;
                 }
-                if (!cachedBagCertUrl.empty() || !cachedBagKsmUrl.empty()) {
+                if (bagFpsRequestUrl.length > 0 && bagFpsRequestUrl.UTF8String) {
+                    cachedBagFpsRequestUrl = bagFpsRequestUrl.UTF8String;
+                }
+                if (!cachedBagCertUrl.empty() || !cachedBagEnhancedKsmUrl.empty() || !cachedBagFpsRequestUrl.empty()) {
                     logLine("ICURLBagProvider resolved fps-cert=" +
                             describeUrlHostPresence(nsUrlFromStdString(cachedBagCertUrl)) +
+                            " enhanced-audio.hls-key-server-url=" +
+                            describeUrlHostPresence(nsUrlFromStdString(cachedBagEnhancedKsmUrl)) +
                             " fps-request=" +
-                            describeUrlHostPresence(nsUrlFromStdString(cachedBagKsmUrl)));
+                            describeUrlHostPresence(nsUrlFromStdString(cachedBagFpsRequestUrl)));
                 }
             } @catch (NSException *ex) {
                 logLine(std::string("ICURLBagProvider exception: ") +
@@ -1752,15 +1913,10 @@ struct MusicFairPlayController::Impl {
         return kDefaultAppleFpsCertUrl;
     }
 
-    std::string resolveFpsKsmUrl(const FairPlayTrackRequest &req, uint64_t myGen) {
+    std::vector<FpsKsmAttempt> resolveFpsKsmAttempts(const FairPlayTrackRequest &req, uint64_t myGen) {
         populateFpsBagUrlsIfNeeded(req, myGen);
-        if (!req.ksmUrl.empty()) {
-            return req.ksmUrl;
-        }
-        if (!cachedBagKsmUrl.empty()) {
-            return cachedBagKsmUrl;
-        }
-        return kDefaultAppleFpsKsmUrl;
+        return planFpsKsmAttempts(req.ksmUrl, cachedBagEnhancedKsmUrl, cachedBagFpsRequestUrl,
+                                  req.keyServerProtocolType, req.leaseActionType);
     }
 
     bool ensureMovieIdSession(const FairPlayTrackRequest &req, uint64_t myGen, std::string *outErr) {
@@ -1899,21 +2055,26 @@ struct MusicFairPlayController::Impl {
                     certNsUrl = nsUrlFromStdString(kDefaultAppleFpsCertUrl);
                 }
 
-                std::string effKsmUrl = resolveFpsKsmUrl(req, myGen);
-                ksmNsUrl = nsUrlFromStdString(effKsmUrl);
-                if (!ksmNsUrl && !cachedBagKsmUrl.empty()) {
-                    ksmNsUrl = nsUrlFromStdString(cachedBagKsmUrl);
-                }
-                if (!ksmNsUrl) {
-                    ksmNsUrl = nsUrlFromStdString(kDefaultAppleFpsKsmUrl);
+                std::vector<FpsKsmAttempt> attempts = resolveFpsKsmAttempts(req, myGen);
+                if (attempts.empty()) {
+                    attempts.push_back({kDefaultAppleFpsKsmUrl, 1, 2});
+                    attempts.push_back({kDefaultAppleFpsKsmUrl, 0, 2});
                 }
 
-                int64_t protoCandidates[2] = {req.keyServerProtocolType, (req.keyServerProtocolType == 0 ? 1 : 0)};
                 std::string lastAttemptErr = "ksm_no_ckc";
-                for (int attempt = 0; attempt < 2; ++attempt) {
+                std::string firstRejectErr;
+                std::string timedOutUrl;
+                for (const auto &att : attempts) {
                     if (isCancelled(myGen)) {
                         if (outErr) *outErr = "cancelled";
                         return false;
+                    }
+                    if (!timedOutUrl.empty() && att.url == timedOutUrl) {
+                        continue;
+                    }
+                    ksmNsUrl = nsUrlFromStdString(att.url);
+                    if (!ksmNsUrl) {
+                        ksmNsUrl = nsUrlFromStdString(kDefaultAppleFpsKsmUrl);
                     }
                     using InitReqFn = id (*)(id, SEL, id, id);
                     id kdReq = reinterpret_cast<InitReqFn>(objc_msgSend)([reqCls alloc], initReqSel, ctx, spcData);
@@ -1947,10 +2108,10 @@ struct MusicFairPlayController::Impl {
                         reinterpret_cast<SetBoolFn>(objc_msgSend)(kdReq, setStoreSel, req.isStoreKeyServer ? YES : NO);
                     }
                     if ([kdReq respondsToSelector:setProtoSel]) {
-                        reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, setProtoSel, protoCandidates[attempt]);
+                        reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, setProtoSel, att.protocolType);
                     }
                     if ([kdReq respondsToSelector:setLeaseSel]) {
-                        reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, setLeaseSel, 0);
+                        reinterpret_cast<SetIntFn>(objc_msgSend)(kdReq, setLeaseSel, att.leaseActionType);
                     }
 
                     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -2007,7 +2168,9 @@ struct MusicFairPlayController::Impl {
                     }
                     if (timedOut) {
                         lastAttemptErr = "ksm_timeout";
-                        logLine(lastAttemptErr + " proto=" + std::to_string(protoCandidates[attempt]) +
+                        timedOutUrl = att.url;
+                        logLine(lastAttemptErr + " proto=" + std::to_string(att.protocolType) +
+                                " lease=" + std::to_string(att.leaseActionType) +
                                 " certUrl=" + describeUrlHostPresence(certNsUrl) +
                                 " ksmUrl=" + describeUrlHostPresence(ksmNsUrl));
                         continue;
@@ -2019,21 +2182,29 @@ struct MusicFairPlayController::Impl {
                     if (ckcData && ckcData.length > 0) {
                         outCkc->resize(ckcData.length);
                         memcpy(outCkc->data(), ckcData.bytes, ckcData.length);
-                        logLine("KSM CKC OK (proto=" + std::to_string(protoCandidates[attempt]) +
+                        logLine("KSM CKC OK (proto=" + std::to_string(att.protocolType) +
+                                ", lease=" + std::to_string(att.leaseActionType) +
+                                ", ksmUrl=" + describeUrlHostPresence(ksmNsUrl) +
                                 ", len=" + std::to_string(ckcData.length) + ")");
                         return true;
                     }
                     std::string errDetail = formatNsErrorDetail(respErr);
-                    lastAttemptErr = "ksm_fail_proto" + std::to_string(protoCandidates[attempt]) +
+                    lastAttemptErr = "ksm_fail_proto" + std::to_string(att.protocolType) +
+                                     "_lease" + std::to_string(att.leaseActionType) +
                                      "_st" + std::to_string(respStatus) +
                                      "_ft" + std::to_string(respFailure);
                     if (!errDetail.empty()) {
                         lastAttemptErr += ":" + errDetail;
                     }
+                    if (firstRejectErr.empty() && isFairPlayFallbackWorthyError(lastAttemptErr)) {
+                        firstRejectErr = lastAttemptErr;
+                    }
                     logLine(lastAttemptErr + " certUrl=" + describeUrlHostPresence(certNsUrl) +
                             " ksmUrl=" + describeUrlHostPresence(ksmNsUrl));
                 }
-                if (outErr) *outErr = lastAttemptErr;
+                if (outErr) {
+                    *outErr = !firstRejectErr.empty() ? firstRejectErr : lastAttemptErr;
+                }
                 return false;
             } @catch (NSException *ex) {
                 std::string msg = std::string("ksm_objc_exception:") +
@@ -2640,6 +2811,7 @@ struct MusicFairPlayController::Impl {
     }
 
     void shutdown() {
+        std::lock_guard<std::mutex> shutdownLk(shutdownMu);
         bool expected = false;
         if (!stopEvent.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             return;

@@ -635,6 +635,7 @@ FAIRPLAY_HARNESS_MM = r"""
 
 extern "C" void unixnu_music_bridge_install_for_testing(void);
 extern "C" const char *unixnu_music_bridge_backend_name_for_testing(void);
+extern "C" int unixnu_music_bridge_is_fairplay_fallback_error_for_testing(const char *err);
 extern "C" int unixnu_music_bridge_spawned_chrome_pid_for_testing(void);
 extern "C" uint64_t unixnu_music_bridge_fairplay_enqueued_samples_for_testing(void);
 extern "C" int unixnu_music_bridge_buffer_hold_active_for_testing(void);
@@ -781,6 +782,65 @@ int main(int argc, char **argv) {
             return 0;
         }
 
+        if (strcmp(mode, "ksm_policy") == 0) {
+            const std::string enhanced = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps";
+            const std::string legacy = "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest";
+
+            // 1. Both enhanced-audio.hls-key-server-url and fps-request present: enhanced first with proto=1, lease=2.
+            auto aBoth = unixnu::music::planFpsKsmAttempts("", enhanced, legacy, -1, 2);
+            assert(aBoth.size() == 4);
+            assert(aBoth[0].url == enhanced && aBoth[0].protocolType == 1 && aBoth[0].leaseActionType == 2);
+            assert(aBoth[1].url == enhanced && aBoth[1].protocolType == 0 && aBoth[1].leaseActionType == 2);
+            assert(aBoth[2].url == legacy && aBoth[2].protocolType == 0 && aBoth[2].leaseActionType == 2);
+            assert(aBoth[3].url == legacy && aBoth[3].protocolType == 1 && aBoth[3].leaseActionType == 2);
+
+            // 2. Empty bag falls back to kDefaultAppleFpsKsmUrl (MZPlay.woa/music/fps, proto=1, lease=2).
+            auto aEmpty = unixnu::music::planFpsKsmAttempts("", "", "", -1, 2);
+            assert(aEmpty.size() == 2);
+            assert(aEmpty[0].url == enhanced && aEmpty[0].protocolType == 1 && aEmpty[0].leaseActionType == 2);
+            assert(aEmpty[1].url == enhanced && aEmpty[1].protocolType == 0 && aEmpty[1].leaseActionType == 2);
+
+            // 3. enhanced-audio absent, only fps-request present: fps-request first (proto=0), default MZPlay second.
+            auto aLegacyOnly = unixnu::music::planFpsKsmAttempts("", "", legacy, -1, 2);
+            assert(aLegacyOnly.size() == 4);
+            assert(aLegacyOnly[0].url == legacy && aLegacyOnly[0].protocolType == 0 && aLegacyOnly[0].leaseActionType == 2);
+            assert(aLegacyOnly[1].url == legacy && aLegacyOnly[1].protocolType == 1 && aLegacyOnly[1].leaseActionType == 2);
+            assert(aLegacyOnly[2].url == enhanced && aLegacyOnly[2].protocolType == 1 && aLegacyOnly[2].leaseActionType == 2);
+            assert(aLegacyOnly[3].url == enhanced && aLegacyOnly[3].protocolType == 0 && aLegacyOnly[3].leaseActionType == 2);
+
+            // 4. Explicit req.ksmUrl takes precedence, deduplicates, and honors explicit proto/lease overrides.
+            auto aExplicit = unixnu::music::planFpsKsmAttempts(enhanced, enhanced, legacy, 0, 0);
+            assert(aExplicit.size() == 4);
+            assert(aExplicit[0].url == enhanced && aExplicit[0].protocolType == 0 && aExplicit[0].leaseActionType == 0);
+            assert(aExplicit[1].url == enhanced && aExplicit[1].protocolType == 1 && aExplicit[1].leaseActionType == 0);
+            assert(aExplicit[2].url == legacy && aExplicit[2].protocolType == 0 && aExplicit[2].leaseActionType == 0);
+
+            // 5. Fallback error classifier: non-transient KSM/CoreFP errors return 1, transient/offline return 0.
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing(
+                       "ksm_fail_proto0_lease2_st0_ft0:domain=ICKeyServerError code=-1002 desc=\"Key server returned non-zero status\"") == 1);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing(
+                       "ksm_fail_proto1_lease2_st0_ft0:domain=ICError code=-7101 desc=\"Received HTTP error status code 400\"") == 1);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing(
+                       "ksm_fail_proto1_lease2_st0_ft0:domain=ICError code=-7102") == 1);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("ksm_http_status_400") == 1);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("ksm_http_status_500") == 1);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("kd_process_ckc_failed:-42650") == 1);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("missing_hls_url") == 1);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("ksm_objc_exception:NSInvalidArgumentException:bad") == 1);
+
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("") == 0);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("cancelled") == 0);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("ksm_timeout") == 0);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("audio_renderer_failed") == 0);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("http_err:The Internet connection appears to be offline.") == 0);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("ksm_http_err:timed out") == 0);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing(
+                       "ksm_fail_proto1_lease2_st0_ft0:domain=ICError code=-7009 underlying=(domain=NSURLErrorDomain code=-1009)") == 0);
+
+            printf("KSM_POLICY_OK\n");
+            return 0;
+        }
+
         if (strcmp(mode, "backend_mode") == 0) {
             unixnu_music_bridge_install_for_testing();
             printf("BACKEND=%s\n", unixnu_music_bridge_backend_name_for_testing());
@@ -856,8 +916,56 @@ int main(int argc, char **argv) {
                 }
             }
             assert(released);
+            // Under strict UNIXNU_MUSIC_BACKEND=fairplay, backend must NOT fall back to Widevine.
+            assert(strcmp(unixnu_music_bridge_backend_name_for_testing(), "fairplay") == 0);
             [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationWillTerminateNotification" object:nil];
             printf("BRIDGE_FP_ERR_HOLD_RELEASED_OK\n");
+            return 0;
+        }
+
+        if (strcmp(mode, "bridge_fairplay_auto_fallback_to_widevine") == 0) {
+            assert(argc >= 3);
+            const char *m3u8Url = argv[2];
+            unixnu_music_bridge_install_for_testing();
+            assert(strcmp(unixnu_music_bridge_backend_name_for_testing(), "fairplay") == 0);
+
+            ITMPAVItem *item = [[ITMPAVItem alloc] init];
+            item.storeSubscriptionAdamID = 6774736445;
+            item.durationFromExternalMetadata = 180.0;
+            item.isHLSAsset = YES;
+            item.sourceURLString = [NSString stringWithUTF8String:m3u8Url];
+            [item createAVAsset];
+            [item createAVPlayerItem];
+
+            AVQueuePlayer *qp = [AVQueuePlayer queuePlayerWithItems:@[item.playerItem]];
+            [item _didBecomeActivePlayerItem];
+            [qp setVolume:0.42f];
+            [qp play];
+
+            bool switched = false;
+            for (int i = 0; i < 100; ++i) {
+                spinRunLoop(0.05);
+                if (strcmp(unixnu_music_bridge_backend_name_for_testing(), "widevine") == 0) {
+                    switched = true;
+                    break;
+                }
+            }
+            assert(switched);
+            // Allow fallback replay + CDP commands to settle, then verify mute, volume, seek, pause, play.
+            spinRunLoop(0.6);
+            [qp setVolume:0.0f];
+            spinRunLoop(0.15);
+            [qp setVolume:0.70f];
+            spinRunLoop(0.15);
+            [qp seekToTime:CMTimeMakeWithSeconds(1.5, 1000) completionHandler:^(BOOL) {}];
+            spinRunLoop(0.2);
+            [qp pause];
+            spinRunLoop(0.2);
+            [qp play];
+            spinRunLoop(0.25);
+
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationWillTerminateNotification" object:nil];
+            printf("BRIDGE_FP_AUTO_FALLBACK_OK\n");
             return 0;
         }
 
@@ -904,6 +1012,8 @@ int main(int argc, char **argv) {
 
 
 ITUNESCLOUD_KSM_HARNESS_MM = r"""
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
 #include "MusicFairPlayController.hpp"
 #include <assert.h>
@@ -914,6 +1024,63 @@ ITUNESCLOUD_KSM_HARNESS_MM = r"""
 #include <mutex>
 #include <string>
 
+extern "C" void unixnu_music_bridge_install_for_testing(void);
+extern "C" const char *unixnu_music_bridge_backend_name_for_testing(void);
+
+@interface ITAVAsset : NSObject
+@property (nonatomic, copy) NSString *assetURL;
+@property (nonatomic, strong) NSDictionary *hlsMetadataDict;
+@property (nonatomic, strong) AVURLAsset *avAsset;
+- (void)loadAVAsset;
+@end
+@implementation ITAVAsset
+- (AVURLAsset *)avAsset {
+    if (!_avAsset) [self loadAVAsset];
+    return _avAsset;
+}
+- (void)loadAVAsset {
+    if (self.assetURL.length > 0) {
+        NSURL *u = [NSURL URLWithString:self.assetURL];
+        if (u) self.avAsset = [AVURLAsset URLAssetWithURL:u options:nil];
+    }
+}
+@end
+
+@interface ITMPAVItem : NSObject
+@property (nonatomic, assign) int64_t storeSubscriptionAdamID;
+@property (nonatomic, assign) int64_t storeItemInt64ID;
+@property (nonatomic, assign) double durationFromExternalMetadata;
+@property (nonatomic, assign) BOOL isHLSAsset;
+@property (nonatomic, copy) NSString *sourceURLString;
+@property (nonatomic, strong) ITAVAsset *itavAsset;
+@property (nonatomic, strong) AVURLAsset *asset;
+@property (nonatomic, strong) AVPlayerItem *playerItem;
+- (void)setupForHLSStreaming:(id)asset contentKeyStore:(id)store isOfflineHLS:(BOOL)offline;
+- (void)prepareProtectedContent;
+- (void)createAVAsset;
+- (void)createAVPlayerItem;
+- (void)_didBecomeActivePlayerItem;
+- (void)_didResignActivePlayerItem;
+@end
+@implementation ITMPAVItem
+- (void)setupForHLSStreaming:(id)asset contentKeyStore:(id)store isOfflineHLS:(BOOL)offline {
+    (void)asset; (void)store; (void)offline;
+}
+- (void)prepareProtectedContent {}
+- (void)createAVAsset {
+    self.itavAsset = [[ITAVAsset alloc] init];
+    self.itavAsset.assetURL = self.sourceURLString;
+    AVURLAsset *a = [self.itavAsset avAsset];
+    if (self.isHLSAsset) [self setupForHLSStreaming:a contentKeyStore:nil isOfflineHLS:NO];
+    self.asset = a;
+}
+- (void)createAVPlayerItem {
+    self.playerItem = [AVPlayerItem playerItemWithAsset:self.asset];
+}
+- (void)_didBecomeActivePlayerItem {}
+- (void)_didResignActivePlayerItem {}
+@end
+
 static std::atomic<int> gSetITunesStoreCalls{0};
 static std::atomic<int> gSetITunesStoreLastVal{-1};
 static std::atomic<int> gPerformCalls{0};
@@ -923,11 +1090,24 @@ static std::atomic<int> gBagContextNonNilCount{0};
 static std::atomic<bool> gThrowInPerform{false};
 static std::atomic<bool> gReturnSyntheticError{false};
 static std::atomic<bool> gBagReturnEmpty{false};
+static std::atomic<bool> gBagProvideNestedEnhanced{false};
+static std::atomic<bool> gBagProvideFlatEnhanced{false};
+static std::atomic<bool> gRejectEnhancedAndAcceptLegacyProto0{false};
+static std::atomic<bool> gRejectAllWith1002And7101{false};
 static std::mutex gCaptureMu;
 static std::string gBagCertUrl;
+static std::string gBagEnhancedKsmUrl;
 static std::string gBagKsmUrl;
 static std::string gLastCertUrl;
 static std::string gLastKsmUrl;
+static int64_t gLastProto = -1;
+static int64_t gLastLease = -1;
+struct AttemptRecord {
+    std::string ksmUrl;
+    int64_t proto;
+    int64_t lease;
+};
+static std::vector<AttemptRecord> gAttempts;
 
 @interface ICUserIdentity : NSObject
 + (instancetype)activeAccount;
@@ -948,13 +1128,26 @@ static std::string gLastKsmUrl;
 }
 @end
 
+@interface ICURLBagEnhancedAudioConfiguration : NSObject
+@property (nonatomic, copy) NSURL *keyServerURL;
+@property (nonatomic, copy) NSURL *certificateURL;
+@end
+@implementation ICURLBagEnhancedAudioConfiguration
+@end
+
 @interface ICURLBag : NSObject
-@property (nonatomic, copy) NSDictionary<NSString *, NSURL *> *urls;
+@property (nonatomic, copy) NSDictionary<NSString *, id> *urls;
+@property (nonatomic, copy) NSDictionary<NSString *, NSDictionary *> *dicts;
+@property (nonatomic, strong) ICURLBagEnhancedAudioConfiguration *enhancedAudioConfiguration;
 - (id)urlForBagKey:(NSString *)key;
+- (id)dictionaryForBagKey:(NSString *)key;
 @end
 @implementation ICURLBag
 - (id)urlForBagKey:(NSString *)key {
     return self.urls[key];
+}
+- (id)dictionaryForBagKey:(NSString *)key {
+    return self.dicts[key];
 }
 @end
 
@@ -976,13 +1169,15 @@ static std::string gLastKsmUrl;
     }
     ICURLBag *bag = [[ICURLBag alloc] init];
     if (!gBagReturnEmpty.load()) {
-        std::string certS, ksmS;
+        std::string certS, enhS, ksmS;
         {
             std::lock_guard<std::mutex> lk(gCaptureMu);
             certS = gBagCertUrl;
+            enhS = gBagEnhancedKsmUrl;
             ksmS = gBagKsmUrl;
         }
-        NSMutableDictionary<NSString *, NSURL *> *d = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, id> *d = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSDictionary *> *dicts = [NSMutableDictionary dictionary];
         if (!certS.empty()) {
             NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:certS.c_str()]];
             if (u) d[@"fps-cert"] = u;
@@ -991,9 +1186,23 @@ static std::string gLastKsmUrl;
             NSURL *u = [NSURL URLWithString:[NSString stringWithUTF8String:ksmS.c_str()]];
             if (u) d[@"fps-request"] = u;
         }
+        if (!enhS.empty()) {
+            NSURL *eu = [NSURL URLWithString:[NSString stringWithUTF8String:enhS.c_str()]];
+            if (gBagProvideNestedEnhanced.load() && eu) {
+                ICURLBagEnhancedAudioConfiguration *ea = [[ICURLBagEnhancedAudioConfiguration alloc] init];
+                ea.keyServerURL = eu;
+                bag.enhancedAudioConfiguration = ea;
+                dicts[@"enhanced-audio"] = @{@"hls-key-server-url": eu.absoluteString};
+            }
+            if (gBagProvideFlatEnhanced.load() && eu) {
+                d[@"enhanced-audio.hls-key-server-url"] = eu;
+            }
+        }
         bag.urls = d;
+        bag.dicts = dicts;
     } else {
         bag.urls = @{};
+        bag.dicts = @{};
     }
     if (handler) handler(bag, nil);
 }
@@ -1041,6 +1250,7 @@ static std::string gLastKsmUrl;
 }
 - (void)performWithResponseHandler:(void (^)(ICSecureKeyDeliveryResponse *resp, NSError *err))handler {
     gPerformCalls.fetch_add(1);
+    std::string curKsm;
     {
         std::lock_guard<std::mutex> lk(gCaptureMu);
         gLastCertUrl = (self.certificateURL && self.certificateURL.absoluteString.UTF8String)
@@ -1049,6 +1259,10 @@ static std::string gLastKsmUrl;
         gLastKsmUrl = (self.keyServerURL && self.keyServerURL.absoluteString.UTF8String)
                           ? self.keyServerURL.absoluteString.UTF8String
                           : "";
+        curKsm = gLastKsmUrl;
+        gLastProto = self.requestProtocolType;
+        gLastLease = self.leaseActionType;
+        gAttempts.push_back({gLastKsmUrl, self.requestProtocolType, self.leaseActionType});
     }
     if (gThrowInPerform.load()) {
         @throw [NSException exceptionWithName:NSInvalidArgumentException
@@ -1066,6 +1280,36 @@ static std::string gLastKsmUrl;
                                               }];
         if (handler) handler(nil, missingErr);
         return;
+    }
+    if (gRejectAllWith1002And7101.load()) {
+        NSError *err = nil;
+        if (self.requestProtocolType == 0) {
+            err = [NSError errorWithDomain:@"ICKeyServerError"
+                                      code:-1002
+                                  userInfo:@{NSLocalizedDescriptionKey: @"Key server returned non-zero status in response"}];
+        } else {
+            err = [NSError errorWithDomain:@"ICError"
+                                      code:-7101
+                                  userInfo:@{NSLocalizedDescriptionKey: @"Received HTTP error status code 400"}];
+        }
+        if (handler) handler(nil, err);
+        return;
+    }
+    if (gRejectEnhancedAndAcceptLegacyProto0.load()) {
+        if (curKsm.find("/music/fps") != std::string::npos) {
+            NSError *rej = [NSError errorWithDomain:@"ICKeyServerError"
+                                               code:-1002
+                                           userInfo:@{NSLocalizedDescriptionKey: @"Key server returned non-zero status in response"}];
+            if (handler) handler(nil, rej);
+            return;
+        }
+        if (self.requestProtocolType != 0) {
+            NSError *badProto = [NSError errorWithDomain:@"ICError"
+                                                    code:-7101
+                                                userInfo:@{NSLocalizedDescriptionKey: @"Received HTTP error status code 400"}];
+            if (handler) handler(nil, badProto);
+            return;
+        }
     }
     if (gReturnSyntheticError.load()) {
         NSError *under = [NSError errorWithDomain:@"NSURLErrorDomain"
@@ -1103,7 +1347,186 @@ int main(int argc, char **argv) {
         {
             std::lock_guard<std::mutex> lk(gCaptureMu);
             gBagCertUrl = argv[3];
+            gBagEnhancedKsmUrl = "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps";
             gBagKsmUrl = "https://bag-ksm.example.apple.com/wa/fpsRequest";
+            gAttempts.clear();
+        }
+        gBagProvideNestedEnhanced.store(false);
+        gBagProvideFlatEnhanced.store(false);
+        gRejectEnhancedAndAcceptLegacyProto0.store(false);
+        gRejectAllWith1002And7101.store(false);
+
+        if (strcmp(mode, "bridge_ic_1002_auto_fallback") == 0) {
+            // Live #91 failure reproduction through full MusicBridge + ICSecureKeyDeliveryRequest:
+            // All 4 KSM attempts (enhanced proto 1/0 + fps-request proto 0/1) reject with -1002 / -7101 ->
+            // MusicBridge automatically falls back to Widevine EME in auto mode with volume preserved.
+            gThrowInPerform.store(false);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(false);
+            gBagProvideNestedEnhanced.store(true);
+            gRejectAllWith1002And7101.store(true);
+
+            unixnu_music_bridge_install_for_testing();
+            assert(strcmp(unixnu_music_bridge_backend_name_for_testing(), "fairplay") == 0);
+
+            ITMPAVItem *item = [[ITMPAVItem alloc] init];
+            item.storeSubscriptionAdamID = 905221558;
+            item.durationFromExternalMetadata = 200.0;
+            item.isHLSAsset = YES;
+            item.sourceURLString = [NSString stringWithUTF8String:argv[4]];
+            [item createAVAsset];
+            [item createAVPlayerItem];
+
+            AVQueuePlayer *qp = [AVQueuePlayer queuePlayerWithItems:@[item.playerItem]];
+            [item _didBecomeActivePlayerItem];
+            [qp setVolume:0.55f];
+            [qp play];
+
+            bool switched = false;
+            for (int i = 0; i < 120; ++i) {
+                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+                if (strcmp(unixnu_music_bridge_backend_name_for_testing(), "widevine") == 0) {
+                    switched = true;
+                    break;
+                }
+            }
+            assert(switched);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+            {
+                std::lock_guard<std::mutex> lk(gCaptureMu);
+                assert(gAttempts.size() == 4);
+                assert(gAttempts[0].ksmUrl == "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps" &&
+                       gAttempts[0].proto == 1 && gAttempts[0].lease == 2);
+                assert(gAttempts[1].ksmUrl == "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps" &&
+                       gAttempts[1].proto == 0 && gAttempts[1].lease == 2);
+                assert(gAttempts[2].ksmUrl == "https://bag-ksm.example.apple.com/wa/fpsRequest" &&
+                       gAttempts[2].proto == 0 && gAttempts[2].lease == 2);
+                assert(gAttempts[3].ksmUrl == "https://bag-ksm.example.apple.com/wa/fpsRequest" &&
+                       gAttempts[3].proto == 1 && gAttempts[3].lease == 2);
+            }
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"NSApplicationWillTerminateNotification" object:nil];
+            printf("IC_BRIDGE_1002_AUTO_FALLBACK_OK attempts=%zu\n", gAttempts.size());
+            return 0;
+        }
+
+        if (strcmp(mode, "enhanced_nested_precedence") == 0) {
+            // Real macOS 27.3 ICURLBag layout: nested enhanced-audio.hls-key-server-url AND fps-request.
+            // Must prefer enhanced-audio (MZPlay.woa/music/fps) with requestProtocolType=1 and leaseActionType=2!
+            gThrowInPerform.store(false);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(false);
+            gBagProvideNestedEnhanced.store(true);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "6774736445";
+            req.hlsUrl = argv[4];
+            req.certUrl = argv[3];
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if ((st.playbackState == "playing" || st.playbackState == "ended") &&
+                    ctrl.enqueuedSamplesCountForTesting() >= 10) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "playing" || st.playbackState == "ended");
+            assert(gMissingUrl7101Count.load() == 0);
+            assert(gPerformCalls.load() == 1);
+            {
+                std::lock_guard<std::mutex> lk(gCaptureMu);
+                assert(gLastKsmUrl == "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps");
+                assert(gLastProto == 1);
+                assert(gLastLease == 2);
+            }
+            ctrl.shutdown();
+            printf("IC_KSM_ENHANCED_NESTED_OK ksm=%s proto=%lld lease=%lld\n",
+                   gLastKsmUrl.c_str(), static_cast<long long>(gLastProto), static_cast<long long>(gLastLease));
+            return 0;
+        }
+
+        if (strcmp(mode, "enhanced_flat_precedence") == 0) {
+            // Flat dotted bag key "enhanced-audio.hls-key-server-url" ahead of "fps-request".
+            gThrowInPerform.store(false);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(false);
+            gBagProvideFlatEnhanced.store(true);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "6774736445";
+            req.hlsUrl = argv[4];
+            req.certUrl = argv[3];
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if ((st.playbackState == "playing" || st.playbackState == "ended") &&
+                    ctrl.enqueuedSamplesCountForTesting() >= 10) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "playing" || st.playbackState == "ended");
+            assert(gPerformCalls.load() == 1);
+            {
+                std::lock_guard<std::mutex> lk(gCaptureMu);
+                assert(gLastKsmUrl == "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps");
+                assert(gLastProto == 1);
+                assert(gLastLease == 2);
+            }
+            ctrl.shutdown();
+            printf("IC_KSM_ENHANCED_FLAT_OK ksm=%s proto=%lld lease=%lld\n",
+                   gLastKsmUrl.c_str(), static_cast<long long>(gLastProto), static_cast<long long>(gLastLease));
+            return 0;
+        }
+
+        if (strcmp(mode, "enhanced_fail_falls_back_to_fps_request") == 0) {
+            // Primary enhanced-audio endpoint fails both proto=1 and proto=0 -> falls back to fps-request (proto=0, lease=2).
+            gThrowInPerform.store(false);
+            gReturnSyntheticError.store(false);
+            gBagReturnEmpty.store(false);
+            gBagProvideNestedEnhanced.store(true);
+            gRejectEnhancedAndAcceptLegacyProto0.store(true);
+            unixnu::music::MusicFairPlayController ctrl(cfg);
+            unixnu::music::FairPlayTrackRequest req;
+            req.adamId = "6774736445";
+            req.hlsUrl = argv[4];
+            req.certUrl = argv[3];
+            req.isStoreKeyServer = true;
+            req.durationSec = 2.0;
+            req.play = true;
+            ctrl.loadPlay(req);
+            for (int i = 0; i < 80; ++i) {
+                usleep(50000);
+                auto st = ctrl.getState();
+                if ((st.playbackState == "playing" || st.playbackState == "ended") &&
+                    ctrl.enqueuedSamplesCountForTesting() >= 10) {
+                    break;
+                }
+            }
+            auto st = ctrl.getState();
+            assert(st.playbackState == "playing" || st.playbackState == "ended");
+            {
+                std::lock_guard<std::mutex> lk(gCaptureMu);
+                assert(gAttempts.size() == 3);
+                assert(gAttempts[0].ksmUrl == "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps" &&
+                       gAttempts[0].proto == 1 && gAttempts[0].lease == 2);
+                assert(gAttempts[1].ksmUrl == "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps" &&
+                       gAttempts[1].proto == 0 && gAttempts[1].lease == 2);
+                assert(gAttempts[2].ksmUrl == "https://bag-ksm.example.apple.com/wa/fpsRequest" &&
+                       gAttempts[2].proto == 0 && gAttempts[2].lease == 2);
+            }
+            ctrl.shutdown();
+            printf("IC_KSM_SECONDARY_FALLBACK_OK attempts=%zu final=%s\n",
+                   gAttempts.size(), gLastKsmUrl.c_str());
+            return 0;
         }
 
         if (strcmp(mode, "ok") == 0) {
@@ -1224,10 +1647,13 @@ int main(int argc, char **argv) {
             {
                 std::lock_guard<std::mutex> lk(gCaptureMu);
                 assert(gLastCertUrl == argv[3]);
-                assert(gLastKsmUrl == "https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest");
+                assert(gLastKsmUrl == "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps");
+                assert(gLastProto == 1);
+                assert(gLastLease == 2);
             }
             ctrl.shutdown();
-            printf("IC_KSM_DEFAULT_FALLBACK_OK ksm=%s\n", gLastKsmUrl.c_str());
+            printf("IC_KSM_DEFAULT_FALLBACK_OK ksm=%s proto=%lld lease=%lld\n",
+                   gLastKsmUrl.c_str(), static_cast<long long>(gLastProto), static_cast<long long>(gLastLease));
             return 0;
         }
 
@@ -1546,6 +1972,14 @@ class MockFairPlayHttpServer:
                     self.end_headers()
                     self.wfile.write(raw)
                     return
+                if path == "/ksm_fail_400":
+                    raw = b'{"error":"synthetic_ksm_400"}'
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
                 obj = json.loads(body.decode("utf-8"))
                 with parent.lock:
                     parent.ksm_requests.append(obj)
@@ -1792,6 +2226,14 @@ class MusicBridgeTests(unittest.TestCase):
                 timeout=20.0,
             )
             self.assertIn("PARSERS_OK", out.stdout)
+            out_pol = subprocess.run(
+                [str(binp), "ksm_policy"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            self.assertIn("KSM_POLICY_OK", out_pol.stdout)
 
     def test_fairplay_dual_backend_switch_and_e2e_aac_and_alac_pipeline_asan(self):
         aac_init, aac_seg = _build_synthetic_encrypted_fmp4("aac", xor_key=0x5A)
@@ -1906,8 +2348,9 @@ class MusicBridgeTests(unittest.TestCase):
                     self.assertEqual(len(kd_srv.active_exchange), 0)
                     self.assertEqual(len(kd_srv.active_movie), 0)
 
-                # 6. FairPlay backend error releases MusicBridge bufferHold immediately (no 20s bounce)
+                # 6. Strict UNIXNU_MUSIC_BACKEND=fairplay: FairPlay error releases bufferHold immediately and does NOT fall back
                 env_err = dict(env_auto)
+                env_err["UNIXNU_MUSIC_BACKEND"] = "fairplay"
                 env_err["UNIXNU_MUSIC_TEST_CERT_URL"] = f"{http_srv.base_url}/cert.der"
                 env_err["UNIXNU_MUSIC_TEST_KSM_URL"] = f"{http_srv.base_url}/ksm_fail"
                 env_err["UNIXNU_MUSIC_FAIRPLAY_LOG"] = str(base / "fp_err_hold.log")
@@ -1924,6 +2367,48 @@ class MusicBridgeTests(unittest.TestCase):
                     self.assertEqual(len(kd_srv.active_decrypt), 0)
                     self.assertEqual(len(kd_srv.active_exchange), 0)
                     self.assertEqual(len(kd_srv.active_movie), 0)
+
+                # 7. Auto mode: persistent FairPlay KSM HTTP 400 failure automatically falls back to Widevine EME
+                # with volume/mute/seek/playhead sync preserved and zero leaked KD sessions.
+                cdp_fb = SIDECAR_TEST.MockCDPServer()
+                try:
+                    env_auto_fb = dict(env_auto)
+                    env_auto_fb["UNIXNU_MUSIC_BACKEND"] = "auto"
+                    env_auto_fb["UNIXNU_MUSIC_TEST_CERT_URL"] = f"{http_srv.base_url}/cert.der"
+                    env_auto_fb["UNIXNU_MUSIC_TEST_KSM_URL"] = f"{http_srv.base_url}/ksm_fail_400"
+                    env_auto_fb["UNIXNU_MUSIC_FAIRPLAY_LOG"] = str(base / "fp_auto_fb.log")
+                    env_auto_fb["UNIXNU_MUSIC_SIDECAR_DIR"] = str(base / "auto_fb_state")
+                    env_auto_fb["UNIXNU_MUSIC_EXTERNAL_CDP_HTTP"] = cdp_fb.http_url
+                    out_auto_fb = subprocess.run(
+                        [str(binp), "bridge_fairplay_auto_fallback_to_widevine", f"{http_srv.base_url}/master.m3u8"],
+                        env=env_auto_fb,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=20.0,
+                    )
+                    self.assertIn("BRIDGE_FP_AUTO_FALLBACK_OK", out_auto_fb.stdout)
+                    with kd_srv.lock:
+                        self.assertEqual(len(kd_srv.active_decrypt), 0, "decrypt session leaked across fallback")
+                        self.assertEqual(len(kd_srv.active_exchange), 0, "exchange session leaked across fallback")
+                        self.assertEqual(len(kd_srv.active_movie), 0, "movie_id session leaked across fallback")
+                    with cdp_fb.lock:
+                        fb_cmds = list(cdp_fb.commands)
+                        fb_vol = cdp_fb.volume
+                    self.assertTrue(
+                        any(c.startswith("load:6774736445@") and c.endswith(":playing") for c in fb_cmds),
+                        f"expected Widevine fallback load for 6774736445 in {fb_cmds}",
+                    )
+                    self.assertIn("vol:0.42", fb_cmds, f"expected pre-fallback volume 0.42 preserved in {fb_cmds}")
+                    self.assertIn("vol:0.00", fb_cmds, f"expected mute forwarded after fallback in {fb_cmds}")
+                    self.assertIn("vol:0.70", fb_cmds, f"expected unmute volume forwarded after fallback in {fb_cmds}")
+                    self.assertAlmostEqual(fb_vol, 0.70, places=2)
+                    self.assertIn("seek:1.5", fb_cmds, f"expected seek forwarded after fallback in {fb_cmds}")
+                    self.assertIn("pause", fb_cmds, f"expected pause forwarded after fallback in {fb_cmds}")
+                    self.assertIn("play", fb_cmds, f"expected play forwarded after fallback in {fb_cmds}")
+                    self.assertIn("stop", fb_cmds, f"expected clean stop on termination in {fb_cmds}")
+                finally:
+                    cdp_fb.close()
             finally:
                 kd_srv.close()
                 http_srv.close()
@@ -1933,7 +2418,8 @@ class MusicBridgeTests(unittest.TestCase):
         self.assertIn('sel_registerName("setITunesStoreRequest:")', src_text)
         self.assertNotIn("setIsITunesStoreRequest:", src_text)
         self.assertIn("kDefaultAppleFpsKsmUrl", src_text)
-        self.assertIn("https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest", src_text)
+        self.assertIn("https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps", src_text)
+        self.assertIn("enhanced-audio.hls-key-server-url", src_text)
         bridge_text = (ROOT / "scripts/music-bridge/MusicBridge.mm").read_text(encoding="utf-8")
         self.assertNotIn("EME engine reports another track", bridge_text)
 
@@ -1961,6 +2447,67 @@ class MusicBridgeTests(unittest.TestCase):
                 binp = base / "ic_ksm_harness"
                 src.write_text(ITUNESCLOUD_KSM_HARNESS_MM, encoding="utf-8")
                 _compile_harness(src, binp)
+
+                # URLBag precedence: nested enhanced-audio.hls-key-server-url (MZPlay.woa/music/fps) ahead of fps-request,
+                # matching native Music.app requestProtocolType=1 and leaseActionType=2.
+                out_enh_nested = subprocess.run(
+                    [
+                        str(binp),
+                        "enhanced_nested_precedence",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac.m3u8",
+                        str(base / "ic_enh_nested.log"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn(
+                    "IC_KSM_ENHANCED_NESTED_OK ksm=https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps proto=1 lease=2",
+                    out_enh_nested.stdout,
+                )
+
+                # URLBag precedence: flat dotted enhanced-audio.hls-key-server-url ahead of fps-request.
+                out_enh_flat = subprocess.run(
+                    [
+                        str(binp),
+                        "enhanced_flat_precedence",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac.m3u8",
+                        str(base / "ic_enh_flat.log"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn(
+                    "IC_KSM_ENHANCED_FLAT_OK ksm=https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps proto=1 lease=2",
+                    out_enh_flat.stdout,
+                )
+
+                # Secondary fallback: when enhanced-audio endpoint fails both proto=1 and proto=0, fall back to fps-request (proto=0, lease=2).
+                out_sec_fb = subprocess.run(
+                    [
+                        str(binp),
+                        "enhanced_fail_falls_back_to_fps_request",
+                        str(sock_path),
+                        f"{http_srv.base_url}/cert.der",
+                        f"{http_srv.base_url}/aac.m3u8",
+                        str(base / "ic_sec_fb.log"),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=20.0,
+                )
+                self.assertIn(
+                    "IC_KSM_SECONDARY_FALLBACK_OK attempts=3 final=https://bag-ksm.example.apple.com/wa/fpsRequest",
+                    out_sec_fb.stdout,
+                )
 
                 out_ok = subprocess.run(
                     [
@@ -2016,7 +2563,7 @@ class MusicBridgeTests(unittest.TestCase):
                     timeout=20.0,
                 )
                 self.assertIn(
-                    "IC_KSM_DEFAULT_FALLBACK_OK ksm=https://play-edge.itunes.apple.com/WebObjects/MZPlayLocal.woa/wa/fpsRequest",
+                    "IC_KSM_DEFAULT_FALLBACK_OK ksm=https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps proto=1 lease=2",
                     out_def.stdout,
                 )
 
@@ -2044,7 +2591,7 @@ class MusicBridgeTests(unittest.TestCase):
                 self.assertIn("domain=NSURLErrorDomain", log_text)
                 self.assertIn("code=-1009", log_text)
                 self.assertIn("certUrl=present(127.0.0.1)", log_text)
-                self.assertIn("ksmUrl=present(play-edge.itunes.apple.com)", log_text)
+                self.assertIn("ksmUrl=present(play.itunes.apple.com)", log_text)
 
                 out_ex = subprocess.run(
                     [
@@ -2065,6 +2612,50 @@ class MusicBridgeTests(unittest.TestCase):
                     self.assertEqual(len(kd_srv.active_decrypt), 0)
                     self.assertEqual(len(kd_srv.active_exchange), 0)
                     self.assertEqual(len(kd_srv.active_movie), 0)
+
+                # Live #91 reproduction: ICKeyServerError -1002 + ICError -7101 across all 4 KSM attempts
+                # triggers automatic Phase B -> Widevine EME fallback in MusicBridge auto mode.
+                cdp_1002 = SIDECAR_TEST.MockCDPServer()
+                try:
+                    env_1002 = {k: v for k, v in os.environ.items() if not k.startswith("UNIXNU_MUSIC_")}
+                    env_1002["UNIXNU_COREFP_SOCKET"] = str(sock_path)
+                    env_1002["UNIXNU_MUSIC_BACKEND"] = "auto"
+                    env_1002["UNIXNU_MUSIC_FAIRPLAY_DISABLE_AUDIO"] = "1"
+                    env_1002["UNIXNU_MUSIC_TEST_CERT_URL"] = f"{http_srv.base_url}/cert.der"
+                    env_1002["UNIXNU_MUSIC_FAIRPLAY_LOG"] = str(base / "ic_1002_fb.log")
+                    env_1002["UNIXNU_MUSIC_SIDECAR_DIR"] = str(base / "ic_1002_state")
+                    env_1002["UNIXNU_MUSIC_EXTERNAL_CDP_HTTP"] = cdp_1002.http_url
+                    out_1002 = subprocess.run(
+                        [
+                            str(binp),
+                            "bridge_ic_1002_auto_fallback",
+                            str(sock_path),
+                            f"{http_srv.base_url}/cert.der",
+                            f"{http_srv.base_url}/aac.m3u8",
+                            str(base / "ic_1002_fb.log"),
+                        ],
+                        env=env_1002,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=20.0,
+                    )
+                    self.assertIn("IC_BRIDGE_1002_AUTO_FALLBACK_OK attempts=4", out_1002.stdout)
+                    with kd_srv.lock:
+                        self.assertEqual(len(kd_srv.active_decrypt), 0)
+                        self.assertEqual(len(kd_srv.active_exchange), 0)
+                        self.assertEqual(len(kd_srv.active_movie), 0)
+                    with cdp_1002.lock:
+                        cmds_1002 = list(cdp_1002.commands)
+                        vol_1002 = cdp_1002.volume
+                    self.assertTrue(
+                        any(c.startswith("load:905221558@") and c.endswith(":playing") for c in cmds_1002),
+                        f"expected Widevine fallback load for 905221558 in {cmds_1002}",
+                    )
+                    self.assertIn("vol:0.55", cmds_1002, f"expected volume 0.55 synced across fallback in {cmds_1002}")
+                    self.assertAlmostEqual(vol_1002, 0.55, places=2)
+                finally:
+                    cdp_1002.close()
             finally:
                 kd_srv.close()
                 http_srv.close()

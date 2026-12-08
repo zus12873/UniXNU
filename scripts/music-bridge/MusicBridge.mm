@@ -44,6 +44,13 @@
 @end
 
 @implementation UniXNUBridgedTrackMeta
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _keyServerProtocolType = -1;
+    }
+    return self;
+}
 @end
 
 namespace {
@@ -89,6 +96,8 @@ struct UnfairLockGuard {
 os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 os_unfair_lock g_emeInitLock = OS_UNFAIR_LOCK_INIT;
 int64_t g_activeAdamID = 0;
+uint64_t g_loadSeq = 0;
+int g_lastLoadBackendMode = 0;
 float g_desiredVolume = 1.0f;
 bool g_lastSentPlaying = false;
 bool g_hasSentPlayState = false;
@@ -105,7 +114,8 @@ std::atomic<bool> g_terminating{false};
 std::atomic<bool> g_terminationStopSent{false};
 std::atomic<unixnu::music::MusicEmeController *> g_emePtr{nullptr};
 std::atomic<unixnu::music::MusicFairPlayController *> g_fpPtr{nullptr};
-std::atomic<int> g_backendMode{0}; // 0 = unset, 1 = FairPlay (Phase B), 2 = Widevine (EME)
+std::atomic<int> g_backendMode{0};   // 0 = unset, 1 = FairPlay (Phase B), 2 = Widevine (EME)
+std::atomic<int> g_backendPolicy{0}; // 0 = auto, 1 = strict fairplay, 2 = widevine only
 __unsafe_unretained dispatch_queue_t g_pollQueue = nil;
 __unsafe_unretained dispatch_source_t g_pollTimer = nil;
 
@@ -398,63 +408,40 @@ std::string resolveCoreFpSocketPath() {
     return "/private/var/run/unixnu-corefp-helper.sock";
 }
 
-bool shouldSelectFairPlayBackend() {
+enum class BackendPolicy : int {
+    Auto = 0,
+    FairPlayStrict = 1,
+    WidevineOnly = 2,
+};
+
+BackendPolicy resolveBackendPolicy() {
     if (const char *env = getenv("UNIXNU_MUSIC_BACKEND"); env && env[0] != '\0') {
         if (strcasecmp(env, "widevine") == 0 || strcasecmp(env, "eme") == 0 || strcasecmp(env, "chrome") == 0) {
-            return false;
+            return BackendPolicy::WidevineOnly;
         }
         if (strcasecmp(env, "fairplay") == 0 || strcasecmp(env, "native") == 0 || strcasecmp(env, "phaseb") == 0) {
-            return true;
+            return BackendPolicy::FairPlayStrict;
+        }
+        if (strcasecmp(env, "auto") == 0) {
+            return BackendPolicy::Auto;
         }
     }
     // Preserve backward compatibility with explicit Widevine CDP / FakeChrome harnesses when
     // UNIXNU_MUSIC_BACKEND is not explicitly set.
     if (const char *v = getenv("UNIXNU_MUSIC_EXTERNAL_CDP_HTTP"); v && v[0] != '\0') {
-        return false;
+        return BackendPolicy::WidevineOnly;
     }
     if (const char *v = getenv("UNIXNU_MUSIC_CHROME_BIN"); v && v[0] != '\0') {
-        return false;
+        return BackendPolicy::WidevineOnly;
     }
-    // Default to native Phase B FairPlay when unixnu-corefp-helper reports kd_fps_decrypt ready;
-    // gracefully fall back to Widevine EME when proprietary CoreFP blobs are not staged.
-    return unixnu::music::probeCoreFpFairPlayAvailable(resolveCoreFpSocketPath(), 0.5);
+    return BackendPolicy::Auto;
 }
 
-int ensureBackendInitialized() {
-    int mode = g_backendMode.load(std::memory_order_acquire);
-    if (mode != 0) {
-        return mode;
-    }
-    UnfairLockGuard guard(g_emeInitLock);
-    mode = g_backendMode.load(std::memory_order_relaxed);
-    if (mode != 0) {
-        return mode;
-    }
-    if (shouldSelectFairPlayBackend()) {
-        unixnu::music::FairPlayConfig cfg;
-        cfg.corefpSocketPath = resolveCoreFpSocketPath();
-        if (const char *v = getenv("UNIXNU_MUSIC_FAIRPLAY_LOG"); v && v[0] != '\0') {
-            cfg.logPath = v;
-        }
-        if (const char *v = getenv("UNIXNU_MUSIC_QUALITY"); v && v[0] != '\0') {
-            cfg.qualityPreference = v;
-        }
-        if (const char *v = getenv("UNIXNU_MUSIC_TEST_CERT_URL"); v && v[0] != '\0') {
-            cfg.testCertUrl = v;
-        }
-        if (const char *v = getenv("UNIXNU_MUSIC_TEST_KSM_URL"); v && v[0] != '\0') {
-            cfg.testKsmHttpUrl = v;
-        }
-        if (const char *v = getenv("UNIXNU_MUSIC_FAIRPLAY_DISABLE_AUDIO"); v && strcmp(v, "1") == 0) {
-            cfg.disableAudioOutputForTesting = true;
-        }
-        auto *created = new unixnu::music::MusicFairPlayController(std::move(cfg));
-        created->setAppFinishedLaunching(g_appFinishedLaunching.load(std::memory_order_acquire));
-        g_fpPtr.store(created, std::memory_order_release);
-        g_backendMode.store(1, std::memory_order_release);
-        os_log(bridgeLog(), "MusicBridge selected native FairPlay Streaming backend (Phase B)");
-        return 1;
-    }
+bool canAutoFallbackFairPlayToWidevine() {
+    return g_backendPolicy.load(std::memory_order_acquire) == static_cast<int>(BackendPolicy::Auto);
+}
+
+unixnu::music::MusicEmeController *createEmeController() {
     unixnu::music::EmeConfig cfg;
     if (const char *v = getenv("UNIXNU_MUSIC_SIDECAR_DIR"); v && v[0] != '\0') {
         cfg.stateDir = v;
@@ -481,7 +468,59 @@ int ensureBackendInitialized() {
     }
     auto *created = new unixnu::music::MusicEmeController(std::move(cfg));
     created->setAppFinishedLaunching(g_appFinishedLaunching.load(std::memory_order_acquire));
+    return created;
+}
+
+int ensureBackendInitialized() {
+    int mode = g_backendMode.load(std::memory_order_acquire);
+    if (mode != 0) {
+        return mode;
+    }
+    UnfairLockGuard guard(g_emeInitLock);
+    mode = g_backendMode.load(std::memory_order_relaxed);
+    if (mode != 0) {
+        return mode;
+    }
+    BackendPolicy policy = resolveBackendPolicy();
+    g_backendPolicy.store(static_cast<int>(policy), std::memory_order_release);
+    bool useFairPlay = false;
+    if (policy == BackendPolicy::FairPlayStrict) {
+        useFairPlay = true;
+    } else if (policy == BackendPolicy::Auto) {
+        // Default to native Phase B FairPlay when unixnu-corefp-helper reports kd_fps_decrypt ready;
+        // gracefully fall back to Widevine EME when proprietary CoreFP blobs are not staged.
+        useFairPlay = unixnu::music::probeCoreFpFairPlayAvailable(resolveCoreFpSocketPath(), 0.5);
+    }
+    if (useFairPlay) {
+        unixnu::music::FairPlayConfig cfg;
+        cfg.corefpSocketPath = resolveCoreFpSocketPath();
+        if (const char *v = getenv("UNIXNU_MUSIC_FAIRPLAY_LOG"); v && v[0] != '\0') {
+            cfg.logPath = v;
+        }
+        if (const char *v = getenv("UNIXNU_MUSIC_QUALITY"); v && v[0] != '\0') {
+            cfg.qualityPreference = v;
+        }
+        if (const char *v = getenv("UNIXNU_MUSIC_TEST_CERT_URL"); v && v[0] != '\0') {
+            cfg.testCertUrl = v;
+        }
+        if (const char *v = getenv("UNIXNU_MUSIC_TEST_KSM_URL"); v && v[0] != '\0') {
+            cfg.testKsmHttpUrl = v;
+        }
+        if (const char *v = getenv("UNIXNU_MUSIC_FAIRPLAY_DISABLE_AUDIO"); v && strcmp(v, "1") == 0) {
+            cfg.disableAudioOutputForTesting = true;
+        }
+        auto *created = new unixnu::music::MusicFairPlayController(std::move(cfg));
+        created->setAppFinishedLaunching(g_appFinishedLaunching.load(std::memory_order_acquire));
+        g_fpPtr.store(created, std::memory_order_release);
+        created->setAppFinishedLaunching(g_appFinishedLaunching.load(std::memory_order_acquire));
+        g_backendMode.store(1, std::memory_order_release);
+        os_log(bridgeLog(), "MusicBridge selected native FairPlay Streaming backend (Phase B, policy=%{public}s)",
+               policy == BackendPolicy::FairPlayStrict ? "fairplay" : "auto");
+        return 1;
+    }
+    auto *created = createEmeController();
     g_emePtr.store(created, std::memory_order_release);
+    created->setAppFinishedLaunching(g_appFinishedLaunching.load(std::memory_order_acquire));
     g_backendMode.store(2, std::memory_order_release);
     os_log(bridgeLog(), "MusicBridge selected Widevine EME+MSE fallback backend");
     return 2;
@@ -495,12 +534,13 @@ void backendWarmup() {
     }
 }
 
-void backendLoadPlay(const unixnu::music::FairPlayTrackRequest &req) {
+int backendLoadPlay(const unixnu::music::FairPlayTrackRequest &req) {
     if (ensureBackendInitialized() == 1) {
         g_fpPtr.load(std::memory_order_acquire)->loadPlay(req);
-    } else {
-        g_emePtr.load(std::memory_order_acquire)->loadPlay(req.adamId, req.startTimeSec, req.play, req.volume);
+        return 1;
     }
+    g_emePtr.load(std::memory_order_acquire)->loadPlay(req.adamId, req.startTimeSec, req.play, req.volume);
+    return 2;
 }
 
 void backendPlay() {
@@ -543,15 +583,20 @@ void backendStop() {
     }
 }
 
-unixnu::music::EmeStateSnapshot backendGetState() {
-    if (ensureBackendInitialized() == 1) {
+unixnu::music::EmeStateSnapshot backendGetState(int *outMode = nullptr) {
+    int mode = ensureBackendInitialized();
+    if (outMode) {
+        *outMode = mode;
+    }
+    if (mode == 1) {
         return g_fpPtr.load(std::memory_order_acquire)->getState();
     }
     return g_emePtr.load(std::memory_order_acquire)->getState();
 }
 
-const char *activeBackendLabel() {
-    return (g_backendMode.load(std::memory_order_acquire) == 1) ? "FairPlay" : "EME";
+const char *activeBackendLabel(int mode = -1) {
+    int eff = (mode > 0) ? mode : g_backendMode.load(std::memory_order_acquire);
+    return (eff == 1) ? "FairPlay" : "EME";
 }
 
 // Synchronous teardown on Music.app termination (NSApplicationWillTerminateNotification or atexit).
@@ -566,6 +611,7 @@ void sendTerminationStopOnce() {
     {
         UnfairLockGuard guard(g_lock);
         g_activeAdamID = 0;
+        g_lastLoadBackendMode = 0;
         g_hasSentPlayState = false;
         g_lastSentPlaying = false;
         g_playMismatchSinceMono = 0.0;
@@ -853,7 +899,8 @@ void captureHlsDictIntoMeta(id dictObj, UniXNUBridgedTrackMeta *meta) {
         meta.certUrl = pickStr(@[@"hls-key-cert-url", @"mp-hls-key-cert-url", @"keyCertificateURL"]);
     }
     if (meta.ksmUrl.length == 0) {
-        meta.ksmUrl = pickStr(@[@"hls-key-server-url", @"mp-hls-key-server-url", @"keyServerURL"]);
+        meta.ksmUrl = pickStr(@[@"enhanced-audio.hls-key-server-url", @"hls-key-server-url",
+                                @"mp-hls-key-server-url", @"keyServerURL"]);
     }
 }
 
@@ -979,7 +1026,8 @@ void swz_ITMP_createAVPlayerItem(id self, SEL _cmd) {
     }
 }
 
-void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay, bool isResend = false) {
+void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay,
+                               bool isResend = false, bool isFallbackReplay = false) {
     if (!pi || adamID <= 0) {
         return;
     }
@@ -988,13 +1036,15 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay, 
         startSec = 0.0;
     }
     float vol = 1.0f;
+    uint64_t myLoadSeq = 0;
     {
         UnfairLockGuard guard(g_lock);
         double now = monotonicSeconds();
         bool sameItem = (g_activeAdamID == adamID && weakStateLocked().activePlayerItem == pi);
-        if (isResend && sameItem && bufferHoldLocked().active) {
+        if ((isResend || isFallbackReplay) && sameItem && bufferHoldLocked().active) {
             startSec = g_targetStartSec;
         }
+        myLoadSeq = ++g_loadSeq;
         g_activeAdamID = adamID;
         weakStateLocked().activePlayerItem = pi;
         g_lastSentPlaying = wantPlay;
@@ -1003,8 +1053,9 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay, 
         g_seekGraceUntilMono = now + 0.9;
         g_lastLoadSentMono = now;
         g_playMismatchSinceMono = 0.0;
+        bool resetHoldTimer = isFallbackReplay ? wantPlay : (!isResend || !sameItem);
         armPlaybackSyncLocked(clockSyncLocked(), bufferHoldLocked(), startSec, now, wantPlay,
-                              /*resetHoldTimer=*/(!isResend || !sameItem));
+                              resetHoldTimer);
         vol = g_desiredVolume;
     }
     if (!g_terminating.load(std::memory_order_acquire)) {
@@ -1023,8 +1074,79 @@ void activateBridgedPlayerItem(AVPlayerItem *pi, int64_t adamID, bool wantPlay, 
             req.keyServerProtocolType = meta.keyServerProtocolType;
             req.storeRequestContext = meta.storeRequestContext;
         }
-        backendLoadPlay(req);
+        int sentMode = backendLoadPlay(req);
+        UnfairLockGuard guard(g_lock);
+        if (g_loadSeq == myLoadSeq) {
+            g_lastLoadBackendMode = sentMode;
+        }
     }
+}
+
+// Atomically transition this Music.app session from Phase B FairPlay to Widevine EME+MSE when
+// FairPlay encounters a non-transient KSM/CoreFP/DRM rejection in auto mode. Tears down the
+// FairPlay pipeline cleanly outside locks and replays the active track on Widevine with volume
+// and playhead sync preserved.
+bool tryFallbackFairPlayToWidevine(int64_t failedAdam, const std::string &errorReason) {
+    if (g_terminating.load(std::memory_order_acquire) || !canAutoFallbackFairPlayToWidevine()) {
+        return false;
+    }
+    unixnu::music::MusicFairPlayController *fpToShutdown = nullptr;
+    {
+        UnfairLockGuard guard(g_emeInitLock);
+        if (g_backendMode.load(std::memory_order_relaxed) != 1 ||
+            g_terminating.load(std::memory_order_acquire) ||
+            !canAutoFallbackFairPlayToWidevine()) {
+            return false;
+        }
+        auto *eme = createEmeController();
+        g_emePtr.store(eme, std::memory_order_release);
+        eme->setAppFinishedLaunching(g_appFinishedLaunching.load(std::memory_order_acquire));
+        g_backendMode.store(2, std::memory_order_release);
+        fpToShutdown = g_fpPtr.load(std::memory_order_acquire);
+    }
+    {
+        UnfairLockGuard guard(g_lock);
+        // Prevent pollSidecarAndSyncClock's shouldResendLoad from firing a duplicate load before
+        // the main-queue replay block below executes.
+        g_lastLoadSentMono = monotonicSeconds();
+    }
+    os_log(bridgeLog(),
+           "FairPlay backend failed for %lld (%{public}s); falling back to Widevine EME+MSE backend for this session",
+           (long long)failedAdam, errorReason.c_str());
+    if (fpToShutdown) {
+        fpToShutdown->shutdown();
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_terminating.load(std::memory_order_acquire)) {
+            return;
+        }
+        AVPlayerItem *pi = nil;
+        int64_t curAdam = 0;
+        bool wantPlaying = false;
+        float vol = 1.0f;
+        int lastLoadMode = 0;
+        {
+            UnfairLockGuard guard(g_lock);
+            curAdam = g_activeAdamID;
+            pi = weakStateLocked().activePlayerItem;
+            wantPlaying = g_lastSentPlaying;
+            vol = g_desiredVolume;
+            lastLoadMode = g_lastLoadBackendMode;
+        }
+        if (curAdam <= 0 || !pi) {
+            backendSetVolume(vol);
+            return;
+        }
+        if (lastLoadMode == 2) {
+            // A newer track load already went directly to Widevine after g_backendMode switched.
+            return;
+        }
+        os_log(bridgeLog(),
+               "replaying active track %lld on Widevine EME fallback backend (play=%d vol=%.2f)",
+               (long long)curAdam, wantPlaying ? 1 : 0, vol);
+        activateBridgedPlayerItem(pi, curAdam, wantPlaying, /*isResend=*/false, /*isFallbackReplay=*/true);
+    });
+    return true;
 }
 
 void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
@@ -1040,6 +1162,7 @@ void swz_ITMP_didBecomeActive(id self, SEL _cmd) {
             UnfairLockGuard guard(g_lock);
             if (g_activeAdamID != 0) {
                 g_activeAdamID = 0;
+                g_lastLoadBackendMode = 0;
                 weakStateLocked().activePlayerItem = nil;
                 g_hasSentPlayState = false;
                 g_lastSentPlaying = false;
@@ -1128,6 +1251,7 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
             }
             if (g_activeAdamID != 0 && (cur != nil || !playing || weakStateLocked().activePlayerItem == nil)) {
                 g_activeAdamID = 0;
+                g_lastLoadBackendMode = 0;
                 weakStateLocked().activePlayerItem = nil;
                 g_hasSentPlayState = false;
                 g_lastSentPlaying = false;
@@ -1194,6 +1318,7 @@ void maybeStopOnObservedPlayerItemChange(AVPlayer *player, AVPlayerItem *prevIte
         if (g_activeAdamID != 0 &&
             (cur != nil || prevItem == activeItem || activeItem == nil || player.rate <= 0.01f)) {
             g_activeAdamID = 0;
+            g_lastLoadBackendMode = 0;
             weakStateLocked().activePlayerItem = nil;
             g_hasSentPlayState = false;
             g_lastSentPlaying = false;
@@ -1346,7 +1471,8 @@ void pollSidecarAndSyncClock() {
         return;
     }
 
-    unixnu::music::EmeStateSnapshot st = backendGetState();
+    int polledMode = 0;
+    unixnu::music::EmeStateSnapshot st = backendGetState(&polledMode);
     bool stateOk = st.ok;
     BOOL chromeReady = stateOk && st.chromeReady;
     BOOL authorized = stateOk && st.authorized;
@@ -1360,8 +1486,17 @@ void pollSidecarAndSyncClock() {
                         (st.adamId.empty() || st.adamId == expectedID);
     bool chromePlaying = stateOk && (playStateStd == "playing");
     bool trackEnded = idMatch && (playStateStd == "ended" || playStateStd == "completed");
-    const char *backendName = activeBackendLabel();
+    const char *backendName = activeBackendLabel(polledMode);
     NSString *playState = [NSString stringWithUTF8String:playStateStd.c_str()] ?: @"none";
+
+    // In default auto mode, automatically transition from Phase B FairPlay to Widevine EME+MSE
+    // when FairPlay hits a non-transient KSM/CoreFP/DRM failure instead of playing silence forever.
+    if (backendError && polledMode == 1 && canAutoFallbackFairPlayToWidevine() &&
+        unixnu::music::isFairPlayFallbackWorthyError(st.error)) {
+        if (tryFallbackFairPlayToWidevine(activeAdam, st.error)) {
+            return;
+        }
+    }
 
     // Release bufferHold immediately when the active backend reports an error so the silent
     // playhead (and lyrics) never bounce for kBufferHoldMaxSeconds on a failed track load.
@@ -1853,6 +1988,11 @@ extern "C" __attribute__((visibility("default"))) void unixnu_music_bridge_warmu
 
 extern "C" __attribute__((visibility("default"))) const char *unixnu_music_bridge_backend_name_for_testing(void) {
     return (ensureBackendInitialized() == 1) ? "fairplay" : "widevine";
+}
+
+extern "C" __attribute__((visibility("default"))) int unixnu_music_bridge_is_fairplay_fallback_error_for_testing(
+    const char *err) {
+    return unixnu::music::isFairPlayFallbackWorthyError(err ? std::string(err) : std::string()) ? 1 : 0;
 }
 
 extern "C" __attribute__((visibility("default"))) uint64_t unixnu_music_bridge_fairplay_enqueued_samples_for_testing(void) {
