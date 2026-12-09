@@ -156,7 +156,21 @@ def components():
     items = data.get('component') or data.get('components') or []
     if isinstance(items, dict):
         items = list(items.values())
-    return {item.get('id', item.get('path')): item.get('revision') for item in items if item.get('revision')}
+    out = {}
+    for item in items:
+        key = item.get('id', item.get('path'))
+        pinned = item.get('revision')
+        rel_path = item.get('path')
+        if not key or not pinned:
+            continue
+        checkout = (ROOT / rel_path) if rel_path else None
+        if checkout and (checkout / '.git').exists():
+            live = git(checkout, 'rev-parse', 'HEAD')
+            if live and live != pinned:
+                out[key] = {'pinned': pinned, 'checked_out': live, 'branch': git(checkout, 'rev-parse', '--abbrev-ref', 'HEAD')}
+                continue
+        out[key] = pinned
+    return out
 
 
 def write_record(record, targets, secrets):
