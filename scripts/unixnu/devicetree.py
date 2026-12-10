@@ -290,13 +290,13 @@ def platform_node(name, table):
 def memory_size(options):
     """The /chosen property for payload.adt owned_memory_size: the size of the window the kernel manages.
 
-    The range is the one the loader accepts (DarwinWindowSizeValid in WindowSize.h): 256 MiB to 9 GiB in 2 MiB steps.
+    The range is the one the loader accepts (DarwinWindowSizeValid in WindowSize.h): 256 MiB to 16 GiB in 2 MiB steps.
     """
     if not options.get('owned_memory_size'):
         return []
     size = int(str(options['owned_memory_size']), 0)
-    if not 0x10000000 <= size <= 0x240000000 or size % 0x200000:
-        raise Error('Owned memory must be 256 MiB to 9 GiB in 2 MiB steps')
+    if not 0x10000000 <= size <= 0x400000000 or size % 0x200000:
+        raise Error('Owned memory must be 256 MiB to 16 GiB in 2 MiB steps')
     return [('darwinboot-memory-size', struct.pack('<Q', size))]
 
 
