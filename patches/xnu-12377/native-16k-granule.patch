@@ -1,0 +1,139 @@
+Add opt-in native 16 KiB CPU granule support (XNU_NATIVE_16K=1) for non-Apple
+BCM2837 targets:
+- Forward -DXNU_NATIVE_16K=* from CFLAGS_EXTRA into SFLAGS_GEN so assembly
+  files (start.s) use the same granule and page-table geometry as C code.
+- Enable __ARM_16K_PG__, HAS_ARM_INDEPENDENT_TNSZ, __ARM64_PMAP_KERN_SUBPAGE_L1__,
+  and ARM_PARAMETERIZED_PMAP while dropping __ARM64_PMAP_SUBPAGE_L1__ so TTBR0
+  uses a full 16 KiB L1 (47-bit user VA, T0SZ=17) and TTBR1 keeps a 39-bit
+  subpage L1 (T1SZ=25).
+- Select T0_REGION_MASK vs T1_REGION_MASK by TTBR_SELECTOR in start.s's
+  create_l1_table_entry, size dynamic L1 root allocations for TTBR0, bind
+  kernel_pmap to pmap_pt_attr_16k_kern, and initialize the restricted kernel
+  text policy when non-Apple loaders omit kernel-ctrr-to-be-enabled.
+
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 2496023..287bf53 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -855,7 +855,8 @@ S_KCC	= $(CC)
+ #
+ # Default SFLAGS
+ #
+-SFLAGS_GEN = -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS)
++SFLAGS_GEN = -D__ASSEMBLER__ -DASSEMBLER $(OTHER_CFLAGS) \
++	     $(filter -DXNU_NATIVE_16K=%,$(CFLAGS_EXTRA))
+ 
+ SFLAGS_RELEASE	=
+ SFLAGS_DEVELOPMENT	=
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index e3769ff..662c058 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -125,7 +125,12 @@ sart_bootstrap(void)
+ #include <IOKit/IOHibernatePrivate.h>
+ #endif /* HIBERNATION */
+ 
++#if defined(XNU_NATIVE_16K) && XNU_NATIVE_16K
++/* Dynamic root allocations are for TTBR0 (47-bit L1); TTBR1 is allocated at bootstrap. */
++#define PMAP_L1_MAX_ENTRY (ARM_PTE_T0_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
++#else
+ #define PMAP_L1_MAX_ENTRY (ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT) >> ARM_TT_L1_SHIFT)
++#endif
+ #define PMAP_ROOT_ALLOC_SIZE ((PMAP_L1_MAX_ENTRY + 1) * sizeof(tt_entry_t))
+ 
+ #ifndef __ARM64_PMAP_SUBPAGE_L1__
+@@ -329,6 +334,27 @@ const struct page_table_attr pmap_pt_attr_16k = {
+ 	.pta_va_valid_mask = ARM_PTE_T0_REGION_MASK(TCR_EL1_16KB),
+ };
+ 
++#if defined(XNU_NATIVE_16K) && XNU_NATIVE_16K
++/* TTBR1 uses the same 16 KiB granule and levels, with a 39-bit subpage L1 index. */
++static const struct page_table_attr pmap_pt_attr_16k_kern = {
++	.pta_level_info = pmap_table_level_info_16k,
++	.pta_root_level = PMAP_TT_L1_LEVEL,
++	.pta_commpage_level = PMAP_TT_L2_LEVEL,
++	.pta_max_level  = PMAP_TT_L3_LEVEL,
++	.pta_ops = &native_pt_ops,
++	.ap_ro = ARM_PTE_AP(AP_RORO),
++	.ap_rw = ARM_PTE_AP(AP_RWRW),
++	.ap_rona = ARM_PTE_AP(AP_RONA),
++	.ap_rwna = ARM_PTE_AP(AP_RWNA),
++	.ap_xn = ARM_PTE_PNX | ARM_PTE_NX,
++	.ap_x = ARM_PTE_PNX,
++	.pta_page_size  = 16384,
++	.pta_pagezero_size = 16384,
++	.pta_page_shift = 14,
++	.pta_va_valid_mask = ARM_PTE_T1_REGION_MASK(TCR_EL1_16KB),
++};
++#endif
++
+ #if __ARM_16K_PG__
+ const struct page_table_attr * const native_pt_attr = &pmap_pt_attr_16k;
+ #else /* !__ARM_16K_PG__ */
+@@ -2295,6 +2321,9 @@ pmap_bootstrap(
+ #endif /* HAS_APPLE_PAC */
+ 	kernel_pmap->tte = cpu_tte;
+ 	kernel_pmap->ttep = cpu_ttep;
++#if defined(XNU_NATIVE_16K) && XNU_NATIVE_16K
++	kernel_pmap->pmap_pt_attr = &pmap_pt_attr_16k_kern;
++#endif
+ 	kernel_pmap->min = UINT64_MAX - (1ULL << (64 - T1SZ_BOOT)) + 1;
+ 	kernel_pmap->max = UINTPTR_MAX;
+ 	os_atomic_init(&kernel_pmap->ref_count, 1);
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 07143d5..e8e92a5 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3395,6 +3395,12 @@ ml_unsafe_kernel_text_init(void)
+ 		_unsafe_kernel_text_initialized = true;
+ 		_unsafe_kernel_text = (0 == *(const int *)value);
+ 	}
++#if defined(XNU_NATIVE_16K) && XNU_NATIVE_16K
++	else {
++		/* Non-Apple loaders may omit kernel-ctrr-to-be-enabled; keep restricted default. */
++		_unsafe_kernel_text_initialized = true;
++	}
++#endif
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_FIRST, ml_unsafe_kernel_text_init);
+ 
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index d66c616..4420398 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -373,6 +373,12 @@ start_cpu:
+  */
+ .macro create_l1_table_entry
+ 	and		$3,	$0, #(ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT))
++#if defined(XNU_NATIVE_16K) && XNU_NATIVE_16K
++	// Use the full user L1 index for the TTBR0 physical identity mapping.
++	and		$4, $0, #(ARM_PTE_T0_REGION_MASK(TCR_EL1_BOOT))
++	tst		$0, #TTBR_SELECTOR
++	csel		$3, $4, $3, eq
++#endif
+ 	lsr		$3, $3, #(ARM_TT_L1_SHIFT)			// Get index in L1 table for L2 table
+ 	lsl		$3, $3, #(TTE_SHIFT)				// Convert index into pointer offset
+ 	add		$3, $1, $3							// Get L1 entry pointer
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 5a5574e..54d0bc7 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -32,6 +32,18 @@
+ #define HAS_NATIVE_PAC            1
+ #endif
+ 
++/*
++ * Native 16 KiB CPU granule: full 16 KiB user L1 (47-bit TTBR0, matching
++ * arm64e libobjc/xzone VA layout) with a 39-bit kernel subpage L1 (TTBR1).
++ */
++#if defined(XNU_NATIVE_16K) && XNU_NATIVE_16K
++#define __ARM_16K_PG__                 1
++#define HAS_ARM_INDEPENDENT_TNSZ       1
++#define __ARM64_PMAP_KERN_SUBPAGE_L1__ 1
++#define ARM_PARAMETERIZED_PMAP         1
++#undef __ARM64_PMAP_SUBPAGE_L1__
++#endif
++
+ #ifndef ASSEMBLER
+ #define PLATFORM_PANIC_LOG_DISABLED
+ /* Apple CPMU registers are implementation defined; counters stay off and

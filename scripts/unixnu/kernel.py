@@ -260,7 +260,15 @@ def build(ctx, modules):
         generated.mkdir(parents=True, exist_ok=True)
         env['UNIXNU_GENERATED_DIR'] = str(generated)
     env['JOBS'] = str(ctx.jobs)
-    record = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json'
+    obj_dir = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
+    granule_stamp = obj_dir / '.native-16k-mode'
+    wanted_16k = '1' if env.get('XNU_NATIVE_16K') == '1' else '0'
+    if obj_dir.is_dir():
+        recorded_16k = granule_stamp.read_text().strip() if granule_stamp.is_file() else '0'
+        if recorded_16k != wanted_16k:
+            log(f'kernel: CPU granule changed ({recorded_16k} -> {wanted_16k}); clearing stale XNU objects')
+            shutil.rmtree(obj_dir)
+    record = obj_dir / 'osfmk/DEVELOPMENT/startup.o.json'
     framework = ctx.tree / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
     headers_ready = any((framework / directory / 'kern/clock.h').is_file()
                         for directory in ('Headers', 'PrivateHeaders'))

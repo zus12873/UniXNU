@@ -8,6 +8,7 @@ owner trust module (make-owner-trust-bundle.py); neither changes the original tr
 import argparse
 import hashlib
 import json
+import os
 import plistlib
 import re
 import shutil
@@ -148,20 +149,23 @@ subprocess.run(['strip', '-x', turnip_lib], check=True)
 # looked up in the flat namespace, which dyld searches every loaded image for in each process that opens a device. Bound to the
 # library itself they stay NULL without the search.
 subprocess.run([sys.executable, ROOT / 'scripts/macho-self-bind-weak-imports.py', turnip_lib], check=True)
-subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.blu-sharky.turnip', turnip_lib], check=True)
+codesign_pagesize = os.environ.get('UNIXNU_CODESIGN_PAGESIZE', '16384').strip()
+if codesign_pagesize not in ('4096', '16384'):
+    raise SystemExit(f'UNIXNU_CODESIGN_PAGESIZE must be 4096 or 16384, got {codesign_pagesize!r}')
+subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', codesign_pagesize, '--identifier', 'org.blu-sharky.turnip', turnip_lib], check=True)
 turnip_detail = subprocess.run(['codesign', '--display', '--verbose=4', turnip_lib], capture_output=True, text=True, check=True).stderr
 turnip_cdhash = re.search(r'^CDHash=([a-f0-9]{40})$', turnip_detail, re.M)[1]
-assert re.search(r'^Page size=4096$', turnip_detail, re.M)
+assert re.search(rf'^Page size={codesign_pagesize}$', turnip_detail, re.M)
 (contents / 'Info.plist').write_bytes(plistlib.dumps(dict(
     CFBundleIdentifier='org.blu-sharky.NativeAdrenoMetal', CFBundleExecutable='NativeAdrenoMetal', CFBundlePackageType='BNDL',
     CFBundleVersion='1', CFBundleShortVersionString='1', NSPrincipalClass='NativeAdrenoMetalDevice',
     **({'LSMinimumSystemVersion': '27.0'} if MACOS else {'MinimumOSVersion': '27.0' if IOS27 else '17.0'})), fmt=plistlib.FMT_XML))
-subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.blu-sharky.NativeAdrenoMetal',
+subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', codesign_pagesize, '--identifier', 'org.blu-sharky.NativeAdrenoMetal',
                 bundle], check=True)
 subprocess.run(['codesign', '--verify', '--strict', bundle], check=True)
 detail = subprocess.run(['codesign', '--display', '--verbose=4', bundle], capture_output=True, text=True, check=True).stderr
 cdhash = re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
-assert re.search(r'^Page size=4096$', detail, re.M), 'the signature must use 4 KiB pages'
+assert re.search(rf'^Page size={codesign_pagesize}$', detail, re.M), f'the signature must use {codesign_pagesize}-byte pages'
 header = exe.read_bytes()[:16]
 magic, cputype, subtype = int.from_bytes(header[0:4], 'little'), int.from_bytes(header[4:8], 'little'), int.from_bytes(header[8:12], 'little')
 assert (magic, cputype, subtype & 0xffffff) == (0xfeedfacf, 0x100000c, 2 if IOS27 else 0), 'expected an arm64e (27) or ARM64 (17) Mach-O'
@@ -179,14 +183,14 @@ subprocess.run(['xcrun', 'clang++', *base[2:], '-std=c++17', '-I', ROOT / 'drive
                 '-I', ROOT / 'build/turnip-smoke',
                 ROOT / 'drivers/AdrenoMetal/NativeAdrenoProbeDaemon.cpp', '-x', 'objective-c++', '-fobjc-arc',
                 ROOT / 'drivers/AdrenoMetal/NativeOsLogExport.mm', '-x', 'none', pm4, '-framework', 'Foundation', '-lz', '-o', daemon], check=True)
-subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.blu-sharky.adrenoprobed',
+subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', codesign_pagesize, '--identifier', 'org.blu-sharky.adrenoprobed',
                 '--entitlements', entitlements, daemon], check=True)
 actual = plistlib.loads(subprocess.check_output(['codesign', '-d', '--entitlements', ':-', str(daemon)], stderr=subprocess.DEVNULL))
 assert actual == plistlib.loads(entitlements.read_bytes()), 'the signed entitlement set differs'
 subprocess.run(['codesign', '--verify', '--strict', daemon], check=True)
 detail = subprocess.run(['codesign', '--display', '--verbose=4', daemon], capture_output=True, text=True, check=True).stderr
 daemon_cdhash = re.search(r'^CDHash=([a-f0-9]{40})$', detail, re.M)[1]
-assert re.search(r'^Page size=4096$', detail, re.M)
+assert re.search(rf'^Page size={codesign_pagesize}$', detail, re.M)
 (OUT / 'org.blu-sharky.adrenoprobed.plist').write_bytes(plistlib.dumps(dict(
     Label='org.blu-sharky.adrenoprobed', ProgramArguments=['/private/var/ngpu/bin/adrenoprobed'], RunAtLoad=True,
     KeepAlive=False, ThrottleInterval=30, UserName='root', StandardErrorPath='/dev/null'), fmt=plistlib.FMT_XML))

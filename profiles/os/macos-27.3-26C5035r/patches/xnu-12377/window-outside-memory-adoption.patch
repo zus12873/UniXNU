@@ -462,12 +462,12 @@ diff --color -ruN a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 +	if (arm_vm_outside_end != 0) {
 +		/*
 +		 * The aperture's addresses for the memory outside the span: below the static region, 4 GiB and the
-+		 * span's own length (to a whole L1 entry) under it, far above the low globals' alias at the bottom.
++		 * span's own length (to a whole L2 twig) under it, far above the low globals' alias at the bottom.
 +		 */
-+		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_L1_OFFMASK)) - ((vm_map_address_t)4 << 30);
++		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_TWIG_OFFMASK)) - ((vm_map_address_t)4 << 30);
 +		const vm_map_size_t length = arm_vm_outside_end - arm_vm_outside_base;
 +
-+		arm_vm_outside_va = under - ROUND_L1(length);
++		arm_vm_outside_va = under - ROUND_TWIG(length);
 +		arm_vm_outside_va_end = arm_vm_outside_va + length;
 +		if (arm_vm_outside_va < VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30) || arm_vm_outside_va >= under) {
 +			panic("%s: no addresses below the static region for the memory outside the span", __func__);

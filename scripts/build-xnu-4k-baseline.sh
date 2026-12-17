@@ -97,6 +97,18 @@ if [ "$BOOT_PROGRESS" = 1 ]; then
   fi
   python3 scripts/build-boot-progress.py
 fi
+NATIVE_16K=${XNU_NATIVE_16K:-0}
+if [ "$NATIVE_16K" != 0 ] && [ "$NATIVE_16K" != 1 ]; then
+  echo 'XNU_NATIVE_16K must be 0 or 1' >&2
+  exit 1
+fi
+NATIVE_16K_DIR=$ROOT/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837
+NATIVE_16K_STAMP=$NATIVE_16K_DIR/.native-16k-mode
+if [ -d "$NATIVE_16K_DIR" ] && [ "$(cat "$NATIVE_16K_STAMP" 2>/dev/null || echo 0)" != "$NATIVE_16K" ]; then
+  rm -rf "$NATIVE_16K_DIR"
+fi
+mkdir -p "$NATIVE_16K_DIR"
+printf '%s\n' "$NATIVE_16K" > "$NATIVE_16K_STAMP"
 python3 - "$BOOT_PROGRESS" <<'PY'
 from pathlib import Path
 import hashlib, sys
@@ -143,7 +155,9 @@ for header in Path('refer/libdispatch/os').glob('*.h'):
     if not target.exists() or target.read_bytes() != result.stdout:
         target.write_bytes(result.stdout)
 PY
-if [ ! -f "$KERNEL_SDKROOT/.xnu-$XNU_VERSION-headers" ]; then
+if [ ! -f "$KERNEL_SDKROOT/.xnu-$XNU_VERSION-headers" ] || \
+   [ .cache/xnu-work/pexpert/pexpert/arm64/BCM2837.h -nt "$KERNEL_SDKROOT/.xnu-$XNU_VERSION-headers" ] || \
+   ! grep -q XNU_NATIVE_16K "$KERNEL_SDKROOT/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/pexpert/arm64/BCM2837.h" 2>/dev/null; then
   make -C .cache/xnu-work installhdrs SDKROOT=macosx ARCH_CONFIGS=ARM64 \
     MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
     RC_DARWIN_KERNEL_VERSION="$XNU_DARWIN" RC_ProjectSourceVersion="$XNU_VERSION" \
@@ -590,7 +604,7 @@ if [ "$NATIVE_PAN" != 0 ] && [ "$NATIVE_PAN" != 1 ]; then
   echo 'XNU_NATIVE_PAN must be 0 or 1' >&2
   exit 1
 fi
-EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_NATIVE_PAN=$NATIVE_PAN"
+EXTRA_CFLAGS="$EXTRA_CFLAGS -DXNU_NATIVE_PAN=$NATIVE_PAN -DXNU_NATIVE_16K=$NATIVE_16K"
 if [ "$NATIVE_PAN" = 1 ]; then
   EXTRA_MAKE_ARGS+=("copyio.o_CFLAGS_ADD=-march=armv8.1-a")
   EXTRA_MAKE_ARGS+=("pcb.o_CFLAGS_ADD=-march=armv8.1-a")

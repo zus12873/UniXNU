@@ -173,7 +173,7 @@ class ShengPowerBridgeTest(unittest.TestCase):
         ).stderr
         self.assertIn("Identifier=org.unixnu.sheng-power-bridge", detail)
         self.assertIn("Format=Mach-O thin (arm64e)", detail)
-        self.assertIn("Page size=4096", detail)
+        self.assertIn("Page size=16384", detail)
         match = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)
         self.assertIsNotNone(match)
         assert match is not None

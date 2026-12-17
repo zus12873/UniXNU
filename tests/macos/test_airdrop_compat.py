@@ -978,7 +978,7 @@ class AirdropCompatTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             ).stderr
-            self.assertIn("Page size=4096", cs)
+            self.assertIn("Page size=16384", cs)
             self.assertIn("Identifier=org.unixnu.airdrop-compat", cs)
 
     def test_rapport_pairing_asan_ubsan(self) -> None:

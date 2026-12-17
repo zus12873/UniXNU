@@ -136,8 +136,12 @@ def prepare(ctx, kernel_build=False):
         request_path.write_text(json.dumps(request, indent=2) + '\n')
         report = out / 'generated.json'
         report.unlink(missing_ok=True)
+        runtime_env = dict(os.environ, UNIXNU_DEVICE=str(ctx.device))
+        board_page_size = ctx.board.get('arch', {}).get('page_size')
+        if board_page_size and not runtime_env.get('UNIXNU_CODESIGN_PAGESIZE'):
+            runtime_env['UNIXNU_CODESIGN_PAGESIZE'] = str(int(board_page_size))
         run([sys.executable, ctx.tree / spec['tool'], '--request', request_path], cwd=ctx.tree,
-            env=dict(os.environ, UNIXNU_DEVICE=str(ctx.device)), log_file=ctx.logs / 'runtime.log')
+            env=runtime_env, log_file=ctx.logs / 'runtime.log')
         if not report.is_file():
             raise Error('runtime builder did not produce generated.json')
         generated = json.loads(report.read_text())

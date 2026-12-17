@@ -127,6 +127,13 @@ def build_native_plugin():
     return out_dir
 
 
+def codesign_pagesize():
+    raw = os.environ.get('UNIXNU_CODESIGN_PAGESIZE', '16384').strip()
+    if raw not in ('4096', '16384'):
+        raise SystemExit(f'UNIXNU_CODESIGN_PAGESIZE must be 4096 or 16384, got {raw!r}')
+    return raw
+
+
 def build_boot_shims(work, base=None):
     """macOS on a read-only root container: the owner apfs_boot_util (scripts/macos-boot-shims) below bootshim/ of the addon
     (BASE, or one of its own), which the kernel shows over apfs.fs/Contents/Resources with apfs-boot-shim=1."""
@@ -136,7 +143,12 @@ def build_boot_shims(work, base=None):
     sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
     run('xcrun', '--sdk', 'macosx', 'clang', '-target', 'arm64e-apple-macos27.0', '-isysroot', sdk, '-O2', '-Wall', '-Werror',
         ROOT / 'scripts/macos-boot-shims/apfs_boot_util.c', '-o', exe)
-    run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.unixnu.apfs_boot_util', exe)
+    pagesize = codesign_pagesize()
+    run('codesign', '--force', '--sign', '-', '--pagesize', pagesize, '--identifier', 'org.unixnu.apfs_boot_util', exe)
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', str(exe)],
+                            check=True, capture_output=True, text=True).stderr
+    if not re.search(rf'^Page size={pagesize}$', detail, re.M):
+        raise SystemExit(f'apfs_boot_util signature must use {pagesize}-byte pages')
     if base is None:
         base = work / 'boot-shims-empty.bin'
         base.write_bytes(b'NGPUADD2' + struct.pack('<IIQ', 0, 0, 24))
@@ -256,7 +268,8 @@ def merge_launchd_cache(source, daemons, destination, job_environment=None, job_
 def sign_launchd_cache(path):
     """The unchanged OS cache loader checks this signature and its trust hash."""
     signature = path.with_suffix('.plist.sig')
-    run('codesign', '--force', '--sign', '-', '--pagesize', '4096',
+    pagesize = codesign_pagesize()
+    run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
         '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.wifi.launchd-cache',
         '--detached', signature, path)
     return dict(cdhash=verified_cdhash(path, signature),

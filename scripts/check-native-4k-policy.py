@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Execute XNU's actual page-size policy at RAM boundaries, without a VM."""
+import argparse
 import json
 from pathlib import Path
 import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-source = (ROOT / '.cache/xnu-work/osfmk/arm/arm_init.c').read_text()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--xnu-work', type=Path, default=ROOT / '.cache/xnu-work', help='Patched XNU work tree')
+parser.add_argument('--output', type=Path, default=ROOT / 'build/xnu/native-4k-policy', help='Output directory')
+args = parser.parse_args()
+
+source = (args.xnu_work / 'osfmk/arm/arm_init.c').read_text()
 start = source.index('\t\t/* Native non-Apple 4K builds expose the hardware page size at any RAM size. */')
 end = source.index('#ifdef  APPLETYPHOON', start)
 policy = source[start:end]
-output = ROOT / 'build/xnu/native-4k-policy'
+output = args.output
 output.mkdir(parents=True, exist_ok=True)
 program = output / 'policy.c'
 program.write_text('''#include <stdint.h>
@@ -34,6 +40,7 @@ int main(int argc, char **argv) {
 cases = [0x10000000, 0x40000000, 0x40001000, 0x80000000, 0x200000000]
 report = {}
 profiles = [('native-4k', ['-DARM_PGSHIFT=12'], False, False),
+            ('native-16k', ['-DARM_PGSHIFT=14', '-D__ARM_16K_PG__=1'], True, False),
             ('apple-16k-control', ['-DARM_PGSHIFT=14', '-D__ARM_16K_PG__=1', '-DAPPLE_ARM64_ARCH_FAMILY=1'], True, False),
             ('apple-4k-control', ['-DARM_PGSHIFT=12', '-DAPPLE_ARM64_ARCH_FAMILY=1'], False, True)]
 for name, flags, sixteen, apple_four in profiles:

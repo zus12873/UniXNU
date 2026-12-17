@@ -124,7 +124,8 @@ def main():
         (output/'source-sha256.json').write_text(json.dumps(manifest,indent=2)+'\n')
     env = dict(os.environ, KERNEL_SDKROOT=str(sdk),
                XNU_AVAILABILITY_PL=str(sdk/'usr/local/libexec/availability.pl'))
-    flags = '-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=1 -DXNU_BOOT_PROGRESS=0'
+    native_16k = 1 if os.environ.get('XNU_NATIVE_16K') == '1' else 0
+    flags = f'-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_NATIVE_PAN=1 -DXNU_NATIVE_16K={native_16k} -DXNU_SOURCE_CORECRYPTO14=1 -DXNU_BOOT_PROGRESS=0'
     args = ['make','-C',str(source),'build','SDKROOT=iphoneos',
         'ARCH_CONFIGS=ARM64','MACHINE_CONFIGS=BCM2837','KERNEL_CONFIGS=RELEASE',
         'ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e','LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY',

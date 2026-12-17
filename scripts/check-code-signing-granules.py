@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Compile the actual XNU CodeDirectory page-size gate as a bounded host probe."""
+import argparse
 import json
 from pathlib import Path
 import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-source = (ROOT / '.cache/xnu-work/bsd/kern/ubc_subr.c').read_text()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--xnu-work', type=Path, default=ROOT / '.cache/xnu-work', help='Patched XNU work tree')
+parser.add_argument('--output', type=Path, default=ROOT / 'build/target-userspace', help='Output directory')
+args = parser.parse_args()
+
+source = (args.xnu_work / 'bsd/kern/ubc_subr.c').read_text()
 body = source[source.index('cs_validate_codedirectory(const CS_CodeDirectory *cd, size_t length)'):]
 match = re.search(r'\tif \(\(cd->pageSize != PAGE_SHIFT_4K\).*?\n\t\}', body, re.S)
 if not match:
     raise SystemExit('Cannot isolate the actual CodeDirectory page-size gate')
-out = ROOT / 'build/target-userspace'
+out = args.output
 out.mkdir(parents=True, exist_ok=True)
 program = out / 'codesign-granule-gate.c'
 program.write_text('''#include <errno.h>

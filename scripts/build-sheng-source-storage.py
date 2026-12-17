@@ -37,9 +37,19 @@ def weak_defaults(source):
     """
     import re
     lines = []
-    for line in source.read_text().splitlines():
-        line = line.strip()
-        if not (line.startswith('extern ') and line.endswith('__attribute__((weak_import));')):
+    raw_lines = source.read_text().splitlines()
+    statements = []
+    idx = 0
+    while idx < len(raw_lines):
+        stmt = raw_lines[idx].strip()
+        idx += 1
+        if stmt.startswith('extern '):
+            while not stmt.endswith(';') and idx < len(raw_lines):
+                stmt = stmt + ' ' + raw_lines[idx].strip()
+                idx += 1
+            statements.append(stmt)
+    for line in statements:
+        if not line.endswith('__attribute__((weak_import));'):
             continue
         decl = line[len('extern '):-len('__attribute__((weak_import));')].replace('__attribute__((weak_import))', '').strip()
         call = re.match(r'^(.*?[\s*])([A-Za-z_]\w*)\s*\((.*)\)$', decl)

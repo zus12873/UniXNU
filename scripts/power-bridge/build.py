@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -78,6 +79,9 @@ def main() -> None:
         if "__mod_init_func" in otool:
             raise SystemExit("sheng-power-bridge unexpectedly contains __mod_init_func")
 
+    pagesize = os.environ.get("UNIXNU_CODESIGN_PAGESIZE", "16384").strip()
+    if pagesize not in ("4096", "16384"):
+        raise SystemExit(f"UNIXNU_CODESIGN_PAGESIZE must be 4096 or 16384, got {pagesize!r}")
     subprocess.run(
         [
             "codesign",
@@ -85,7 +89,7 @@ def main() -> None:
             "--sign",
             "-",
             "--pagesize",
-            "4096",
+            pagesize,
             "--identifier",
             "org.unixnu.sheng-power-bridge",
             str(binary),
@@ -99,6 +103,8 @@ def main() -> None:
         capture_output=True,
         text=True,
     ).stderr
+    if not re.search(rf"^Page size={pagesize}$", detail, re.M):
+        raise SystemExit(f"signed sheng-power-bridge must use {pagesize}-byte pages")
     match = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)
     if not match:
         raise SystemExit("signed sheng-power-bridge has no CDHash")

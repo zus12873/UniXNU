@@ -1026,12 +1026,16 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
     }
     (res_dir / 'gpu-build.json').write_text(json.dumps(gpu_build, indent=2) + '\n')
 
-    run([tools['codesign'], '--force', '--sign', '-', '--pagesize', '4096',
+    codesign_pagesize = os.environ.get('UNIXNU_CODESIGN_PAGESIZE', '16384').strip()
+    require(codesign_pagesize in ('4096', '16384'),
+            f'UNIXNU_CODESIGN_PAGESIZE must be 4096 or 16384, got {codesign_pagesize!r}')
+    run([tools['codesign'], '--force', '--sign', '-', '--pagesize', codesign_pagesize,
          '--identifier', 'org.blu-sharky.NativeAdrenoMetal', out_bundle])
     run([tools['codesign'], '--verify', '--strict', out_bundle])
     sig = subprocess.run([tools['codesign'], '--display', '--verbose=4', str(out_bundle)],
                          check=True, capture_output=True, text=True).stderr
-    require(bool(re.search(r'^Page size=4096$', sig, re.M)), 'Signature must use 4 KiB pages')
+    require(bool(re.search(rf'^Page size={codesign_pagesize}$', sig, re.M)),
+            f'Signature must use {codesign_pagesize}-byte pages')
     cdhash = re.search(r'^CDHash=([0-9a-f]{40})$', sig, re.M)[1]
     receipt = {
         **gpu_build,
