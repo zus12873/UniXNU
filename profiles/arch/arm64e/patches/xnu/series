@@ -75,3 +75,4 @@
 ../../../../../patches/xnu-12377/arm64-ui-critical-tg-ageout.patch
 ../../../../../patches/xnu-12377/native-ktrace-bg-policy.patch
 ../../../../../patches/xnu-12377/arm64-connectivity-tg-isolation.patch
+../../../../../patches/xnu-12377/native-armv8-crypto-isar0.patch

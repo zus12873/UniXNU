@@ -857,6 +857,7 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
     for src in pm4_srcs:
         obj = obj_dir / f'pm4_{src.stem}.o'
         run([tools['clang++'], *cxx_flags, '-std=c++20', '-Wall', '-Wextra', '-Werror',
+             '-Wno-missing-field-initializers',
              *pm4_inc, '-c', src, '-o', obj])
         pm4_objs.append(obj)
     pm4_lib = work / 'libpm4_a740.a'
