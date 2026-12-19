@@ -190,6 +190,35 @@ bool isEnhancedAudioFpsUrl(const std::string &url) {
     return lower.find("/music/fps") != std::string::npos;
 }
 
+bool hasVideoCodecToken(const std::string &codecsLower) {
+    static const char *const kVideoPrefixes[] = {
+        "avc1", "avc3", "hvc1", "hev1", "dvh1", "dvhe", "vp09", "av01", "mp4v",
+    };
+    size_t i = 0;
+    const size_t n = codecsLower.size();
+    while (i < n) {
+        while (i < n && (codecsLower[i] == ',' || codecsLower[i] == ' ' || codecsLower[i] == '\t')) {
+            ++i;
+        }
+        size_t start = i;
+        while (i < n && codecsLower[i] != ',' && codecsLower[i] != ' ' && codecsLower[i] != '\t') {
+            ++i;
+        }
+        if (i <= start) {
+            continue;
+        }
+        std::string tok = codecsLower.substr(start, i - start);
+        for (const char *pfx : kVideoPrefixes) {
+            size_t plen = strlen(pfx);
+            if (tok.size() >= plen && tok.compare(0, plen, pfx) == 0 &&
+                (tok.size() == plen || tok[plen] == '.')) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::string resolveRelativeUrl(const std::string &rel, const std::string &baseUrl) {
     if (rel.empty()) {
         return "";
@@ -745,6 +774,7 @@ M3u8Playlist parseM3u8Playlist(const std::string &text, const std::string &baseU
                 v.codecs = attrs["CODECS"];
                 v.channels = attrs["CHANNELS"];
                 v.groupId = attrs["AUDIO"];
+                v.isVideoStream = !attrs["RESOLUTION"].empty() || hasVideoCodecToken(toLowerAscii(v.codecs));
                 if (!attrs["BANDWIDTH"].empty()) {
                     try { v.bandwidth = std::stoull(attrs["BANDWIDTH"]); } catch (...) {}
                 } else if (!attrs["AVERAGE-BANDWIDTH"].empty()) {
@@ -828,6 +858,11 @@ int selectBestM3u8Variant(const std::vector<M3u8Variant> &variants, const std::s
     int64_t bestScore = INT64_MIN;
     for (size_t i = 0; i < variants.size(); ++i) {
         const auto &v = variants[i];
+        // Skip video variants (including muxed entries) because this controller parses and renders
+        // audio-only fMP4 tracks; picking a video rendition causes fmp4_init_parse_failed on MVs.
+        if (v.isVideoStream) {
+            continue;
+        }
         std::string c = toLowerAscii(v.codecs + " " + v.groupId);
         // Reject unsupported multichannel Atmos / AC-3 variants when stereo AAC/ALAC exists.
         bool isAtmos = (c.find("ec-3") != std::string::npos || c.find("ac-3") != std::string::npos ||
@@ -1413,10 +1448,7 @@ bool isFairPlayFallbackWorthyError(const std::string &err) {
         err.rfind("kd_process_ckc_failed:", 0) == 0 ||
         err.rfind("kd_decrypt_batch_failed:", 0) == 0 ||
         err == "missing_hls_url" ||
-        err == "m3u8_no_playable_variant" ||
-        err == "m3u8_no_segments" ||
-        err == "fmp4_init_parse_failed" ||
-        err.rfind("audio_format_desc_failed:", 0) == 0) {
+        err == "m3u8_no_segments") {
         return true;
     }
     return false;

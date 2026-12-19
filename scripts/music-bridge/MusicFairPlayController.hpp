@@ -97,6 +97,7 @@ struct M3u8Variant {
     uint64_t bandwidth = 0;
     bool isDefault = false;
     bool isAudioMedia = false;
+    bool isVideoStream = false;
 };
 
 struct M3u8ByteRange {

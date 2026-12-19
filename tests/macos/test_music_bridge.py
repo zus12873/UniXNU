@@ -735,6 +735,36 @@ int main(int argc, char **argv) {
             assert(idxAuto >= 0 && mpl.variants[idxAuto].url == "https://example.com/hls/aac256.m3u8");
             assert(idxLossless >= 0 && mpl.variants[idxLossless].url == "https://example.com/hls/alac.m3u8");
 
+            // 1b. Music Video master playlist: skip video #EXT-X-STREAM-INF variants (with or without RESOLUTION)
+            // even when they list mp4a alongside avc1/hvc1 and have much higher bandwidth.
+            std::string mvMaster =
+                "#EXTM3U\n"
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-atmos\",NAME=\"Atmos\",CHANNELS=\"16/JOC\",URI=\"mv-atmos.m3u8\"\n"
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio-aac-256\",NAME=\"Stereo\",DEFAULT=YES,URI=\"mv-audio.m3u8\"\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS=\"avc1.64002a,mp4a.40.2\",AUDIO=\"audio-aac-256\"\n"
+                "mv-1080p.m3u8\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=12000000,CODECS=\"hvc1.2.4.L150.B0\",AUDIO=\"audio-aac-256\"\n"
+                "mv-hevc.m3u8\n";
+            auto mvPl = unixnu::music::parseM3u8Playlist(mvMaster, "https://example.com/mv/master.m3u8");
+            assert(mvPl.isMaster && mvPl.variants.size() == 4);
+            assert(!mvPl.variants[1].isVideoStream && mvPl.variants[1].isAudioMedia);
+            assert(mvPl.variants[2].isVideoStream && mvPl.variants[3].isVideoStream);
+            int mvAuto = unixnu::music::selectBestM3u8Variant(mvPl.variants, "auto");
+            int mvLossless = unixnu::music::selectBestM3u8Variant(mvPl.variants, "lossless");
+            assert(mvAuto >= 0 && mvPl.variants[mvAuto].url == "https://example.com/mv/mv-audio.m3u8");
+            assert(mvLossless >= 0 && mvPl.variants[mvLossless].url == "https://example.com/mv/mv-audio.m3u8");
+
+            // 1c. Video-only master playlist with no audio-only rendition returns -1.
+            std::string videoOnly =
+                "#EXTM3U\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS=\"avc1.64002a,mp4a.40.2\"\n"
+                "video-only-1080p.m3u8\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS=\"dvh1.05.06\"\n"
+                "video-only-dv.m3u8\n";
+            auto voPl = unixnu::music::parseM3u8Playlist(videoOnly, "https://example.com/vo/master.m3u8");
+            assert(voPl.isMaster && voPl.variants.size() == 2);
+            assert(unixnu::music::selectBestM3u8Variant(voPl.variants, "auto") == -1);
+
             // 2. Media playlist with dual Widevine + FairPlay keys and chained byteranges
             std::string media =
                 "#EXTM3U\n"
@@ -832,6 +862,9 @@ int main(int argc, char **argv) {
             assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("cancelled") == 0);
             assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("ksm_timeout") == 0);
             assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("audio_renderer_failed") == 0);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("m3u8_no_playable_variant") == 0);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("fmp4_init_parse_failed") == 0);
+            assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("audio_format_desc_failed:hvc1") == 0);
             assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("http_err:The Internet connection appears to be offline.") == 0);
             assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing("ksm_http_err:timed out") == 0);
             assert(unixnu_music_bridge_is_fairplay_fallback_error_for_testing(
