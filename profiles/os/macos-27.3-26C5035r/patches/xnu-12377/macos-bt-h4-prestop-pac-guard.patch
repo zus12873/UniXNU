@@ -2,7 +2,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index 94b293b..c61d7c2 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -762,6 +762,73 @@ sleh_get_preemption_level(void)
+@@ -762,6 +762,74 @@ sleh_get_preemption_level(void)
  }
  #endif // MACH_ASSERT
  
@@ -45,7 +45,8 @@ index 94b293b..c61d7c2 100644
 +
 +	uint64_t pc = get_saved_state_pc(state);
 +	uint64_t lr = get_saved_state_lr(state);
-+	if (pc < 24 || (pc & 3u) != 0 || lr == 0 || (lr & 3u) != 0) {
++	if (pc < 24 || (pc & 3u) != 0 || lr == 0 || (lr & 3u) != 0 ||
++	    lr >= MACH_VM_MAX_ADDRESS) {
 +		return false;
 +	}
 +
@@ -66,7 +67,7 @@ index 94b293b..c61d7c2 100644
 +	}
 +
 +	uint64_t count = os_atomic_inc(&bt_h4_pacfix_count, relaxed);
-+	set_saved_state_pc(state, lr);
++	set_user_saved_state_pc(state, (register_t)lr);
 +	printf("[bt-h4-pacfix] guarded bluetoothd[%d] H4 NULL pre-stop PAC fault at pc=0x%llx -> ret lr=0x%llx (count=%llu)\n",
 +	    proc_pid(p), (unsigned long long)pc, (unsigned long long)lr, (unsigned long long)count);
 +	return true;
@@ -76,7 +77,7 @@ index 94b293b..c61d7c2 100644
  static inline bool
  is_platform_error(uint64_t esr)
  {
-@@ -981,6 +1048,9 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+@@ -981,6 +1049,9 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
  			break;
  		}
  #endif /* CONFIG_XNUPOST */

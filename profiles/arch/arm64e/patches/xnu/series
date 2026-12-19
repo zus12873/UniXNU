@@ -88,3 +88,4 @@
 ../../../../../patches/xnu-12377/arm-save-panic-info-null-guard.patch
 ../../../../../patches/xnu-12377/pe-nested-panic-null-info.patch
 ../../../../../patches/xnu-12377/arm64-aff2-mpidr-and-16cpus.patch
+../../../../../patches/xnu-12377/native-16k-granule.patch
