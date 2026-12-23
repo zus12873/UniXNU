@@ -82,3 +82,4 @@ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
 ../xnu-12377/macos-dyld-16k-image-alignment.patch
 ../xnu-12377/macos-bt-h4-prestop-pac-guard.patch
 ../xnu-12377/macos-materialize-library-apple.patch
+../xnu-12377/macos-lower-usr-lib-system-view.patch

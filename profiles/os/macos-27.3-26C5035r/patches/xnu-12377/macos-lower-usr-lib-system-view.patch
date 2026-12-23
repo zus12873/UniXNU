@@ -1,0 +1,184 @@
+Expose the sealed lower OS root's /usr/lib/system over /usr/lib/system after the root union is mounted.
+
+When SystemOS is union-mounted over "/", its /usr/lib/system contains thin arm64e copies of
+libsystem_{kernel,platform,pthread}.dylib that shadow the lower OS root's 4-arch universal binaries.
+On macOS 27.3 (26C5035r) the arm64e slices share identical UUIDs, versions and exports, while arm64
+Xcode Simulator processes (launchd_sim) crash in dyld when the disk copy overrides dyld_sim_shared_cache
+with an arm64e-only binary.
+
+Capture the lower OS root's /usr/lib/system directory vnode before mounting SystemOS over "/", then
+after native_owner_macos_cryptex_view, native_owner_macos_addon_sbin and the other boot mounts finish,
+mount that vnode read-only via bindfs (non-union, BINDM_INHERIT_DEVVP) at /usr/lib/system using a
+boot-only native_bindfs_boot_lower_vp handoff gated by native_bindfs_boot_mount.
+/System/Cryptexes/OS/usr/lib/system remains bound directly to SystemOS's /usr vnode.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index cdad90e..bd11c7d 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8337,6 +8337,11 @@ native_owner_cache_checkpoint(int status, int authorized)
+ 	__asm__ volatile("" : : "r"(status), "r"(authorized) : "memory");
+ }
+ 
++#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++/* Sealed lower OS root /usr/lib/system captured before SystemOS is union-mounted over "/". */
++static vnode_t native_lower_usr_lib_system_vp = NULLVP;
++#endif
++
+ static int
+ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ {
+@@ -8404,6 +8409,18 @@ native_owner_cache_prepare(proc_t p, user_addr_t scratch, user_addr_t *envp)
+ 	    (error = copyout(mountpoint, request.path, strlen(mountpoint) + 1)) != 0 ||
+ 	    (error = copyout(device_path, spec, strlen(device_path) + 1)) != 0 ||
+ 	    (error = copyout(mount_data, request.data, sizeof(mount_data))) != 0) goto done;
++#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	{
++		vnode_t lower_syslib = NULLVP;
++		if (vnode_lookup("/usr/lib/system", 0, &lower_syslib, vfs_context_current()) == 0) {
++			if (vnode_vtype(lower_syslib) == VDIR && vnode_mount(lower_syslib) == root_mount &&
++			    vnode_ref(lower_syslib) == 0) {
++				native_lower_usr_lib_system_vp = lower_syslib;
++			}
++			vnode_put(lower_syslib);
++		}
++	}
++#endif
+ 	native_owner_cache_stage = 3;
+ 	error = mount(p, &request, &result);
+ 	native_owner_cache_mount_status = error;
+@@ -8447,6 +8464,16 @@ done:
+ 	int root_recheck = root_authorized && native_verified_block_root_authorized(root_device);
+ 	native_owner_cache_root_recheck = root_recheck;
+ 	if (!root_recheck) error = EAUTH;
++#if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	if (error && native_lower_usr_lib_system_vp != NULLVP) {
++		vnode_t lower_syslib = native_lower_usr_lib_system_vp;
++		native_lower_usr_lib_system_vp = NULLVP;
++		if (vnode_getwithref(lower_syslib) == 0) {
++			vnode_rele(lower_syslib);
++			vnode_put(lower_syslib);
++		}
++	}
++#endif
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
+ 	if (!error && cache_authorized && root_recheck &&
+ 	    !native_owner_publish_boot_manifest(root_device, XNU_OWNER_ROOT_VOLUME_UUID,
+@@ -9902,6 +9929,63 @@ native_owner_macos_gpu_addon(proc_t p, user_addr_t scratch)
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);
+ }
+ 
++#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT && defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
++/*
++ * Expose the sealed lower OS root's /usr/lib/system read-only over /usr/lib/system after the root union,
++ * the OS cryptex view, and the addon /usr/lib union are in place. SystemOS ships thin arm64e copies of
++ * libsystem_{kernel,platform,pthread}.dylib whose arm64e slices match the OS root volume, shadowing the
++ * OS root's 4-arch universal binaries and crashing arm64 Simulator processes (launchd_sim) when dyld falls
++ * back to disk. Because native_owner_macos_cryptex_view already bound SystemOS's /usr directly by vnode,
++ * /System/Cryptexes/OS/usr/lib/system stays on SystemOS. Mounted non-union so /usr/lib/system has no
++ * duplicate entries. Never fatal; status goes to the boot log.
++ */
++extern vnode_t native_bindfs_boot_lower_vp;
++volatile int native_lower_usr_lib_system_status = -1;
++static void
++native_owner_macos_lower_usr_lib_system(proc_t p, user_addr_t scratch)
++{
++	static const char source[] = "os-root:/usr/lib/system";
++	static const char point[] = "/usr/lib/system";
++	struct mount_args request = {.type = scratch + 0xa00, .path = scratch + 0xa20,
++	    .flags = MNT_RDONLY, .data = scratch + 0xb00};
++	int32_t result = 0;
++	vnode_t lower_vp = native_lower_usr_lib_system_vp;
++	vnode_t probe = NULLVP;
++	int error = ENOENT, probe_error = -1;
++
++	native_lower_usr_lib_system_vp = NULLVP;
++	if (lower_vp == NULLVP) {
++		native_lower_usr_lib_system_status = error;
++		printf("owner Data: lower %s view skipped: %d\n", point, error);
++		return;
++	}
++	if ((error = copyout("bindfs", request.type, 7)) == 0 &&
++	    (error = copyout(point, request.path, sizeof(point))) == 0 &&
++	    (error = copyout(source, request.data, sizeof(source))) == 0) {
++		native_bindfs_boot_lower_vp = lower_vp;
++		native_bindfs_boot_mount = 2;
++		error = mount(p, &request, &result);
++		native_bindfs_boot_mount = 0;
++		native_bindfs_boot_lower_vp = NULLVP;
++	}
++	if (vnode_getwithref(lower_vp) == 0) {
++		vnode_rele(lower_vp);
++		vnode_put(lower_vp);
++	}
++	if (error == 0) {
++		probe_error = vnode_lookup("/usr/lib/system/libsystem_platform.dylib", 0, &probe, vfs_context_current());
++		if (probe_error == 0) {
++			if (strcmp(vfs_statfs(vnode_mount(probe))->f_fstypename, "bindfs") != 0) {
++				probe_error = EINVAL;
++			}
++			vnode_put(probe);
++		}
++	}
++	native_lower_usr_lib_system_status = error ? error : probe_error;
++	printf("owner Data: lower %s view mount %d, probe %d\n", point, error, probe_error);
++}
++#endif
++
+ /* The owner Data mount of native_owner_data_prepare at the macOS mount point, then the firmlinks. The
+  * iPadOS layers it adds over the mounted Data (GPU addon, staged system apps) are not used here. */
+ /*
+@@ -10649,6 +10733,9 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_owner_macos_boot_shims(p, scratch);
+ 	if (!error) native_gpu_addon_release();
+ 	if (!error) native_owner_macos_materialize_library_apple();
++#if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT && defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
++	if (!error) native_owner_macos_lower_usr_lib_system(p, scratch);
++#endif
+ done:
+ 	if (data_root) vnode_put(data_root);
+ 	native_owner_data_status = error;
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 01ca3be..d1be871 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -79,6 +79,8 @@
+ #include "bindfs.h"
+ 
+ volatile int native_bindfs_boot_mount = 0;
++/* Pre-resolved directory vnode for a boot-time bindfs mount whose source path is shadowed by a later union mount. */
++vnode_t native_bindfs_boot_lower_vp = NULLVP;
+ 
+ static uint64_t
+ bindfs_fnv1a64(const char *prefix, const char *str)
+@@ -212,10 +214,26 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 		goto error;
+ 	}
+ 
+-	error = vnode_lookup(data, 0, &lowerrootvp, ctx);
+-	if (error) {
+-		BINDFSERROR("lookup of %s failed error: %d\n", data, error);
+-		goto error;
++	if (native_bindfs_boot_mount && native_bindfs_boot_lower_vp != NULLVP) {
++		lowerrootvp = native_bindfs_boot_lower_vp;
++		error = vnode_getwithref(lowerrootvp);
++		if (error) {
++			BINDFSERROR("boot lower vnode unavailable: %d\n", error);
++			lowerrootvp = NULL;
++			goto error;
++		}
++		if (vnode_vtype(lowerrootvp) != VDIR) {
++			vnode_put(lowerrootvp);
++			lowerrootvp = NULL;
++			error = ENOTDIR;
++			goto error;
++		}
++	} else {
++		error = vnode_lookup(data, 0, &lowerrootvp, ctx);
++		if (error) {
++			BINDFSERROR("lookup of %s failed error: %d\n", data, error);
++			goto error;
++		}
+ 	}
+ 
+ 	/* lowervrootvp has an iocount after vnode_lookup, drop that for a usecount.
