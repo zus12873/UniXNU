@@ -5,7 +5,7 @@ opt-in VFS-layer virtual volume group matching Apple Silicon macOS semantics acr
 physical APFS mounts (sys_top SystemCryptex union on "/", sys_base Macintosh HD under "/", and
 data_mp on "/System/Volumes/Data") without altering on-disk containers:
 - Collision-free, idempotent 60-bit inode remapping across vnode_getattr, getattrlistbulk
-  (vfs_attr_pack_internal), and sys_top getdirentries64 (getdirentries_common):
+  (vfs_attr_pack_internal), and sys_top/sys_base getdirentries64 (getdirentries_common):
   sys_top non-root -> 0x0FFFFFFE00000000 | low32; sys_base native 0x0FFFFFFF... kept verbatim
   (rare low -> 0x0FFFFFFD00000000 | low32); data_mp root 2 -> 0x0FFFFFFF00000002; data_mp non-root
   kept verbatim; "/" root stays 2.
@@ -18,7 +18,8 @@ data_mp on "/System/Volumes/Data") without altering on-disk containers:
   BEFORE mount_list_lock -> mount_iterref -> vfs_busy(LK_NOWAIT) so two mounts' mnt_rwlocks are
   never nested.
 - MNT_DONTBROWSE + vfs_setmntsystemdata(data_mount) + VOL_CAP_FMT_VOL_GROUPS on VG mounts, with
-  atomic deactivation on unmount of any VG member (unmount_callback and dounmount) and zero
+  atomic deactivation on unmount of any VG member (unmount_callback and dounmount, restoring
+  active state if a forced unmount fails) and zero
   dereferenceable cached mount_t pointers.
 - Compact segment budget: 8 B __DATA,__bss (single atomic pointer to a kalloc_data context),
   0 B __DATA,__data for VG state, single consolidated read-only SYSCTL_PROC vfs.owner_vg_vfs
@@ -260,7 +261,7 @@ index c54b8ea..3b4b683 100644
  
  		mount_ref(mp, 0);
  		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
-@@ -13769,4 +13777,486 @@ native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap)
+@@ -13769,4 +13777,540 @@ native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap)
  	}
  	vfs_unbusy(dmp);
  }
@@ -486,6 +487,8 @@ index c54b8ea..3b4b683 100644
 +bool native_vg_vfs_enabled(void);
 +bool native_vg_vfs_activate(mount_t sys_mount, mount_t base_mount, mount_t data_mount);
 +void native_vg_on_unmount(mount_t mp);
++bool native_vg_on_unmount_begin(mount_t mp);
++void native_vg_on_unmount_abort(mount_t mp);
 +int native_vg_mount_role(mount_t mp);
 +bool native_vg_get_data_fsid(fsid_t *out_fsid);
 +uint64_t native_vg_encode_ino(int role, uint64_t raw_ino);
@@ -523,6 +526,20 @@ index c54b8ea..3b4b683 100644
 +	return true;
 +}
 +
++static bool
++native_vg_is_member(const struct native_vg_ctx *vg, mount_t mp)
++{
++	const uintptr_t addr = (uintptr_t)mp;
++	return addr == vg->data_addr || addr == vg->sys_top_addr ||
++	    (vg->sys_base_addr != 0 && addr == vg->sys_base_addr);
++}
++
++/*
++ * vg->active state encoding:
++ *   0U            : permanently inactive / unmounted
++ *   1U            : active
++ *   (n << 1) >= 2 : suspended by n in-flight forced unmounts (bit 0 clear)
++ */
 +void
 +native_vg_on_unmount(mount_t mp)
 +{
@@ -530,10 +547,48 @@ index c54b8ea..3b4b683 100644
 +	if (vg == NULL || mp == NULL) {
 +		return;
 +	}
-+	const uintptr_t addr = (uintptr_t)mp;
-+	if (addr == vg->data_addr || addr == vg->sys_top_addr ||
-+	    (vg->sys_base_addr != 0 && addr == vg->sys_base_addr)) {
++	if (native_vg_is_member(vg, mp)) {
 +		os_atomic_store(&vg->active, 0U, release);
++	}
++}
++
++bool
++native_vg_on_unmount_begin(mount_t mp)
++{
++	struct native_vg_ctx *vg = os_atomic_load(&native_vg_ctx_ptr, acquire);
++	if (vg == NULL || mp == NULL || !native_vg_is_member(vg, mp)) {
++		return false;
++	}
++	uint32_t cur = os_atomic_load(&vg->active, acquire);
++	for (;;) {
++		if (cur == 0U || cur >= 0x7FFFFFFEU) {
++			return false;
++		}
++		uint32_t next = (cur == 1U) ? 2U : (cur + 2U);
++		if (os_atomic_cmpxchg(&vg->active, cur, next, acq_rel)) {
++			return true;
++		}
++		cur = os_atomic_load(&vg->active, acquire);
++	}
++}
++
++void
++native_vg_on_unmount_abort(mount_t mp)
++{
++	struct native_vg_ctx *vg = os_atomic_load(&native_vg_ctx_ptr, acquire);
++	if (vg == NULL || mp == NULL || !native_vg_is_member(vg, mp)) {
++		return;
++	}
++	uint32_t cur = os_atomic_load(&vg->active, acquire);
++	for (;;) {
++		if (cur < 2U) {
++			return;
++		}
++		uint32_t next = (cur == 2U) ? 1U : (cur - 2U);
++		if (os_atomic_cmpxchg(&vg->active, cur, next, acq_rel)) {
++			return;
++		}
++		cur = os_atomic_load(&vg->active, acquire);
 +	}
 +}
 +
@@ -541,7 +596,7 @@ index c54b8ea..3b4b683 100644
 +native_vg_mount_role(mount_t mp)
 +{
 +	struct native_vg_ctx *vg = os_atomic_load(&native_vg_ctx_ptr, acquire);
-+	if (__probable(vg == NULL) || mp == NULL || os_atomic_load(&vg->active, acquire) == 0U) {
++	if (__probable(vg == NULL) || mp == NULL || os_atomic_load(&vg->active, acquire) != 1U) {
 +		return NATIVE_VG_ROLE_NONE;
 +	}
 +	const uintptr_t addr = (uintptr_t)mp;
@@ -561,7 +616,7 @@ index c54b8ea..3b4b683 100644
 +native_vg_get_data_fsid(fsid_t *out_fsid)
 +{
 +	struct native_vg_ctx *vg = os_atomic_load(&native_vg_ctx_ptr, acquire);
-+	if (__probable(vg == NULL) || out_fsid == NULL || os_atomic_load(&vg->active, acquire) == 0U) {
++	if (__probable(vg == NULL) || out_fsid == NULL || os_atomic_load(&vg->active, acquire) != 1U) {
 +		return false;
 +	}
 +	*out_fsid = vg->data_fsid;
@@ -630,7 +685,7 @@ index c54b8ea..3b4b683 100644
 +		return ENOENT;
 +	}
 +	struct native_vg_ctx *vg = os_atomic_load(&native_vg_ctx_ptr, acquire);
-+	if (vg == NULL || vpp == NULL || os_atomic_load(&vg->active, acquire) == 0U) {
++	if (vg == NULL || vpp == NULL || os_atomic_load(&vg->active, acquire) != 1U) {
 +		vfs_unbusy(mp);
 +		return ENOENT;
 +	}
@@ -671,7 +726,7 @@ index c54b8ea..3b4b683 100644
 +	}
 +	mount_t target_mp = NULL, scan;
 +	mount_list_lock();
-+	if (os_atomic_load(&vg->active, acquire) != 0U) {
++	if (os_atomic_load(&vg->active, acquire) == 1U) {
 +		TAILQ_FOREACH(scan, &mountlist, mnt_list) {
 +			if ((uintptr_t)scan == target_addr &&
 +			    !(scan->mnt_kern_flag & MNTK_UNMOUNT) &&
@@ -726,7 +781,7 @@ index c54b8ea..3b4b683 100644
 +	uint64_t vget = 0, dirent = 0, anom = 0;
 +
 +	if (vg != NULL) {
-+		active = os_atomic_load(&vg->active, acquire);
++		active = (os_atomic_load(&vg->active, acquire) == 1U) ? 1U : 0U;
 +		vget = os_atomic_load(&vg->vget_cnt, relaxed);
 +		dirent = os_atomic_load(&vg->dirent_cnt, relaxed);
 +		anom = os_atomic_load(&vg->anom_cnt, relaxed);
@@ -751,21 +806,22 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 index b81a7f9..ead2969 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -3114,6 +3114,13 @@ dounmount(struct mount *mp, int flags, int withref, vfs_context_t ctx)
+@@ -3114,6 +3114,14 @@ dounmount(struct mount *mp, int flags, int withref, vfs_context_t ctx)
  		}
  	}
  
 +#if XNU_TARGET_OS_OSX
++	bool vg_unmount_began = false;
 +	if (forcedunmount != 0) {
-+		extern void native_vg_on_unmount(mount_t mp);
-+		native_vg_on_unmount(mp);
++		extern bool native_vg_on_unmount_begin(mount_t mp);
++		vg_unmount_began = native_vg_on_unmount_begin(mp);
 +	}
 +#endif
 +
  	IOBSDMountChange(mp, kIOMountChangeUnmount);
  
  #if CONFIG_TRIGGERS
-@@ -3145,6 +3152,10 @@ dounmount(struct mount *mp, int flags, int withref, vfs_context_t ctx)
+@@ -3145,6 +3153,16 @@ dounmount(struct mount *mp, int flags, int withref, vfs_context_t ctx)
  
  	/* increment the operations count */
  	if (!error) {
@@ -775,8 +831,14 @@ index b81a7f9..ead2969 100644
 +#endif
  		OSAddAtomic(1, &vfs_nummntops);
  	}
++#if XNU_TARGET_OS_OSX
++	else if (vg_unmount_began) {
++		extern void native_vg_on_unmount_abort(mount_t mp);
++		native_vg_on_unmount_abort(mp);
++	}
++#endif
  
-@@ -4323,6 +4334,21 @@ vnode_getfromid(int volfs_id, uint64_t objid, vfs_context_t ctx, int realfsid, v
+@@ -4323,6 +4341,21 @@ vnode_getfromid(int volfs_id, uint64_t objid, vfs_context_t ctx, int realfsid, v
  		return ENOTSUP;
  	}
  
@@ -798,17 +860,18 @@ index b81a7f9..ead2969 100644
  #if CONFIG_UNION_MOUNTS
  unionget:
  #endif /* CONFIG_UNION_MOUNTS */
-@@ -11277,8 +11303,36 @@ unionread:
+@@ -11277,8 +11310,37 @@ unionread:
  #endif /* MAC */
  
  	loff = fp->fp_glob->fg_offset;
 +#if XNU_TARGET_OS_OSX
 +	void *vg_kbuf = NULL;
 +	size_t vg_klen = 0;
-+	{
++	int vg_role = 0;
++	if ((flags & VNODE_READDIR_EXTENDED) && bufsize > 0 && vp->v_mount != NULL) {
 +		extern int native_vg_mount_role(mount_t mp);
-+		if ((flags & VNODE_READDIR_EXTENDED) && bufsize > 0 &&
-+		    vp->v_mount != NULL && native_vg_mount_role(vp->v_mount) == 1) {
++		vg_role = native_vg_mount_role(vp->v_mount);
++		if (vg_role == 1 || vg_role == 2) {
 +			if (bufsize > 65536U) {
 +				bufsize = 65536U;
 +			}
@@ -835,7 +898,7 @@ index b81a7f9..ead2969 100644
  
  	if (flags & VNODE_READDIR_EXTENDED) {
  		error = vnode_readdir64(vp, auio, flags, eofflag, &numdirent, &context);
-@@ -11287,6 +11341,27 @@ unionread:
+@@ -11287,6 +11349,27 @@ unionread:
  		error = VNOP_READDIR(vp, auio, 0, eofflag, &numdirent, &context);
  		fp->fp_glob->fg_offset = uio_offset(auio);
  	}
@@ -849,7 +912,7 @@ index b81a7f9..ead2969 100644
 +				size_t nread = vg_klen - (size_t)resid;
 +				if (nread > 0) {
 +					extern void native_vg_rewrite_dirent64_buf(void *buf, size_t nbytes, int role);
-+					native_vg_rewrite_dirent64_buf(vg_kbuf, nread, 1);
++					native_vg_rewrite_dirent64_buf(vg_kbuf, nread, vg_role);
 +					error = copyout(vg_kbuf, bufp, nread);
 +				}
 +			}

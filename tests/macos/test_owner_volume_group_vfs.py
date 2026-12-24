@@ -351,6 +351,44 @@ test_direntry_rewriter(void)
 	assert(native_vg_rewrite_direntries64(NULL, 64, NATIVE_VG_ROLE_SYS_TOP, &rewritten, &anom) == 0);
 	assert(native_vg_rewrite_direntries64(mix, 0, NATIVE_VG_ROLE_SYS_TOP, &rewritten, &anom) == 0);
 	assert(native_vg_rewrite_direntries64(mix, m, NATIVE_VG_ROLE_NONE, &rewritten, &anom) == 0);
+
+	/* sys_base directory enumeration: low-bit inodes must match attribute encoding (0x0FFFFFFD|low),
+	 * native 0x0FFFFFFF... inodes stay verbatim, root 2 stays 2, and second pass is idempotent. */
+	uint8_t sbuf[1024];
+	size_t soff = 0;
+	const struct { uint64_t raw; uint64_t exp; const char *name; } sb_cases[] = {
+		{ 0ULL,                 0ULL,                 "zero" },
+		{ 1ULL,                 0x0FFFFFFD00000001ULL, "low1" },
+		{ 2ULL,                 2ULL,                 "." },
+		{ 3ULL,                 0x0FFFFFFD00000003ULL, "low3" },
+		{ 0x10ULL,              0x0FFFFFFD00000010ULL, "low10" },
+		{ 0x7FFFFFFFULL,        0x0FFFFFFD7FFFFFFFULL, "low7f" },
+		{ 0xFFFFFFFFULL,        0x0FFFFFFDFFFFFFFFULL, "lowff" },
+		{ 0x0FFFFFFF00000019ULL,0x0FFFFFFF00000019ULL, "nat19" },
+		{ 0x0FFFFFFFFFFFFFFFULL,0x0FFFFFFFFFFFFFFFULL, "natff" },
+		{ 0x0FFFFFFD00000042ULL,0x0FFFFFFD00000042ULL, "idemp" },
+		{ 0x0FFFFFFF00000002ULL,0x0FFFFFFF00000002ULL, "anemd" },
+	};
+	size_t sb_pos[sizeof(sb_cases) / sizeof(sb_cases[0])];
+	for (size_t i = 0; i < sizeof(sb_cases) / sizeof(sb_cases[0]); i++) {
+		sb_pos[i] = soff;
+		soff = append_dirent(sbuf, soff, sb_cases[i].raw, 0xA000ULL + i, 8, sb_cases[i].name);
+	}
+	uint64_t sb_rw = 99, sb_an = 99;
+	assert(native_vg_rewrite_direntries64(sbuf, soff, NATIVE_VG_ROLE_SYS_BASE, &sb_rw, &sb_an) == soff);
+	assert(sb_rw == 5ULL); /* low1, low3, low10, low7f, lowff */
+	assert(sb_an == 1ULL); /* 0x0FFFFFFF00000002 anomaly */
+	for (size_t i = 0; i < sizeof(sb_cases) / sizeof(sb_cases[0]); i++) {
+		uint64_t dirent_ino = 0;
+		memcpy(&dirent_ino, sbuf + sb_pos[i] + offsetof(struct direntry, d_ino), sizeof(dirent_ino));
+		bool a = false;
+		uint64_t attr_ino = native_vg_encode_ino_pure(NATIVE_VG_ROLE_SYS_BASE, sb_cases[i].raw, &a);
+		assert(dirent_ino == sb_cases[i].exp);
+		assert(dirent_ino == attr_ino);
+	}
+	/* Idempotent on second pass. */
+	assert(native_vg_rewrite_direntries64(sbuf, soff, NATIVE_VG_ROLE_SYS_BASE, &sb_rw, &sb_an) == soff);
+	assert(sb_rw == 0ULL && sb_an == 1ULL);
 }
 
 int
@@ -413,6 +451,10 @@ class OwnerVolumeGroupVfsTest(unittest.TestCase):
             'vfs_setmntsystemdata(data_mount)',
             'VOL_CAP_FMT_VOL_GROUPS',
             'native_vg_on_unmount(mp)',
+            'native_vg_on_unmount_begin(mp)',
+            'native_vg_on_unmount_abort(mp)',
+            'vg_role == 1 || vg_role == 2',
+            'native_vg_rewrite_dirent64_buf(vg_kbuf, nread, vg_role);',
             'native_vg_encode_vattr(',
             'native_vg_pack_data_fsid(',
             'mount_t pack_mp = is_realdev ?',
@@ -440,6 +482,56 @@ class OwnerVolumeGroupVfsTest(unittest.TestCase):
         self.assertNotIn('mount_t', ctx_body)
         self.assertNotIn('struct mount', ctx_body)
         self.assertNotIn('panic(', added)
+
+        # Verify every unified diff hunk header matches exact old/new line counts and offsets.
+        diff_lines = diff_body.splitlines()
+        hunk_re = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+        idx = 0
+        cum_delta = 0
+        hunk_count = 0
+        while idx < len(diff_lines):
+            line = diff_lines[idx]
+            if line.startswith('diff --git '):
+                cum_delta = 0
+                idx += 1
+                continue
+            m = hunk_re.match(line)
+            if m:
+                hunk_count += 1
+                old_start = int(m.group(1))
+                old_exp = int(m.group(2)) if m.group(2) is not None else 1
+                new_start = int(m.group(3))
+                new_exp = int(m.group(4)) if m.group(4) is not None else 1
+                self.assertEqual(
+                    new_start, old_start + cum_delta,
+                    f'hunk offset mismatch at {line}',
+                )
+                old_cnt = 0
+                new_cnt = 0
+                j = idx + 1
+                while j < len(diff_lines):
+                    hl = diff_lines[j]
+                    if hl.startswith('diff --git ') or hl.startswith('@@ '):
+                        break
+                    if hl.startswith(' '):
+                        old_cnt += 1
+                        new_cnt += 1
+                    elif hl.startswith('-'):
+                        old_cnt += 1
+                    elif hl.startswith('+'):
+                        new_cnt += 1
+                    elif hl.startswith('\\'):
+                        pass
+                    else:
+                        break
+                    j += 1
+                self.assertEqual(old_cnt, old_exp, f'old line count mismatch at {line}')
+                self.assertEqual(new_cnt, new_exp, f'new line count mismatch at {line}')
+                cum_delta += (new_cnt - old_cnt)
+                idx = j
+                continue
+            idx += 1
+        self.assertGreaterEqual(hunk_count, 10)
 
     def test_arm64e_core_segment_budget(self):
         core_src = extract_core_c()
@@ -611,6 +703,7 @@ struct vnode_attr {
 #define os_atomic_store(p, v, m)    atomic_store_explicit((p), (v), memory_order_release)
 #define os_atomic_inc(p, m)         atomic_fetch_add_explicit((p), 1ULL, memory_order_relaxed)
 #define os_atomic_add(p, v, m)      atomic_fetch_add_explicit((p), (v), memory_order_relaxed)
+#define os_atomic_cmpxchg(p, e, v, m) ({ 	__typeof__(e) __e = (e); 	atomic_compare_exchange_strong_explicit((p), &__e, (v), memory_order_acq_rel, memory_order_acquire); })
 
 #define TUNABLE(t, v, k, d) t v = (d)
 struct sysctl_oid { int dummy; };
@@ -713,6 +806,9 @@ int main(void) {
 	/* 1. Default owner-vg-vfs=0: disabled, zero kalloc, zero interference. */
 	assert(!native_vg_vfs_enabled());
 	assert(!native_vg_vfs_activate(&sys_top, &sys_base, &data_mp));
+	assert(!native_vg_on_unmount_begin(&data_mp));
+	native_vg_on_unmount_abort(&data_mp);
+	native_vg_on_unmount(&data_mp);
 	assert(g_kalloc_cnt == 0);
 	assert(native_vg_mount_role(&sys_top) == 0);
 	assert(native_vg_mount_role(&data_mp) == 0);
@@ -830,6 +926,138 @@ int main(void) {
 	assert(native_vg_mount_role(&sys_base) == 0);
 	assert(call_vg_vget(&data_mp, 0x0FFFFFFF00000019ULL, 0, &vp) == ENOENT);
 	assert(g_max_concurrent_busy == 1);
+
+	/* 9. Failed forced unmount (MNT_FORCE) must suspend during VFS_UNMOUNT and restore active on error. */
+	assert(native_vg_vfs_activate(&sys_top, &sys_base, &data_mp));
+	struct sysctl_req sreq;
+	struct mount *vg_members[3] = { &data_mp, &sys_top, &sys_base };
+	for (size_t i = 0; i < 3; i++) {
+		/* Begin forced unmount: VG temporarily inactive. */
+		assert(native_vg_on_unmount_begin(vg_members[i]));
+		assert(native_vg_mount_role(&data_mp) == 0);
+		assert(native_vg_mount_role(&sys_top) == 0);
+		assert(native_vg_mount_role(&sys_base) == 0);
+		assert(!native_vg_get_data_fsid(&dfsid));
+		assert(call_vg_vget(&data_mp, 0x0FFFFFFE00000010ULL, 0, &vp) == ENOENT);
+		memset(&sreq, 0, sizeof(sreq));
+		assert(g_sysctl_handler(NULL, NULL, 0, &sreq) == 0);
+		assert(sreq.out[0] == '0' && sreq.out[1] == ' ');
+
+		/* Simulated VFS_UNMOUNT failure -> abort restores active == 1. */
+		native_vg_on_unmount_abort(vg_members[i]);
+		assert(native_vg_mount_role(&data_mp) == NATIVE_VG_ROLE_DATA);
+		assert(native_vg_mount_role(&sys_top) == NATIVE_VG_ROLE_SYS_TOP);
+		assert(native_vg_mount_role(&sys_base) == NATIVE_VG_ROLE_SYS_BASE);
+		assert(native_vg_get_data_fsid(&dfsid) && dfsid.val[0] == 0x01000012);
+		assert(call_vg_vget(&data_mp, 0x0FFFFFFE00000010ULL, 0, &vp) == 0 && vp->mp == &sys_top && vp->ino == 0x10ULL);
+		memset(&sreq, 0, sizeof(sreq));
+		assert(g_sysctl_handler(NULL, NULL, 0, &sreq) == 0);
+		assert(sreq.out[0] == '1' && sreq.out[1] == ' ');
+	}
+
+	/* Non-VG mount forced unmount does not touch VG active state. */
+	assert(!native_vg_on_unmount_begin(&other_mp));
+	assert(native_vg_mount_role(&data_mp) == NATIVE_VG_ROLE_DATA);
+	native_vg_on_unmount_abort(&other_mp);
+	assert(native_vg_mount_role(&data_mp) == NATIVE_VG_ROLE_DATA);
+
+	/* Concurrent forced unmounts: both fail -> active restored only after both abort. */
+	assert(native_vg_on_unmount_begin(&data_mp));
+	assert(native_vg_on_unmount_begin(&sys_base));
+	assert(native_vg_mount_role(&data_mp) == 0);
+	native_vg_on_unmount_abort(&data_mp);
+	assert(native_vg_mount_role(&data_mp) == 0); /* sys_base still in-flight */
+	native_vg_on_unmount_abort(&sys_base);
+	assert(native_vg_mount_role(&data_mp) == NATIVE_VG_ROLE_DATA);
+
+	/* Concurrent forced unmounts: one succeeds, one fails -> stays permanently inactive. */
+	assert(native_vg_on_unmount_begin(&data_mp));
+	assert(native_vg_on_unmount_begin(&sys_base));
+	native_vg_on_unmount(&sys_base); /* succeeded */
+	native_vg_on_unmount_abort(&data_mp); /* failed, must NOT resurrect */
+	assert(native_vg_mount_role(&data_mp) == 0);
+	assert(!native_vg_on_unmount_begin(&data_mp)); /* dead VG cannot be suspended */
+
+	/* Successful forced unmount permanently deactivates. */
+	assert(native_vg_vfs_activate(&sys_top, &sys_base, &data_mp));
+	assert(native_vg_on_unmount_begin(&data_mp));
+	native_vg_on_unmount(&data_mp);
+	assert(native_vg_mount_role(&data_mp) == 0);
+	native_vg_on_unmount_abort(&data_mp); /* stray abort is a no-op */
+	assert(native_vg_mount_role(&data_mp) == 0);
+
+	/* 10. sys_base low-bit inode consistency: getdirentries64 (role 2) == stat/getattrlist (vnode_getattr) == vget. */
+	assert(native_vg_vfs_activate(&sys_top, &sys_base, &data_mp));
+	int sb_role = native_vg_mount_role(&sys_base);
+	assert(sb_role == NATIVE_VG_ROLE_SYS_BASE);
+	const uint64_t sb_inos[] = {
+		1ULL,
+		2ULL,
+		3ULL,
+		0x10ULL,
+		0x7FFFFFFFULL,
+		0xFFFFFFFFULL,
+		0x0FFFFFFF00000019ULL,
+		0x0FFFFFFFFFFFFFFFULL,
+	};
+	uint8_t sb_dbuf[1024];
+	size_t doff = 0;
+	size_t dpos[sizeof(sb_inos) / sizeof(sb_inos[0])];
+	for (size_t i = 0; i < sizeof(sb_inos) / sizeof(sb_inos[0]); i++) {
+		dpos[i] = doff;
+		struct direntry d;
+		memset(&d, 0, sizeof(d));
+		d.d_ino = sb_inos[i];
+		d.d_seekoff = 0x100ULL + i;
+		d.d_namlen = 1;
+		d.d_type = 8;
+		d.d_name[0] = (char)('a' + i);
+		d.d_reclen = (uint16_t)((offsetof(struct direntry, d_name) + 2 + 7) & ~7ULL);
+		memcpy(sb_dbuf + doff, &d, d.d_reclen);
+		doff += d.d_reclen;
+	}
+	struct native_vg_ctx *vg_cur = atomic_load_explicit(&native_vg_ctx_ptr, memory_order_acquire);
+	uint64_t dirent_before = atomic_load_explicit(&vg_cur->dirent_cnt, memory_order_relaxed);
+	native_vg_rewrite_dirent64_buf(sb_dbuf, doff, sb_role);
+	uint64_t dirent_after = atomic_load_explicit(&vg_cur->dirent_cnt, memory_order_relaxed);
+	assert(dirent_after - dirent_before == 5ULL); /* 1, 3, 0x10, 0x7FFFFFFF, 0xFFFFFFFF */
+
+	for (size_t i = 0; i < sizeof(sb_inos) / sizeof(sb_inos[0]); i++) {
+		uint64_t dir_ino = 0;
+		memcpy(&dir_ino, sb_dbuf + dpos[i] + offsetof(struct direntry, d_ino), sizeof(dir_ino));
+
+		/* Attribute lookup (stat / getattrlist / getattrlistbulk) both unified and realfsid. */
+		struct vnode_attr va_u = {
+			.va_active = VNODE_ATTR_va_fileid | VNODE_ATTR_va_linkid | VNODE_ATTR_va_parentid | VNODE_ATTR_va_fsid,
+			.va_supported = VNODE_ATTR_va_fileid | VNODE_ATTR_va_linkid | VNODE_ATTR_va_parentid | VNODE_ATTR_va_fsid,
+			.va_fileid = sb_inos[i],
+			.va_linkid = sb_inos[i],
+			.va_parentid = sb_inos[i],
+			.va_fsid = 0x01000011,
+		};
+		native_vg_encode_vattr(&sys_base, &va_u, false);
+		assert(dir_ino == va_u.va_fileid);
+		assert(dir_ino == va_u.va_linkid);
+		assert(dir_ino == va_u.va_parentid);
+		assert(va_u.va_fsid == 0x01000012);
+
+		struct vnode_attr va_r = {
+			.va_active = VNODE_ATTR_va_fileid | VNODE_ATTR_va_fsid,
+			.va_supported = VNODE_ATTR_va_fileid | VNODE_ATTR_va_fsid,
+			.va_fileid = sb_inos[i],
+			.va_fsid = 0x01000011,
+		};
+		native_vg_encode_vattr(&sys_base, &va_r, true);
+		assert(dir_ino == va_r.va_fileid);
+		assert(va_r.va_fsid == 0x01000011);
+
+		/* Cross-volume vget round-trip from data_mp using the enumerated inode. */
+		if (sb_inos[i] == 2ULL) {
+			assert(call_vg_vget(&data_mp, dir_ino, 0, &vp) == 0 && vp->mp == &sys_top && vp->is_root);
+		} else {
+			assert(call_vg_vget(&data_mp, dir_ino, 0, &vp) == 0 && vp->mp == &sys_base && vp->ino == sb_inos[i]);
+		}
+	}
 
 	free(atomic_load_explicit(&native_vg_ctx_ptr, memory_order_relaxed));
 	puts("PASS: owner-vg-vfs runtime state machine");
