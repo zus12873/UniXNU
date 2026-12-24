@@ -337,26 +337,62 @@ index f9c46f2..213d136 100644
  
  			if (fixhardlink) {
 diff --git a/bsd/vfs/vfs_fsevents.c b/bsd/vfs/vfs_fsevents.c
-index 074d92d..5fbb247 100644
+index 074d92d..dcf11ee 100644
 --- a/bsd/vfs/vfs_fsevents.c
 +++ b/bsd/vfs/vfs_fsevents.c
-@@ -854,11 +854,29 @@ restart:
+@@ -386,6 +386,10 @@ add_fsevent(int type, vfs_context_t ctx, ...)
+ 	dev_t             dev = 0;
+ 	uint64_t          now, elapsed;
+ 	uint64_t          orig_linkid = 0, next_linkid = 0;
++#if XNU_TARGET_OS_OSX
++	uint64_t          vg_raw_linkid = 0;
++	bool              vg_raw_linkid_valid = false;
++#endif
+ 	uint64_t          link_parentid = 0;
+ 	char             *pathbuff = NULL, *path_override = NULL;
+ 	char              *link_name = NULL;
+@@ -830,6 +834,14 @@ restart:
+ 			}
+ 
+ 			VATTR_INIT(&va);
++#if XNU_TARGET_OS_OSX
++			/*
++			 * Fetch the physical file id once; the user-visible VG encoding is
++			 * re-applied below so sibling hardlink iteration can hand APFS the raw id
++			 * without a second vnode_getattr().
++			 */
++			va.va_vaflags |= VA_NATIVE_VG_RAW;
++#endif
+ 			VATTR_WANTED(&va, va_fsid);
+ 			VATTR_WANTED(&va, va_fileid);
+ 			VATTR_WANTED(&va, va_mode);
+@@ -843,6 +855,15 @@ restart:
+ 				goto clean_up;
+ 			}
+ 
++#if XNU_TARGET_OS_OSX
++			vg_raw_linkid = (uint64_t)va.va_fileid;
++			vg_raw_linkid_valid = VATTR_IS_SUPPORTED(&va, va_fileid);
++			if (vp->v_mount != NULL) {
++				extern void native_vg_encode_vattr(mount_t mp, struct vnode_attr *vap, bool realfsid);
++				native_vg_encode_vattr(vp->v_mount, &va, (va.va_vaflags & VA_REALFSID) != 0);
++			}
++#endif
++
+ 			cur->regular_event.dev  = dev = (dev_t)va.va_fsid;
+ 			cur->regular_event.ino  = (ino64_t)va.va_fileid;
+ 			cur->regular_event.mode = (int32_t)vnode_vttoif(vnode_vtype(vp)) | va.va_mode;
+@@ -854,11 +875,23 @@ restart:
  					cur->regular_event.mode |= FSE_MODE_LAST_HLINK;
  				}
  				if (orig_linkid == 0) {
 +#if XNU_TARGET_OS_OSX
-+					{
-+						struct vnode_attr raw_va;
-+						VATTR_INIT(&raw_va);
-+						raw_va.va_vaflags |= VA_NATIVE_VG_RAW;
-+						VATTR_WANTED(&raw_va, va_fileid);
-+						if (vnode_getattr(vp, &raw_va, vfs_context_kernel()) == 0 &&
-+						    VATTR_IS_SUPPORTED(&raw_va, va_fileid)) {
-+							orig_linkid = raw_va.va_fileid;
-+						} else {
-+							orig_linkid = cur->regular_event.ino;
-+						}
-+					}
++					/*
++					 * APFSIOC_NEXT_LINK takes physical ids. If the raw id is unavailable,
++					 * leave orig_linkid 0 so sibling iteration is skipped instead of
++					 * passing a possibly VG-prefixed cur->regular_event.ino to APFS.
++					 */
++					orig_linkid = vg_raw_linkid_valid ? vg_raw_linkid : 0;
 +#else
  					orig_linkid = cur->regular_event.ino;
 +#endif
@@ -370,23 +406,27 @@ index 074d92d..5fbb247 100644
  						VATTR_WANTED(&va, va_parentid);
  						VATTR_WANTED(&va, va_name);
  						link_name = zalloc(ZV_NAMEI);
-@@ -1086,7 +1104,18 @@ clean_up:
+@@ -1086,7 +1119,22 @@ clean_up:
  					if (!do_cache_reset) {
  						do_cache_reset = true;
  					}
 -					if ((iret = fsgetpath_internal(ctx, fsid0, next_linkid, MAXPATHLEN, path_override, FSOPT_NOFIRMLINKPATH, &path_override_len)) == 0) {
-+					uint64_t fsg_linkid = next_linkid;
 +#if XNU_TARGET_OS_OSX
++					/*
++					 * next_linkid is a physical id on link_vp->v_mount. Resolve it on that
++					 * mount directly so the lookup never re-reads live VG state (which could
++					 * change across a forced-unmount abort) and misroute the id.
++					 */
 +					{
-+						extern int native_vg_mount_role(mount_t mp);
-+						extern uint64_t native_vg_encode_ino(int role, uint64_t raw_ino);
-+						int vg_role = native_vg_mount_role(link_vp->v_mount);
-+						if (vg_role != 0) {
-+							fsg_linkid = native_vg_encode_ino(vg_role, next_linkid);
-+						}
++						extern int native_vg_fsgetpath_raw(vfs_context_t ctx, mount_t mp, uint64_t raw_objid,
++						    vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen);
++						iret = native_vg_fsgetpath_raw(ctx, link_vp->v_mount, next_linkid, MAXPATHLEN,
++						    path_override, FSOPT_NOFIRMLINKPATH, &path_override_len);
 +					}
++#else
++					iret = fsgetpath_internal(ctx, fsid0, next_linkid, MAXPATHLEN, path_override, FSOPT_NOFIRMLINKPATH, &path_override_len);
 +#endif
-+					if ((iret = fsgetpath_internal(ctx, fsid0, fsg_linkid, MAXPATHLEN, path_override, FSOPT_NOFIRMLINKPATH, &path_override_len)) == 0) {
++					if (iret == 0) {
  						orig_linkcount--;
  						ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
  
@@ -1084,7 +1124,7 @@ index c54b8ea..9612cab 100644
 +    NULL, 0, sysctl_vfs_owner_vg_vfs, "A", "");
  #endif /* XNU_TARGET_OS_OSX */
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 27bf633..9020fd2 100644
+index 27bf633..2871bb0 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -3123,6 +3123,14 @@ dounmount(struct mount *mp, int flags, int withref, vfs_context_t ctx)
@@ -1212,6 +1252,147 @@ index 27bf633..9020fd2 100644
  	if (error) {
  		(void)vnode_put(vp);
  		goto out;
+@@ -14668,6 +14751,140 @@ out:
+ 	return error;
+ }
+ 
++#if XNU_TARGET_OS_OSX
++/*
++ * Physical-id variant of fsgetpath_internal() for kernel-internal callers that
++ * already hold a raw inode on a known mount (FSEvents sibling hardlink paths).
++ * Looks the inode up on mp itself and never enters native_vg_vget(), so the
++ * result does not depend on the live VG active state. Authorization (MACF),
++ * build_path flags, retries and vnode references match fsgetpath_internal().
++ */
++static int
++native_vg_vnode_from_raw_id(mount_t mp, uint64_t raw_objid, vfs_context_t ctx, vnode_t *vpp)
++{
++	int error;
++	vnode_t vp = NULLVP;
++
++	if (vfs_busy(mp, LK_NOWAIT) != 0) {
++		return ENOENT;
++	}
++
++#if CONFIG_UNION_MOUNTS
++native_vg_raw_unionget:
++#endif /* CONFIG_UNION_MOUNTS */
++	if (raw_objid == 2) {
++		struct vfs_attr vfsattr;
++		int use_vfs_root = TRUE;
++
++		VFSATTR_INIT(&vfsattr);
++		VFSATTR_WANTED(&vfsattr, f_capabilities);
++		if (vfs_getattr(mp, &vfsattr, vfs_context_kernel()) == 0 &&
++		    VFSATTR_IS_SUPPORTED(&vfsattr, f_capabilities)) {
++			if ((vfsattr.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_VOL_GROUPS) &&
++			    (vfsattr.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_VOL_GROUPS)) {
++				use_vfs_root = FALSE;
++			}
++		}
++
++		if (use_vfs_root) {
++			error = VFS_ROOT(mp, &vp, ctx);
++		} else {
++			error = VFS_VGET(mp, (ino64_t)raw_objid, &vp, ctx);
++		}
++	} else {
++		error = VFS_VGET(mp, (ino64_t)raw_objid, &vp, ctx);
++	}
++
++#if CONFIG_UNION_MOUNTS
++	if (error == ENOENT && (mp->mnt_flag & MNT_UNION)) {
++		struct mount *tmp = mp;
++		mp = vnode_mount(tmp->mnt_vnodecovered);
++		vfs_unbusy(tmp);
++		if (mp != NULL && vfs_busy(mp, LK_NOWAIT) == 0) {
++			goto native_vg_raw_unionget;
++		}
++	} else {
++		vfs_unbusy(mp);
++	}
++#else
++	vfs_unbusy(mp);
++#endif /* CONFIG_UNION_MOUNTS */
++
++	if (!error) {
++		*vpp = vp;
++	}
++	return error;
++}
++
++int
++native_vg_fsgetpath_raw(vfs_context_t ctx, mount_t mp, uint64_t raw_objid,
++    vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen)
++{
++	int error;
++	vnode_t vp;
++	int length;
++	int bpflags;
++	unsigned int retries = 0x10;
++
++	if (bufsize > MAXLONGPATHLEN) {
++		return EINVAL;
++	}
++
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++
++	if (mp == NULL) {
++		return ENOENT;
++	}
++
++retry:
++	error = native_vg_vnode_from_raw_id(mp, raw_objid, ctx, &vp);
++	if (error) {
++		return error;
++	}
++
++#if CONFIG_MACF
++	error = mac_vnode_check_fsgetpath(ctx, vp);
++	if (error) {
++		vnode_put(vp);
++		return error;
++	}
++#endif
++
++	bpflags = vfs_context_suser(ctx) ? BUILDPATH_CHECKACCESS : 0;
++	if (options & FSOPT_NOFIRMLINKPATH) {
++		bpflags |= BUILDPATH_NO_FIRMLINK;
++	}
++	bpflags |= BUILDPATH_CHECK_MOVED;
++	error = build_path(vp, buf, (int)bufsize, &length, bpflags, ctx);
++	vnode_put(vp);
++
++	if (error) {
++		if (error == EAGAIN) {
++			--retries;
++			if (retries > 0) {
++				goto retry;
++			}
++
++			error = ENOENT;
++		}
++		goto out;
++	}
++
++	AUDIT_ARG(text, buf);
++
++	if (kdebug_debugid_enabled(VFS_LOOKUP) && length > 0) {
++		kdebug_vfs_lookup(buf, length, vp, KDBG_VFSLKUP_LOOKUP);
++	}
++
++	*pathlen = length;
++
++out:
++	return error;
++}
++#endif /* XNU_TARGET_OS_OSX */
++
+ /*
+  * Obtain the full pathname of a file system object by id.
+  */
 diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
 index bc1bb88..a80ce2a 100644
 --- a/bsd/vfs/vfs_vnops.c
