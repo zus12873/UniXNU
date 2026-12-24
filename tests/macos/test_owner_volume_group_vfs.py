@@ -443,6 +443,21 @@ def extract_file_hunk(file_rel: str, marker: str, patch_override: str | None = N
     raise AssertionError(f'missing hunk for {file_rel}: {marker}')
 
 
+def extract_vnode_h_vg_flags() -> tuple[str, dict[str, int]]:
+    hunk = extract_file_hunk('bsd/sys/vnode.h', 'VA_NATIVE_VG_RAW')
+    lines = []
+    vals: dict[str, int] = {}
+    for ln in hunk.splitlines():
+        m = re.match(r'^#define\s+(VA_NATIVE_VG_\w+)\s+(0x[0-9a-fA-F]+)', ln.strip())
+        if m:
+            lines.append(ln.strip())
+            vals[m.group(1)] = int(m.group(2), 16)
+    expected = {'VA_NATIVE_VG_RAW', 'VA_NATIVE_VG_DATA_FSID', 'VA_NATIVE_VG_ENCODED'}
+    if set(vals.keys()) != expected:
+        raise AssertionError(f'expected {expected} in bsd/sys/vnode.h hunk, got {vals}')
+    return '\n'.join(lines), vals
+
+
 class OwnerVolumeGroupVfsTest(unittest.TestCase):
     def test_patch_series_ordering_and_static_invariants(self):
         self.assertTrue(PATCH.is_file(), f'missing patch: {PATCH}')
@@ -510,6 +525,12 @@ class OwnerVolumeGroupVfsTest(unittest.TestCase):
             'VA_NATIVE_VG_ENCODED',
             'native_vg_encode_ino_for_mount_uncond(',
             'VATTR_IS_SUPPORTED(vap, va_devid)',
+            'const bool vg_raw = (vap->va_vaflags & VA_NATIVE_VG_RAW) != 0;',
+            'vap->va_vaflags &= ~(VA_NATIVE_VG_RAW | VA_NATIVE_VG_DATA_FSID | VA_NATIVE_VG_ENCODED);',
+            'vap->va_vaflags &= ~(VA_NATIVE_VG_ENCODED | VA_NATIVE_VG_DATA_FSID);',
+            'native_vg_mounts_same_group(',
+            'VATTR_IS_SUPPORTED(&lva, va_fileid)',
+            'uint64_t fsg_linkid = next_linkid;',
             'native_vg_vget(',
             'native_vg_rewrite_dirent64_buf(',
             'mount_list_lock();',
@@ -585,8 +606,20 @@ class OwnerVolumeGroupVfsTest(unittest.TestCase):
                 continue
             idx += 1
         self.assertGreaterEqual(hunk_count, 10)
+        self.assertIn('diff --git a/bsd/miscfs/nullfs/null_vnops.c b/bsd/miscfs/nullfs/null_vnops.c', diff_body)
+        # Verify VA_NATIVE_VG_* flags extracted from bsd/sys/vnode.h are non-zero, pairwise disjoint, and disjoint from XNU VA_*.
+        _, vg_flag_vals = extract_vnode_h_vg_flags()
+        xnu_va_mask = 0x01FF0000
+        seen_bits = 0
+        for name, val in vg_flag_vals.items():
+            self.assertNotEqual(val, 0, f'{name} must be non-zero')
+            self.assertEqual(val & (val - 1), 0, f'{name} must be a single bit: {hex(val)}')
+            self.assertEqual(val & xnu_va_mask, 0, f'{name} overlaps XNU VA_* bits: {hex(val)}')
+            self.assertEqual(val & seen_bits, 0, f'{name} overlaps another VA_NATIVE_VG_* bit: {hex(val)}')
+            seen_bits |= val
 
     def test_arm64e_core_segment_budget(self):
+        vg_flags_c, _ = extract_vnode_h_vg_flags()
         full_vg = extract_full_vfs_subr_vg()
         hunk_dirent_pre = extract_syscalls_hunk('vg_role == 1 || vg_role == 2')
         hunk_dirent_post = extract_syscalls_hunk('native_vg_rewrite_dirent64_buf(vg_kbuf, nread, vg_role)')
@@ -671,9 +704,7 @@ struct mount {
 	uint32_t mnt_lflag;
 };
 #define VA_REALFSID             0x00200000
-#define VA_NATIVE_VG_RAW        0x02000000
-#define VA_NATIVE_VG_DATA_FSID  0x04000000
-#define VA_NATIVE_VG_ENCODED    0x08000000
+__VG_VNODE_H_FLAGS__
 struct vnode_attr {
 	uint64_t va_active;
 	uint64_t va_supported;
@@ -799,6 +830,7 @@ int budget_getdirentries_common(vnode_t vp, struct fileproc *fp, user_addr_t buf
 
         with tempfile.TemporaryDirectory(prefix='vg-vfs-size-') as td:
             # 1. Positive control: vfs_subr.c VG implementation
+            vg_prefix = vg_prefix.replace('__VG_VNODE_H_FLAGS__', vg_flags_c)
             sections, size_out, _, nm_all = compile_arm64e_and_measure(vg_prefix + '\n' + full_vg, td, 'vg_full')
             self.assertIn('_native_vg_ctx_ptr', nm_all, f'_native_vg_ctx_ptr was optimized away!\n{nm_all}')
             data_data = sections.get(('__DATA', '__data'), 0)
@@ -857,6 +889,7 @@ int budget_getdirentries_common(vnode_t vp, struct fileproc *fp, user_addr_t buf
             self.assertIn('PASS: owner-vg-vfs core C tests', run.stdout)
 
     def test_host_runtime_state_machine_asan_ubsan(self):
+        vg_flags_c, _ = extract_vnode_h_vg_flags()
         full_vg = extract_full_vfs_subr_vg()
         harness = r'''
 #include <assert.h>
@@ -921,9 +954,7 @@ struct vnode {
 	bool is_root;
 };
 #define VA_REALFSID             0x00200000
-#define VA_NATIVE_VG_RAW        0x02000000
-#define VA_NATIVE_VG_DATA_FSID  0x04000000
-#define VA_NATIVE_VG_ENCODED    0x08000000
+__VG_VNODE_H_FLAGS__
 struct vnode_attr {
 	uint64_t va_active;
 	uint64_t va_supported;
@@ -1313,6 +1344,7 @@ int main(void) {
 	return 0;
 }
 '''
+        harness = harness.replace('__VG_VNODE_H_FLAGS__', vg_flags_c)
         with tempfile.TemporaryDirectory(prefix='vg-vfs-rt-') as td:
             c_path = Path(td) / 'vg_vfs_rt.c'
             exe_path = Path(td) / 'vg_vfs_rt'
@@ -1370,10 +1402,16 @@ int main(void) {
         hunk_ext_realdev = extract_file_hunk('bsd/vfs/vfs_attrlist.c', 'VATTR_IS_SUPPORTED(vap, va_devid)')
         hunk_ext_realfsid = extract_file_hunk('bsd/vfs/vfs_attrlist.c', 'ATTR_CMNEXT_REALFSID;')
         hunk_alt_parent = extract_file_hunk('bsd/vfs/vfs_attrlist.c', 'lva.va_fileid')
-        hunk_kpi_raw = extract_file_hunk('bsd/vfs/kpi_vfs.c', 'VA_NATIVE_VG_RAW')
+        hunk_kpi_raw = extract_file_hunk('bsd/vfs/kpi_vfs.c', '!vg_raw')
         hunk_cache_raw = extract_file_hunk('bsd/vfs/vfs_cache.c', 'VA_NATIVE_VG_RAW')
         hunk_subr_raw = extract_file_hunk('bsd/vfs/vfs_subr.c', 'VA_NATIVE_VG_RAW')
-        hunk_fsevents_raw = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'VA_NATIVE_VG_RAW')
+        vg_flags_c, _ = extract_vnode_h_vg_flags()
+        hunk_kpi_entry = extract_file_hunk('bsd/vfs/kpi_vfs.c', 'const bool vg_raw =')
+        hunk_pack_clean = extract_file_hunk('bsd/vfs/vfs_attrlist.c', 'VATTR_CLEAR_SUPPORTED_ALL(vap);')
+        hunk_alt_firmlink = extract_file_hunk('bsd/vfs/vfs_attrlist.c', 'native_vg_mounts_same_group')
+        hunk_null_raw = extract_file_hunk('bsd/miscfs/nullfs/null_vnops.c', 'VA_NATIVE_VG_RAW')
+        hunk_fsevents_orig = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'struct vnode_attr raw_va;')
+        hunk_fsevents_fsg = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'uint64_t fsg_linkid = next_linkid;')
 
         harness = r"""
 #include <assert.h>
@@ -1414,7 +1452,7 @@ int main(void) {
 #define UIO_SYSSPACE 2
 #define UIO_USERSPACE64 8
 #define UIO_READ 0
-#define kIOMountChangeUnmount 1
+#define kIOMountChangeUnmount 0x102
 
 typedef int64_t ino64_t;
 typedef struct { int32_t val[2]; } fsid_t;
@@ -1452,9 +1490,7 @@ struct vnode {
 	bool dirent_eof_returned;
 };
 #define VA_REALFSID             0x00200000
-#define VA_NATIVE_VG_RAW        0x02000000
-#define VA_NATIVE_VG_DATA_FSID  0x04000000
-#define VA_NATIVE_VG_ENCODED    0x08000000
+__VG_VNODE_H_FLAGS__
 struct vnode_attr {
 	uint64_t va_active;
 	uint64_t va_supported;
@@ -1573,7 +1609,8 @@ static int sim_dounmount(struct mount *mp, int flags, int withref, vfs_context_t
 	{
 		{
 """ + hunk_dounmount_begin + r"""
-	error = vflush(mp, NULL, forcedunmount ? 1 : 0);
+	int lflags = forcedunmount ? 0x0002 /* FORCECLOSE */ : 0;
+	error = vflush(mp, NULL, 0x0008 /* SKIPSWAP */ | 0x0001 /* SKIPSYSTEM */ | 0x0004 /* SKIPROOT */ | lflags);
 	if ((forcedunmount == 0) && error) {
 		mount_iterreset(mp);
 		mount_lock(mp);
@@ -1848,15 +1885,28 @@ static int sim_vfs_attr_pack_ext_call(mount_t mp, vnode_t vp, struct attrlist *a
 	return error;
 }
 
-/* Verbatim bsd/vfs/kpi_vfs.c vnode_getattr() VA_NATIVE_VG_RAW guard */
+/* Verbatim bsd/vfs/kpi_vfs.c vnode_getattr() entry (flag clear + strip RAW) & exit (!vg_raw) */
 #define VATTR_INIT(v) do { memset((v), 0, sizeof(*(v))); } while (0)
 #define VATTR_WANTED(v, a) do { (v)->va_active |= VNODE_ATTR_ ## a; } while (0)
 #define VATTR_SET_SUPPORTED(v, a) do { (v)->va_supported |= VNODE_ATTR_ ## a; } while (0)
+#define VATTR_CLEAR_SUPPORTED_ALL(v) do { (v)->va_supported = 0ULL; } while (0)
+#define VNODE_ATTR_ALL (~0ULL)
+#define VFMLINKTARGET 0x00000001U
 static uint64_t g_sim_fs_fileid = 0;
 static uint64_t g_sim_fs_parentid = 0;
+static bool g_sim_fs_support_fileid = true;
+static int g_vnop_saw_custom_vg_flags = 0;
 static int sim_vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx) {
 	(void)ctx;
-	if (VATTR_IS_ACTIVE(vap, va_fileid)) {
+	_Static_assert((VA_NATIVE_VG_RAW & VA_NATIVE_VG_DATA_FSID) == 0 &&
+	    (VA_NATIVE_VG_RAW & VA_NATIVE_VG_ENCODED) == 0 &&
+	    (VA_NATIVE_VG_DATA_FSID & VA_NATIVE_VG_ENCODED) == 0, "VG flags must be disjoint");
+""" + hunk_kpi_entry[hunk_kpi_entry.index('#if XNU_TARGET_OS_OSX'):hunk_kpi_entry.index('#endif') + 6] + r"""
+	/* Closed-source VNOP_GETATTR must NEVER observe any custom VA_NATIVE_VG_* flag! */
+	if ((vap->va_vaflags & (VA_NATIVE_VG_RAW | VA_NATIVE_VG_DATA_FSID | VA_NATIVE_VG_ENCODED)) != 0) {
+		g_vnop_saw_custom_vg_flags++;
+	}
+	if (VATTR_IS_ACTIVE(vap, va_fileid) && g_sim_fs_support_fileid) {
 		vap->va_fileid = vp->ino ? vp->ino : g_sim_fs_fileid;
 		VATTR_SET_SUPPORTED(vap, va_fileid);
 	}
@@ -1865,7 +1915,9 @@ static int sim_vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t c
 		VATTR_SET_SUPPORTED(vap, va_parentid);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_fsid) && vp->v_mount != NULL) {
-		vap->va_fsid = (uint32_t)vp->v_mount->mnt_vfsstat.f_fsid.val[0];
+		/* Real XNU (macos-droidvm-k27-parity) rewrites va_fsid via native_union_identity before VG! */
+		mount_t id_mp = (vap->va_vaflags & VA_REALFSID) ? vp->v_mount : native_union_identity(vp->v_mount);
+		vap->va_fsid = (uint32_t)id_mp->mnt_vfsstat.f_fsid.val[0];
 		VATTR_SET_SUPPORTED(vap, va_fsid);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_fsid64) && vp->v_mount != NULL) {
@@ -1879,30 +1931,86 @@ static int sim_vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t c
 	return 0;
 }
 
-/* Verbatim bsd/vfs/vfs_attrlist.c vattr_get_alt_data() parentid fetch */
+/* Verbatim bsd/vfs/vfs_attrlist.c vfs_attr_pack_ext() cleanup */
+static void sim_vfs_attr_pack_ext_cleanup(struct vnode_attr *vap, struct attrlist *alp,
+    uint64_t orig_active, struct attrlist orig_al)
+{
+	mount_t mp = NULL;
+	uint32_t ouid = 0, ogid = 0; (void)mp; (void)ouid; (void)ogid;
+	{
+""" + hunk_pack_clean.split('out:')[0].replace('vap->va_uid = ouid;', '').replace('vap->va_gid = ogid;', '') + r"""
+}
+
+/* Verbatim bsd/vfs/vfs_attrlist.c vattr_get_alt_data() ordinary parentid fetch (Finding 2 & Finding 5) */
 static void sim_vattr_get_alt_data_parent(vnode_t dvp, struct vnode_attr *vap, vfs_context_t ctx) {
 	#define vnode_getattr sim_vnode_getattr
 """ + hunk_alt_parent + r"""
 	#undef vnode_getattr
 }
 
-/* Verify verbatim VA_NATIVE_VG_RAW in vfs_cache.c, vfs_subr.c, vfs_fsevents.c */
+/* Verbatim bsd/vfs/vfs_attrlist.c vattr_get_alt_data() cross-volume firmlink parentid fetch (Finding 2) */
+static void sim_vattr_get_alt_data_firmlink(vnode_t vp, vnode_t dvp, struct vnode_attr *vap, vfs_context_t ctx) {
+	#define vnode_getattr sim_vnode_getattr
+""" + hunk_alt_firmlink.split('vnode_put(dvp)')[0] + r"""
+	#undef vnode_getattr
+}
+
+/* Verbatim VA_NATIVE_VG_RAW in vfs_cache.c, vfs_subr.c, null_vnops.c, vfs_fsevents.c */
 static uint64_t sim_raw_parent_lookup(vnode_t vp, int which_site) {
 	struct vnode_attr va;
 	if (which_site == 0) {
-		/* bsd/vfs/vfs_cache.c build_path_with_parent() */
 		int fixhardlink = 0; (void)fixhardlink;
 """ + hunk_cache_raw.split('if (fixhardlink)')[0].replace('vnode_drop(vp);', '') + r"""
 	} else if (which_site == 1) {
-		/* bsd/vfs/vfs_subr.c vnode_getparent_byid() */
 """ + hunk_subr_raw.split('/* Get the vnode')[0].replace('}', '') + r"""
+	} else if (which_site == 2) {
+		/* bsd/miscfs/nullfs/null_vnops.c null_get_lowerparent() */
+""" + hunk_null_raw[hunk_null_raw.index('VATTR_INIT(&va);'):].split('error = vnode_getattr')[0] + r"""
 	} else {
 		/* bsd/vfs/vfs_fsevents.c hardlink cache reset */
-""" + hunk_fsevents_raw.split('VATTR_WANTED(&va, va_name)')[0].split('if (vp->v_mount->mnt_kern_flag')[1].split('{', 1)[1] + r"""
+		void *link_name = NULL; (void)link_name;
+""" + hunk_fsevents_orig.split('VATTR_WANTED(&va, va_name)')[0].split('if (vp->v_mount->mnt_kern_flag')[1].split('{', 1)[1] + r"""
 	}
 	assert(sim_vnode_getattr(vp, &va, NULL) == 0);
 	assert(VATTR_IS_SUPPORTED(&va, va_parentid));
 	return va.va_parentid;
+}
+
+/* Verbatim bsd/vfs/vfs_fsevents.c add_fsevent() sibling hardlink orig_linkid + fsg_linkid (Finding 4) */
+static uint64_t g_fse_fsg_linkid_seen = 0;
+static int sim_fsgetpath_internal(vfs_context_t ctx, int32_t fsid0, uint64_t linkid, int buflen, char *buf, int opts, int *outlen) {
+	(void)ctx; (void)fsid0; (void)buflen; (void)buf; (void)opts; (void)outlen;
+	g_fse_fsg_linkid_seen = linkid;
+	return 0;
+}
+static uint64_t sim_fsevents_orig_linkid(vnode_t vp, uint64_t event_ino) {
+	struct { struct { uint64_t ino; } regular_event; } cur_s = { .regular_event = { .ino = event_ino } };
+	__typeof__(&cur_s) cur = &cur_s;
+	uint64_t orig_linkid = 0;
+	#define vnode_getattr sim_vnode_getattr
+	#define vfs_context_kernel() NULL
+""" + hunk_fsevents_orig[hunk_fsevents_orig.index('if (orig_linkid == 0)'):].split('orig_linkcount =')[0] + r"""
+	}
+	#undef vnode_getattr
+	#undef vfs_context_kernel
+	return orig_linkid;
+}
+static uint64_t sim_fsevents_fsg_step(vnode_t link_vp, uint64_t next_linkid) {
+	vfs_context_t ctx = NULL;
+	int32_t fsid0 = link_vp->v_mount->mnt_vfsstat.f_fsid.val[0];
+	char path_override[16];
+	int path_override_len = 16;
+	int iret = 0;
+	int orig_linkcount = 1; (void)orig_linkcount;
+	#define FSOPT_NOFIRMLINKPATH 0
+	#define fsgetpath_internal sim_fsgetpath_internal
+	g_fse_fsg_linkid_seen = 0;
+""" + hunk_fsevents_fsg[hunk_fsevents_fsg.index('uint64_t fsg_linkid'):].split('orig_linkcount--')[0] + r"""
+	}
+	#undef fsgetpath_internal
+	#undef FSOPT_NOFIRMLINKPATH
+	(void)iret;
+	return g_fse_fsg_linkid_seen;
 }
 
 int main(void) {
@@ -2047,7 +2155,7 @@ int main(void) {
 		VATTR_WANTED(&va_s2, va_fileid);
 		VATTR_WANTED(&va_s2, va_fsid);
 		assert(sim_vnode_getattr(&sb_vp, &va_s2, NULL) == 0);
-		assert(va_s2.va_fileid == 0x77ULL && va_s2.va_fsid == 0x01000011U);
+		assert(va_s2.va_fileid == 0x77ULL && va_s2.va_fsid == 0x01000010U);
 		assert(sim_vn_stat_noauth_guard(&sb_vp, va_s2, 0) == 0x01000010);
 		native_vg_on_unmount_abort(&data_mp);
 
@@ -2068,13 +2176,13 @@ int main(void) {
 		struct vnode dt_vp = { .v_mount = &data_mp,  .ino = 0x77ULL };
 		/* sys_base low parent inode (0x10) must NOT be encoded to 0x0FFFFFFD00000010 for VFS_VGET */
 		g_sim_fs_parentid = 0x10ULL;
-		for (int site = 0; site < 3; site++) {
+		for (int site = 0; site < 4; site++) {
 			assert(sim_raw_parent_lookup(&sb_vp, site) == 0x10ULL);
 			assert(sim_raw_parent_lookup(&st_vp, site) == 0x10ULL);
 		}
 		/* Data root directory (ino 2) */
 		g_sim_fs_parentid = 2ULL;
-		for (int site = 0; site < 3; site++) {
+		for (int site = 0; site < 4; site++) {
 			assert(sim_raw_parent_lookup(&dt_vp, site) == 2ULL);
 		}
 		/* Contrast: normal user vnode_getattr WITHOUT VA_NATIVE_VG_RAW STILL encodes va_parentid */
@@ -2218,6 +2326,156 @@ int main(void) {
 		assert(ab_dev.actual.forkattr == (ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID)); /* 0xC0, not 0x80! */
 	}
 
+	/* Round-4 Finding 1 (REAL HUNKS). Reused vnode_attr across bulk entries and consecutive vnode_getattr calls */
+	{
+		/* 1a. Two consecutive bulk entries reusing the SAME struct vnode_attr (active=1) */
+		struct attrlist bulk_al = { .commonattr = ATTR_CMN_DEVID | ATTR_CMN_FSID, .forkattr = 0 };
+		struct attrlist orig_al = bulk_al;
+		uint64_t orig_active = VNODE_ATTR_va_fileid | VNODE_ATTR_va_fsid | VNODE_ATTR_va_fsid64;
+		struct vnode_attr reuse_va;
+		VATTR_INIT(&reuse_va);
+		reuse_va.va_active = orig_active;
+		reuse_va.va_supported = orig_active;
+		reuse_va.va_fileid = 0x11ULL;
+		reuse_va.va_fsid = 0x01000011U;
+		reuse_va.va_fsid64 = sys_base.mnt_vfsstat.f_fsid;
+		fsid_t df1 = {{0}};
+		assert(native_vg_encode_vattr_snapshot(&sys_base, &reuse_va, false, &df1));
+		assert(reuse_va.va_fileid == 0x0FFFFFFD00000011ULL && df1.val[0] == 0x01000012);
+		assert((reuse_va.va_vaflags & VA_NATIVE_VG_ENCODED) != 0);
+		/* Run verbatim vfs_attr_pack_ext() cleanup! */
+		sim_vfs_attr_pack_ext_cleanup(&reuse_va, &bulk_al, orig_active, orig_al);
+		assert((reuse_va.va_vaflags & (VA_NATIVE_VG_ENCODED | VA_NATIVE_VG_DATA_FSID)) == 0);
+		/* Entry #2 reuses reuse_va WITHOUT VATTR_INIT */
+		reuse_va.va_supported = orig_active;
+		reuse_va.va_fileid = 0x22ULL;
+		reuse_va.va_fsid = 0x01000011U;
+		reuse_va.va_fsid64 = sys_base.mnt_vfsstat.f_fsid;
+		fsid_t df2 = {{0}};
+		assert(native_vg_encode_vattr_snapshot(&sys_base, &reuse_va, false, &df2));
+		assert(reuse_va.va_fileid == 0x0FFFFFFD00000022ULL && df2.val[0] == 0x01000012);
+		sim_vfs_attr_pack_ext_cleanup(&reuse_va, &bulk_al, orig_active, orig_al);
+
+		/* Entry #3 while suspended must NOT inherit entry #2's Data FSID! */
+		assert(native_vg_on_unmount_begin(&data_mp));
+		reuse_va.va_supported = orig_active;
+		reuse_va.va_fileid = 0x23ULL;
+		reuse_va.va_fsid = 0x01000011U;
+		reuse_va.va_fsid64 = sys_base.mnt_vfsstat.f_fsid;
+		fsid_t df3 = {{0}};
+		assert(!native_vg_encode_vattr_snapshot(&sys_base, &reuse_va, false, &df3));
+		assert(reuse_va.va_fileid == 0x23ULL);
+		native_vg_on_unmount_abort(&data_mp);
+
+		/* 1b. Two consecutive vnode_getattr() calls reusing the SAME struct vnode_attr */
+		struct vnode sb_vp1 = { .v_mount = &sys_base, .ino = 0x33ULL };
+		struct vnode sb_vp2 = { .v_mount = &sys_base, .ino = 0x44ULL };
+		struct vnode_attr vg_reuse;
+		VATTR_INIT(&vg_reuse);
+		VATTR_WANTED(&vg_reuse, va_fileid);
+		VATTR_WANTED(&vg_reuse, va_fsid);
+		assert(sim_vnode_getattr(&sb_vp1, &vg_reuse, NULL) == 0);
+		assert(vg_reuse.va_fileid == 0x0FFFFFFD00000033ULL);
+		/* Call #2 without VATTR_INIT: must clear stale VG flags and encode 0x44! */
+		assert(sim_vnode_getattr(&sb_vp2, &vg_reuse, NULL) == 0);
+		assert(vg_reuse.va_fileid == 0x0FFFFFFD00000044ULL);
+		/* Also verify VNOP_GETATTR NEVER saw any custom VA_NATIVE_VG_* flags! */
+		assert(g_vnop_saw_custom_vg_flags == 0);
+	}
+
+	/* Round-4 Finding 2 (REAL HUNK). Cross-volume firmlink parentid override in vattr_get_alt_data() */
+	{
+		struct vnode data_target = { .v_mount = &data_mp, .ino = 0x500ULL };
+		struct vnode top_src     = { .v_mount = &sys_top,  .ino = 0x200ULL };
+		struct vnode base_src    = { .v_mount = &sys_base, .ino = 0x201ULL };
+		g_sim_fs_parentid = 0x10ULL; /* System firmlink source's parent inode */
+
+		/* 2a. sys_top source -> data target (missing parentid) */
+		struct vnode_attr va_fm1;
+		VATTR_INIT(&va_fm1);
+		VATTR_WANTED(&va_fm1, va_fileid);
+		VATTR_WANTED(&va_fm1, va_fsid);
+		assert(sim_vnode_getattr(&data_target, &va_fm1, NULL) == 0);
+		sim_vattr_get_alt_data_firmlink(&data_target, &top_src, &va_fm1, NULL);
+		assert(VATTR_IS_SUPPORTED(&va_fm1, va_parentid));
+		assert(va_fm1.va_parentid == 0x0FFFFFFE00000010ULL);
+
+		/* 2b. sys_base source -> data target (missing parentid) */
+		struct vnode_attr va_fm2;
+		VATTR_INIT(&va_fm2);
+		VATTR_WANTED(&va_fm2, va_fileid);
+		VATTR_WANTED(&va_fm2, va_fsid);
+		assert(sim_vnode_getattr(&data_target, &va_fm2, NULL) == 0);
+		sim_vattr_get_alt_data_firmlink(&data_target, &base_src, &va_fm2, NULL);
+		assert(VATTR_IS_SUPPORTED(&va_fm2, va_parentid));
+		assert(va_fm2.va_parentid == 0x0FFFFFFD00000010ULL);
+
+		/* 2c. sys_top source -> data target that ALREADY had Data physical parentid=2 -> MUST override to 0x0FFFFFFE00000010! */
+		struct vnode_attr va_fm3;
+		VATTR_INIT(&va_fm3);
+		VATTR_WANTED(&va_fm3, va_fileid);
+		VATTR_WANTED(&va_fm3, va_fsid);
+		VATTR_WANTED(&va_fm3, va_parentid);
+		g_sim_fs_parentid = 2ULL;
+		assert(sim_vnode_getattr(&data_target, &va_fm3, NULL) == 0);
+		assert(va_fm3.va_parentid == NATIVE_VG_DATA_ROOT_INO);
+		g_sim_fs_parentid = 0x10ULL;
+		/* Even across concurrent forced suspend! */
+		assert(native_vg_on_unmount_begin(&data_mp));
+		sim_vattr_get_alt_data_firmlink(&data_target, &top_src, &va_fm3, NULL);
+		assert(va_fm3.va_parentid == 0x0FFFFFFE00000010ULL);
+		native_vg_on_unmount_abort(&data_mp);
+
+		/* 2d. Non-VG query preserves original FSID match check */
+		struct vnode_attr va_fm_novg;
+		VATTR_INIT(&va_fm_novg);
+		va_fm_novg.va_parentid = 99ULL;
+		sim_vattr_get_alt_data_firmlink(&data_target, &top_src, &va_fm_novg, NULL);
+		assert(!VATTR_IS_SUPPORTED(&va_fm_novg, va_parentid));
+	}
+
+	/* Round-4 Finding 4 (REAL HUNKS). FSEvents sibling hardlink raw orig_linkid + encoded fsg_linkid */
+	{
+		struct vnode hl_vp = { .v_mount = &sys_base, .ino = 0x10ULL };
+		struct vnode_attr va_hl;
+		VATTR_INIT(&va_hl);
+		VATTR_WANTED(&va_hl, va_fileid);
+		VATTR_WANTED(&va_hl, va_fsid);
+		assert(sim_vnode_getattr(&hl_vp, &va_hl, NULL) == 0);
+		assert(va_hl.va_fileid == 0x0FFFFFFD00000010ULL); /* user-visible event ino */
+		/* orig_linkid passed to APFSIOC_NEXT_LINK MUST be raw 0x10! */
+		uint64_t orig_lid = sim_fsevents_orig_linkid(&hl_vp, va_hl.va_fileid);
+		assert(orig_lid == 0x10ULL);
+		/* APFS returns raw sibling 0x11 -> fsgetpath_internal receives 0x0FFFFFFD00000011 while next_linkid stays raw 0x11! */
+		uint64_t next_lid = 0x11ULL;
+		uint64_t fsg_lid = sim_fsevents_fsg_step(&hl_vp, next_lid);
+		assert(fsg_lid == 0x0FFFFFFD00000011ULL);
+		assert(next_lid == 0x11ULL);
+	}
+
+	/* Round-4 Finding 5 (REAL HUNK). vattr_get_alt_data checks VATTR_IS_SUPPORTED(&lva, va_fileid), NOT vap! */
+	{
+		struct vnode sb_dvp = { .v_mount = &sys_base, .ino = 0x10ULL };
+		/* 5a. Child vap does NOT support va_fileid, parent dvp DOES -> succeeds! */
+		struct vnode_attr va_only_par;
+		VATTR_INIT(&va_only_par);
+		va_only_par.va_vaflags = VA_NATIVE_VG_ENCODED;
+		g_sim_fs_support_fileid = true;
+		sim_vattr_get_alt_data_parent(&sb_dvp, &va_only_par, NULL);
+		assert(VATTR_IS_SUPPORTED(&va_only_par, va_parentid));
+		assert(va_only_par.va_parentid == 0x0FFFFFFD00000010ULL);
+
+		/* 5b. Child vap DOES support va_fileid, parent dvp does NOT -> must NOT fabricate parentid=0! */
+		struct vnode_attr va_no_par_sup;
+		VATTR_INIT(&va_no_par_sup);
+		va_no_par_sup.va_vaflags = VA_NATIVE_VG_ENCODED;
+		VATTR_SET_SUPPORTED(&va_no_par_sup, va_fileid);
+		g_sim_fs_support_fileid = false;
+		sim_vattr_get_alt_data_parent(&sb_dvp, &va_no_par_sup, NULL);
+		assert(!VATTR_IS_SUPPORTED(&va_no_par_sup, va_parentid));
+		g_sim_fs_support_fileid = true;
+	}
+
 	/* F5 + Finding 6. Additional control-flow & error-injection cases */
 	{
 		/* Non-member mount: on_unmount_begin returns false */
@@ -2278,6 +2536,7 @@ int main(void) {
 	return 0;
 }
 """
+        harness = harness.replace('__VG_VNODE_H_FLAGS__', vg_flags_c)
         with tempfile.TemporaryDirectory(prefix='vg-vfs-cs-') as td:
             c_path = Path(td) / 'vg_vfs_cs.c'
             exe_path = Path(td) / 'vg_vfs_cs'
@@ -2328,6 +2587,32 @@ int main(void) {
             subprocess.run(['clang', '-std=c11', '-O1', '-pthread', str(mut_f3_c), '-o', str(mut_f3_exe)], check=True)
             r_m3 = subprocess.run([str(mut_f3_exe)], capture_output=True, text=True)
             self.assertNotEqual(r_m3.returncode, 0, 'mutation F3 (dropping ext_mp) was NOT caught!')
+
+            mut_fm = harness.replace(
+                'vap->va_parentid = native_vg_encode_ino_for_mount_uncond(dvp->v_mount, lva.va_parentid);',
+                'vap->va_parentid = native_vg_encode_ino_for_mount_uncond(dvp->v_mount, 0);',
+                1,
+            )
+            self.assertNotEqual(mut_fm, harness)
+            mut_fm_c = Path(td) / 'mut_fm.c'
+            mut_fm_exe = Path(td) / 'mut_fm'
+            mut_fm_c.write_text(mut_fm)
+            subprocess.run(['clang', '-std=c11', '-O1', '-pthread', str(mut_fm_c), '-o', str(mut_fm_exe)], check=True)
+            r_mfm = subprocess.run([str(mut_fm_exe)], capture_output=True, text=True)
+            self.assertNotEqual(r_mfm.returncode, 0, 'mutation firmlink (zeroing parentid input) was NOT caught!')
+
+            mut_bc = harness.replace(
+                'vap->va_vaflags &= ~(VA_NATIVE_VG_ENCODED | VA_NATIVE_VG_DATA_FSID);',
+                '/* mutated: leaked VG flags across bulk records */',
+                1,
+            )
+            self.assertNotEqual(mut_bc, harness)
+            mut_bc_c = Path(td) / 'mut_bc.c'
+            mut_bc_exe = Path(td) / 'mut_bc'
+            mut_bc_c.write_text(mut_bc)
+            subprocess.run(['clang', '-std=c11', '-O1', '-pthread', str(mut_bc_c), '-o', str(mut_bc_exe)], check=True)
+            r_mbc = subprocess.run([str(mut_bc_exe)], capture_output=True, text=True)
+            self.assertNotEqual(r_mbc.returncode, 0, 'mutation bulk cleanup (leaking VG flags) was NOT caught!')
 
 if __name__ == '__main__':
     unittest.main()

@@ -58,6 +58,20 @@ index bd11c7d..213e875 100644
  	}
  	if (!error) native_owner_macos_hardware_volume(p, scratch);
  	if (!error) native_owner_macos_vm_volume(p, scratch);
+diff --git a/bsd/miscfs/nullfs/null_vnops.c b/bsd/miscfs/nullfs/null_vnops.c
+index ab0716b..0e29e16 100644
+--- a/bsd/miscfs/nullfs/null_vnops.c
++++ b/bsd/miscfs/nullfs/null_vnops.c
+@@ -403,6 +403,9 @@ null_get_lowerparent(vnode_t lvp, vnode_t * dvpp, vfs_context_t ctx)
+ 	}
+ 
+ 	VATTR_INIT(&va);
++#if XNU_TARGET_OS_OSX
++	va.va_vaflags |= VA_NATIVE_VG_RAW;
++#endif
+ 	VATTR_WANTED(&va, va_parentid);
+ 
+ 	error = vnode_getattr(lvp, &va, ctx);
 diff --git a/bsd/sys/vnode.h b/bsd/sys/vnode.h
 index 3fc8b1e..bbe743d 100644
 --- a/bsd/sys/vnode.h
@@ -73,7 +87,7 @@ index 3fc8b1e..bbe743d 100644
  /*
   *  Modes.  Some values same as Ixxx entries from inode.h for now.
 diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
-index 6c14600..75b66b6 100644
+index 6c14600..c743f5d 100644
 --- a/bsd/vfs/kpi_vfs.c
 +++ b/bsd/vfs/kpi_vfs.c
 @@ -778,6 +778,16 @@ vfs_getattr(mount_t mp, struct vfs_attr *vfa, vfs_context_t ctx)
@@ -93,11 +107,23 @@ index 6c14600..75b66b6 100644
  	return 0;
  }
  
-@@ -3150,6 +3160,10 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+@@ -2935,6 +2945,11 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 		return EINVAL;
+ 	}
+ 
++#if XNU_TARGET_OS_OSX
++	const bool vg_raw = (vap->va_vaflags & VA_NATIVE_VG_RAW) != 0;
++	vap->va_vaflags &= ~(VA_NATIVE_VG_RAW | VA_NATIVE_VG_DATA_FSID | VA_NATIVE_VG_ENCODED);
++#endif
++
+ 	/* don't ask for extended security data if the filesystem doesn't support it */
+ 	if (!vfs_extendedsecurity(vnode_mount(vp))) {
+ 		VATTR_CLEAR_ACTIVE(vap, va_acl);
+@@ -3150,6 +3165,10 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
  			}
  		}
  	}
-+	if (vp->v_mount != NULL && !(vap->va_vaflags & VA_NATIVE_VG_RAW)) {
++	if (vp->v_mount != NULL && !vg_raw) {
 +		extern void native_vg_encode_vattr(mount_t mp, struct vnode_attr *vap, bool realfsid);
 +		native_vg_encode_vattr(vp->v_mount, vap, (vap->va_vaflags & VA_REALFSID) != 0);
 +	}
@@ -105,7 +131,7 @@ index 6c14600..75b66b6 100644
  
  out:
 diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
-index 6a997a3..ac52760 100644
+index 6a997a3..08f1d60 100644
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
 @@ -254,6 +254,7 @@ native_root_union_covered(mount_t mp)
@@ -176,7 +202,7 @@ index 6a997a3..ac52760 100644
  		} else if (!return_valid || pack_invalid) {
  			fsid_t fsid = {{0}};
  
-@@ -2737,12 +2751,21 @@ vattr_get_alt_data(vnode_t vp, struct attrlist *alp, struct vnode_attr *vap,
+@@ -2737,14 +2751,32 @@ vattr_get_alt_data(vnode_t vp, struct attrlist *alp, struct vnode_attr *vap,
  			struct vnode_attr lva;
  
  			VATTR_INIT(&lva);
@@ -187,18 +213,33 @@ index 6a997a3..ac52760 100644
  			VATTR_WANTED(&lva, va_fsid);
  			if (vnode_getattr(dvp, &lva, ctx) == 0 &&
  			    VATTR_IS_SUPPORTED(&lva, va_parentid) &&
- 			    VATTR_IS_SUPPORTED(&lva, va_fsid) &&
- 			    (lva.va_fsid == (uint32_t)vp->v_mount->mnt_vfsstat.f_fsid.val[0])) {
+-			    VATTR_IS_SUPPORTED(&lva, va_fsid) &&
+-			    (lva.va_fsid == (uint32_t)vp->v_mount->mnt_vfsstat.f_fsid.val[0])) {
+-				vap->va_parentid = lva.va_parentid;
+-				VATTR_SET_SUPPORTED(vap, va_parentid);
++			    VATTR_IS_SUPPORTED(&lva, va_fsid)) {
 +#if XNU_TARGET_OS_OSX
 +				if ((vap->va_vaflags & VA_NATIVE_VG_ENCODED) != 0) {
++					extern bool native_vg_mounts_same_group(mount_t a, mount_t b);
 +					extern uint64_t native_vg_encode_ino_for_mount_uncond(mount_t mp, uint64_t raw_ino);
-+					vap->va_parentid = native_vg_encode_ino_for_mount_uncond(dvp->v_mount, lva.va_parentid);
-+				} else
++					if (native_vg_mounts_same_group(dvp->v_mount, vp->v_mount)) {
++						vap->va_parentid = native_vg_encode_ino_for_mount_uncond(dvp->v_mount, lva.va_parentid);
++						VATTR_SET_SUPPORTED(vap, va_parentid);
++					}
++				} else if (lva.va_fsid == (uint32_t)vp->v_mount->mnt_vfsstat.f_fsid.val[0]) {
++					vap->va_parentid = lva.va_parentid;
++					VATTR_SET_SUPPORTED(vap, va_parentid);
++				}
++#else
++				if (lva.va_fsid == (uint32_t)vp->v_mount->mnt_vfsstat.f_fsid.val[0]) {
++					vap->va_parentid = lva.va_parentid;
++					VATTR_SET_SUPPORTED(vap, va_parentid);
++				}
 +#endif
- 				vap->va_parentid = lva.va_parentid;
- 				VATTR_SET_SUPPORTED(vap, va_parentid);
  			}
-@@ -2754,9 +2777,18 @@ vattr_get_alt_data(vnode_t vp, struct attrlist *alp, struct vnode_attr *vap,
+ 			vnode_put(dvp);
+ 		} else
+@@ -2754,9 +2786,18 @@ vattr_get_alt_data(vnode_t vp, struct attrlist *alp, struct vnode_attr *vap,
  				struct vnode_attr lva;
  
  				VATTR_INIT(&lva);
@@ -207,7 +248,8 @@ index 6a997a3..ac52760 100644
 +#endif
  				VATTR_WANTED(&lva, va_fileid);
  				if (vnode_getattr(dvp, &lva, ctx) == 0 &&
- 				    VATTR_IS_SUPPORTED(vap, va_fileid)) {
+-				    VATTR_IS_SUPPORTED(vap, va_fileid)) {
++				    VATTR_IS_SUPPORTED(&lva, va_fileid)) {
 +#if XNU_TARGET_OS_OSX
 +					if ((vap->va_vaflags & VA_NATIVE_VG_ENCODED) != 0) {
 +						extern uint64_t native_vg_encode_ino_for_mount_uncond(mount_t mp, uint64_t raw_ino);
@@ -217,7 +259,7 @@ index 6a997a3..ac52760 100644
  					vap->va_parentid = lva.va_fileid;
  					VATTR_SET_SUPPORTED(vap, va_parentid);
  				}
-@@ -3013,6 +3045,18 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
+@@ -3013,6 +3054,18 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
  		bcopy(&(alp->commonattr), &ab.valid, sizeof(attribute_set_t));
  	}
  
@@ -236,7 +278,7 @@ index 6a997a3..ac52760 100644
  	/* did we ask for something the filesystem doesn't support? */
  	if (vap->va_active &&
  	    (!VATTR_ALL_SUPPORTED(vap)
-@@ -3190,9 +3234,18 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
+@@ -3190,9 +3243,18 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
  	ab.needed = ab.allocated;
  
  	/* common attributes ************************************************/
@@ -255,7 +297,7 @@ index 6a997a3..ac52760 100644
  
  	/* directory attributes *********************************************/
  	if (!error && alp->dirattr && (vtype == VDIR)) {
-@@ -3207,8 +3260,14 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
+@@ -3207,8 +3269,14 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
  
  	/* common extended attributes *****************************************/
  	if (!error && use_fork) {
@@ -270,6 +312,16 @@ index 6a997a3..ac52760 100644
  	}
  
  	if (error) {
+@@ -3343,6 +3411,9 @@ vfs_attr_pack_ext(mount_t mp, vnode_t vp, uio_t uio, struct attrlist *alp, uint6
+ 		vap->va_gid = ogid;
+ 	}
+ 	VATTR_CLEAR_SUPPORTED_ALL(vap);
++#if XNU_TARGET_OS_OSX
++	vap->va_vaflags &= ~(VA_NATIVE_VG_ENCODED | VA_NATIVE_VG_DATA_FSID);
++#endif
+ 	vap->va_active = orig_active;
+ 	*alp = orig_al;
+ out:
 diff --git a/bsd/vfs/vfs_cache.c b/bsd/vfs/vfs_cache.c
 index f9c46f2..213d136 100644
 --- a/bsd/vfs/vfs_cache.c
@@ -285,10 +337,30 @@ index f9c46f2..213d136 100644
  
  			if (fixhardlink) {
 diff --git a/bsd/vfs/vfs_fsevents.c b/bsd/vfs/vfs_fsevents.c
-index 074d92d..5afc59e 100644
+index 074d92d..5fbb247 100644
 --- a/bsd/vfs/vfs_fsevents.c
 +++ b/bsd/vfs/vfs_fsevents.c
-@@ -859,6 +859,9 @@ restart:
+@@ -854,11 +854,29 @@ restart:
+ 					cur->regular_event.mode |= FSE_MODE_LAST_HLINK;
+ 				}
+ 				if (orig_linkid == 0) {
++#if XNU_TARGET_OS_OSX
++					{
++						struct vnode_attr raw_va;
++						VATTR_INIT(&raw_va);
++						raw_va.va_vaflags |= VA_NATIVE_VG_RAW;
++						VATTR_WANTED(&raw_va, va_fileid);
++						if (vnode_getattr(vp, &raw_va, vfs_context_kernel()) == 0 &&
++						    VATTR_IS_SUPPORTED(&raw_va, va_fileid)) {
++							orig_linkid = raw_va.va_fileid;
++						} else {
++							orig_linkid = cur->regular_event.ino;
++						}
++					}
++#else
+ 					orig_linkid = cur->regular_event.ino;
++#endif
+ 					orig_linkcount = MIN(va.va_nlink, MAX_HARDLINK_NOTIFICATIONS);
  					link_vp = vp;
  					if (vp->v_mount->mnt_kern_flag & MNTK_PATH_FROM_ID && !link_name) {
  						VATTR_INIT(&va);
@@ -298,6 +370,26 @@ index 074d92d..5afc59e 100644
  						VATTR_WANTED(&va, va_parentid);
  						VATTR_WANTED(&va, va_name);
  						link_name = zalloc(ZV_NAMEI);
+@@ -1086,7 +1104,18 @@ clean_up:
+ 					if (!do_cache_reset) {
+ 						do_cache_reset = true;
+ 					}
+-					if ((iret = fsgetpath_internal(ctx, fsid0, next_linkid, MAXPATHLEN, path_override, FSOPT_NOFIRMLINKPATH, &path_override_len)) == 0) {
++					uint64_t fsg_linkid = next_linkid;
++#if XNU_TARGET_OS_OSX
++					{
++						extern int native_vg_mount_role(mount_t mp);
++						extern uint64_t native_vg_encode_ino(int role, uint64_t raw_ino);
++						int vg_role = native_vg_mount_role(link_vp->v_mount);
++						if (vg_role != 0) {
++							fsg_linkid = native_vg_encode_ino(vg_role, next_linkid);
++						}
++					}
++#endif
++					if ((iret = fsgetpath_internal(ctx, fsid0, fsg_linkid, MAXPATHLEN, path_override, FSOPT_NOFIRMLINKPATH, &path_override_len)) == 0) {
+ 						orig_linkcount--;
+ 						ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+ 
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 index 3570c7b..fc126ba 100644
 --- a/bsd/vfs/vfs_lookup.c
@@ -343,7 +435,7 @@ index 3570c7b..fc126ba 100644
  		goto out;
  	}
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index c54b8ea..c56eae8 100644
+index c54b8ea..9612cab 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -137,6 +137,7 @@
@@ -364,7 +456,7 @@ index c54b8ea..c56eae8 100644
  	VATTR_WANTED(&va, va_parentid);
  
  	/* Get the vnode's parent id from the file system. */
-@@ -13769,4 +13773,614 @@ native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap)
+@@ -13769,4 +13773,626 @@ native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap)
  	}
  	vfs_unbusy(dmp);
  }
@@ -596,6 +688,7 @@ index c54b8ea..c56eae8 100644
 +bool native_vg_get_data_fsid(fsid_t *out_fsid);
 +uint64_t native_vg_encode_ino(int role, uint64_t raw_ino);
 +uint64_t native_vg_encode_ino_for_mount_uncond(mount_t mp, uint64_t raw_ino);
++bool native_vg_mounts_same_group(mount_t a, mount_t b);
 +bool native_vg_vattr_has_data_fsid(mount_t mp, const struct vnode_attr *vap);
 +bool native_vg_encode_vattr_snapshot(mount_t mp, struct vnode_attr *vap, bool realfsid, fsid_t *out_fsid);
 +void native_vg_encode_vattr(mount_t mp, struct vnode_attr *vap, bool realfsid);
@@ -757,6 +850,17 @@ index c54b8ea..c56eae8 100644
 +		return NATIVE_VG_ROLE_SYS_BASE;
 +	}
 +	return NATIVE_VG_ROLE_NONE;
++}
++
++bool
++native_vg_mounts_same_group(mount_t a, mount_t b)
++{
++	struct native_vg_ctx *vg = os_atomic_load(&native_vg_ctx_ptr, acquire);
++	if (__probable(vg == NULL) || a == NULL || b == NULL) {
++		return false;
++	}
++	return native_vg_role_for_ctx(vg, a) != NATIVE_VG_ROLE_NONE &&
++	    native_vg_role_for_ctx(vg, b) != NATIVE_VG_ROLE_NONE;
 +}
 +
 +uint64_t
