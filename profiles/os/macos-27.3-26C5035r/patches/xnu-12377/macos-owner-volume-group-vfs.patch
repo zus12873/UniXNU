@@ -337,7 +337,7 @@ index f9c46f2..213d136 100644
  
  			if (fixhardlink) {
 diff --git a/bsd/vfs/vfs_fsevents.c b/bsd/vfs/vfs_fsevents.c
-index 074d92d..6bb4252 100644
+index 074d92d..32e58cb 100644
 --- a/bsd/vfs/vfs_fsevents.c
 +++ b/bsd/vfs/vfs_fsevents.c
 @@ -373,6 +373,51 @@ kfse_init(kfs_event *kfse, int type, uint64_t time, proc_t p)
@@ -468,7 +468,7 @@ index 074d92d..6bb4252 100644
  			cur->regular_event.dev  = dev = (dev_t)va.va_fsid;
  			cur->regular_event.ino  = (ino64_t)va.va_fileid;
  			cur->regular_event.mode = (int32_t)vnode_vttoif(vnode_vtype(vp)) | va.va_mode;
-@@ -854,11 +928,33 @@ restart:
+@@ -854,11 +928,38 @@ restart:
  					cur->regular_event.mode |= FSE_MODE_LAST_HLINK;
  				}
  				if (orig_linkid == 0) {
@@ -484,10 +484,15 @@ index 074d92d..6bb4252 100644
 +					 * VG physical-id semantics. orig_linkid/link_vp persist across restart,
 +					 * so a later permanent VG deactivation (e.g. Data unmount) cannot switch
 +					 * an in-flight walk back to fsgetpath_internal() and its MNT_UNION fallback.
++					 * If the event attributes were already VG-encoded, keep that same identity:
++					 * Data may have been permanently unmounted between native_vg_encode_vattr()
++					 * and this point, which must not downgrade the walk to fsgetpath_internal().
++					 * Otherwise consult the live membership (also true while merely suspended).
 +					 */
 +					{
 +						extern bool native_vg_mount_is_vg_member(mount_t mp);
-+						vg_member_walk = native_vg_mount_is_vg_member(vp->v_mount);
++						vg_member_walk = ((va.va_vaflags & VA_NATIVE_VG_ENCODED) != 0) ||
++						    native_vg_mount_is_vg_member(vp->v_mount);
 +					}
 +#else
  					orig_linkid = cur->regular_event.ino;
@@ -502,7 +507,7 @@ index 074d92d..6bb4252 100644
  						VATTR_WANTED(&va, va_parentid);
  						VATTR_WANTED(&va, va_name);
  						link_name = zalloc(ZV_NAMEI);
-@@ -1075,18 +1171,45 @@ clean_up:
+@@ -1075,18 +1176,45 @@ clean_up:
  					vnode_put(mnt_rootvp);
  				}
  
@@ -549,7 +554,7 @@ index 074d92d..6bb4252 100644
  						orig_linkcount--;
  						ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
  
-@@ -1109,41 +1232,22 @@ clean_up:
+@@ -1109,41 +1237,22 @@ clean_up:
  		}
  	}
  
