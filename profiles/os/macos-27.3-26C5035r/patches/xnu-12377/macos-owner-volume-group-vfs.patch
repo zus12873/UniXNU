@@ -337,21 +337,74 @@ index f9c46f2..213d136 100644
  
  			if (fixhardlink) {
 diff --git a/bsd/vfs/vfs_fsevents.c b/bsd/vfs/vfs_fsevents.c
-index 074d92d..5d4ec84 100644
+index 074d92d..6bb4252 100644
 --- a/bsd/vfs/vfs_fsevents.c
 +++ b/bsd/vfs/vfs_fsevents.c
-@@ -386,6 +386,10 @@ add_fsevent(int type, vfs_context_t ctx, ...)
+@@ -373,6 +373,51 @@ kfse_init(kfs_event *kfse, int type, uint64_t time, proc_t p)
+ 	OSBitOrAtomic16(KFSE_BEING_CREATED, &kfse->flags);
+ }
+ 
++/*
++ * Restore the APFS original hardlink cache (if sibling paths were resolved) and
++ * release the temporary link_name / path_override buffers of add_fsevent().
++ */
++static void
++finish_link_cleanup(vnode_t link_vp, vfs_context_t ctx, char **link_namep,
++    char **path_overridep, bool do_cache_reset, uint64_t link_parentid)
++{
++	int ret;
++	char *link_name = *link_namep;
++	char *path_override = *path_overridep;
++
++	if (link_name) {
++		/*
++		 * If we call fsgetpath on all the links, it will set the link origin cache
++		 * to the last link that the path was obtained for.
++		 * To restore the the original link id cache in APFS we need to issue a
++		 * lookup on the original directory + name for the link.
++		 */
++		if (do_cache_reset) {
++			vnode_t dvp = NULLVP;
++
++			if ((ret = VFS_VGET(link_vp->v_mount, (ino64_t)link_parentid, &dvp, vfs_context_kernel())) == 0) {
++				vnode_t lvp = NULLVP;
++
++				ret = vnode_lookupat(link_name, 0, &lvp, ctx, dvp);
++				if (!ret) {
++					vnode_put(lvp);
++					lvp = NULLVP;
++				}
++				vnode_put(dvp);
++				dvp = NULLVP;
++			}
++			ret = 0;
++		}
++		zfree(ZV_NAMEI, link_name);
++		*link_namep = NULL;
++	}
++
++	if (path_override) {
++		release_pathbuff(path_override);
++		*path_overridep = NULL;
++	}
++}
++
+ int
+ add_fsevent(int type, vfs_context_t ctx, ...)
+ {
+@@ -386,6 +431,11 @@ add_fsevent(int type, vfs_context_t ctx, ...)
  	dev_t             dev = 0;
  	uint64_t          now, elapsed;
  	uint64_t          orig_linkid = 0, next_linkid = 0;
 +#if XNU_TARGET_OS_OSX
 +	uint64_t          vg_raw_linkid = 0;
 +	bool              vg_raw_linkid_valid = false;
++	bool              vg_member_walk = false;
 +#endif
  	uint64_t          link_parentid = 0;
  	char             *pathbuff = NULL, *path_override = NULL;
  	char              *link_name = NULL;
-@@ -406,14 +410,15 @@ restart:
+@@ -406,14 +456,16 @@ restart:
  
  	// ignore bogus event types..
  	if (type < 0 || type >= FSE_MAX_EVENTS) {
@@ -365,11 +418,12 @@ index 074d92d..5d4ec84 100644
  		va_end(ap);
  
 -		return 0;
++		error = 0; /* keep the original return contract even after a failed prior iteration */
 +		goto drop_link_bufs;
  	}
  
  	now = mach_absolute_time();
-@@ -574,7 +579,8 @@ restart:
+@@ -574,7 +626,8 @@ restart:
  			release_pathbuff(pathbuff);
  			pathbuff = NULL;
  		}
@@ -379,7 +433,7 @@ index 074d92d..5d4ec84 100644
  	}
  
  	kfse_init(kfse, type, now, p);
-@@ -830,6 +836,14 @@ restart:
+@@ -830,6 +883,14 @@ restart:
  			}
  
  			VATTR_INIT(&va);
@@ -394,7 +448,7 @@ index 074d92d..5d4ec84 100644
  			VATTR_WANTED(&va, va_fsid);
  			VATTR_WANTED(&va, va_fileid);
  			VATTR_WANTED(&va, va_mode);
-@@ -843,6 +857,19 @@ restart:
+@@ -843,6 +904,19 @@ restart:
  				goto clean_up;
  			}
  
@@ -414,7 +468,7 @@ index 074d92d..5d4ec84 100644
  			cur->regular_event.dev  = dev = (dev_t)va.va_fsid;
  			cur->regular_event.ino  = (ino64_t)va.va_fileid;
  			cur->regular_event.mode = (int32_t)vnode_vttoif(vnode_vtype(vp)) | va.va_mode;
-@@ -854,11 +881,23 @@ restart:
+@@ -854,11 +928,33 @@ restart:
  					cur->regular_event.mode |= FSE_MODE_LAST_HLINK;
  				}
  				if (orig_linkid == 0) {
@@ -425,6 +479,16 @@ index 074d92d..5d4ec84 100644
 +					 * passing a possibly VG-prefixed cur->regular_event.ino to APFS.
 +					 */
 +					orig_linkid = vg_raw_linkid_valid ? vg_raw_linkid : 0;
++					/*
++					 * Decide once, when the walk starts, whether this hardlink walk uses
++					 * VG physical-id semantics. orig_linkid/link_vp persist across restart,
++					 * so a later permanent VG deactivation (e.g. Data unmount) cannot switch
++					 * an in-flight walk back to fsgetpath_internal() and its MNT_UNION fallback.
++					 */
++					{
++						extern bool native_vg_mount_is_vg_member(mount_t mp);
++						vg_member_walk = native_vg_mount_is_vg_member(vp->v_mount);
++					}
 +#else
  					orig_linkid = cur->regular_event.ino;
 +#endif
@@ -438,7 +502,7 @@ index 074d92d..5d4ec84 100644
  						VATTR_WANTED(&va, va_parentid);
  						VATTR_WANTED(&va, va_name);
  						link_name = zalloc(ZV_NAMEI);
-@@ -1075,18 +1114,46 @@ clean_up:
+@@ -1075,18 +1171,45 @@ clean_up:
  					vnode_put(mnt_rootvp);
  				}
  
@@ -467,10 +531,9 @@ index 074d92d..5d4ec84 100644
 +					 * deactivated VG keep the original fsgetpath_internal() path.
 +					 */
 +					{
-+						extern bool native_vg_mount_is_vg_member(mount_t mp);
 +						extern int native_vg_fsgetpath_raw(vfs_context_t ctx, mount_t mp, uint64_t raw_objid,
 +						    vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen);
-+						if (native_vg_mount_is_vg_member(link_vp->v_mount)) {
++						if (vg_member_walk) {
 +							iret = native_vg_fsgetpath_raw(ctx, link_vp->v_mount, next_linkid, MAXPATHLEN,
 +							    path_override, FSOPT_NOFIRMLINKPATH, &path_override_len);
 +						} else {
@@ -486,21 +549,56 @@ index 074d92d..5d4ec84 100644
  						orig_linkcount--;
  						ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
  
-@@ -1144,6 +1211,18 @@ clean_up:
+@@ -1109,41 +1232,22 @@ clean_up:
+ 		}
+ 	}
+ 
+-	if (link_name) {
+-		/*
+-		 * If we call fsgetpath on all the links, it will set the link origin cache
+-		 * to the last link that the path was obtained for.
+-		 * To restore the the original link id cache in APFS we need to issue a
+-		 * lookup on the original directory + name for the link.
+-		 */
+-		if (do_cache_reset) {
+-			vnode_t dvp = NULLVP;
+-
+-			if ((ret = VFS_VGET(link_vp->v_mount, (ino64_t)link_parentid, &dvp, vfs_context_kernel())) == 0) {
+-				vnode_t lvp = NULLVP;
+-
+-				ret = vnode_lookupat(link_name, 0, &lvp, ctx, dvp);
+-				if (!ret) {
+-					vnode_put(lvp);
+-					lvp = NULLVP;
+-				}
+-				vnode_put(dvp);
+-				dvp = NULLVP;
+-			}
+-			ret = 0;
+-		}
+-		zfree(ZV_NAMEI, link_name);
+-		link_name = NULL;
+-	}
+-
+-	if (path_override) {
+-		release_pathbuff(path_override);
+-		path_override = NULL;
+-	}
++	finish_link_cleanup(link_vp, ctx, &link_name, &path_override,
++	    do_cache_reset, link_parentid);
+ 
  	release_event_ref(kfse);
  
  	return error;
 +
 +drop_link_bufs:
-+	/* Early exits after a sibling-hardlink restart must still free these buffers. */
-+	if (link_name) {
-+		zfree(ZV_NAMEI, link_name);
-+		link_name = NULL;
-+	}
-+	if (path_override) {
-+		release_pathbuff(path_override);
-+		path_override = NULL;
-+	}
++	/*
++	 * Early exits after a sibling-hardlink restart: perform the same APFS
++	 * original-link cache restore and buffer release as the normal exit.
++	 * The event reference was already released before restart.
++	 */
++	finish_link_cleanup(link_vp, ctx, &link_name, &path_override,
++	    do_cache_reset, link_parentid);
 +	return error;
  }
  

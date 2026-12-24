@@ -1422,6 +1422,9 @@ int main(void) {
         hunk_fsevents_encode = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'vg_raw_linkid = vg_raw_linkid_valid ? (uint64_t)va.va_fileid : 0;')
         hunk_fsevents_orig = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'orig_linkid = vg_raw_linkid_valid ? vg_raw_linkid : 0;')
         hunk_fsevents_fsg = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'native_vg_fsgetpath_raw(ctx, link_vp->v_mount, next_linkid')
+        hunk_fsevents_cleanup = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'finish_link_cleanup(vnode_t link_vp')
+        hunk_fsevents_nowatch = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'keep the original return contract')
+        hunk_fsevents_enospc = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'error = ENOSPC;')
         hunk_syscalls_rawpath = extract_file_hunk('bsd/vfs/vfs_syscalls.c', 'native_vg_vnode_from_raw_id(mount_t')
 
         harness = r"""
@@ -2021,6 +2024,7 @@ static int sim_fsevents_first_getattr(vnode_t vp, struct vnode_attr *vap) {
 	return 0;
 }
 
+static bool g_vg_member_walk = false;
 /* Verbatim bsd/vfs/vfs_fsevents.c add_fsevent() sibling hardlink orig_linkid selection */
 static uint64_t sim_fsevents_orig_linkid(vnode_t vp, uint64_t event_ino) {
 	struct { struct { uint64_t ino; } regular_event; } cur_s = { .regular_event = { .ino = event_ino } };
@@ -2028,9 +2032,10 @@ static uint64_t sim_fsevents_orig_linkid(vnode_t vp, uint64_t event_ino) {
 	uint64_t orig_linkid = 0;
 	uint64_t vg_raw_linkid = g_fse_vg_raw_linkid;
 	bool vg_raw_linkid_valid = g_fse_vg_raw_linkid_valid;
-	(void)vp;
+	#define vg_member_walk g_vg_member_walk
 """ + hunk_fsevents_orig[hunk_fsevents_orig.index('if (orig_linkid == 0)'):].split('orig_linkcount =')[0] + r"""
 	}
+	#undef vg_member_walk
 	(void)cur;
 	return orig_linkid;
 }
@@ -2058,7 +2063,9 @@ static void sim_raw_log_reset(void) {
 	g_vnode_puts = 0; g_mac_calls = 0; g_bp_calls = 0; g_bp_last_flags = 0;
 	g_busy_calls = 0; g_unbusy_calls = 0;
 }
-static int sim_raw_vfs_busy(mount_t mp, int flags) { (void)mp; (void)flags; g_busy_calls++; return 0; }
+static int g_busy_fail = 0;
+static int g_root_calls = 0;
+static int sim_raw_vfs_busy(mount_t mp, int flags) { (void)mp; (void)flags; g_busy_calls++; return g_busy_fail ? EBUSY : 0; }
 static void sim_raw_vfs_unbusy(mount_t mp) { (void)mp; g_unbusy_calls++; }
 static void sim_raw_vnode_put(vnode_t vp) { (void)vp; g_vnode_puts++; }
 static int sim_raw_VFS_VGET(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx) {
@@ -2075,6 +2082,7 @@ static int sim_raw_VFS_VGET(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t
 	return VFS_VGET(mp, ino, vpp, ctx);
 }
 static int sim_raw_VFS_ROOT(mount_t mp, vnode_t *vpp, vfs_context_t ctx) {
+	g_root_calls++;
 	g_raw_vget_mount = mp;
 	g_raw_vget_ino = 2;
 	if (g_raw_vget_calls < 32) {
@@ -2094,7 +2102,8 @@ static int sim_raw_build_path(vnode_t vp, char *buf, int buflen, int *len, int f
 	return 0;
 }
 static int sim_raw_mac_check(vfs_context_t ctx, vnode_t vp) { (void)ctx; (void)vp; g_mac_calls++; return g_mac_err; }
-static int sim_raw_suser(vfs_context_t ctx) { (void)ctx; return 0; }
+static int g_suser_ret = 0; /* 0 = root (suser succeeds), EPERM = unprivileged */
+static int sim_raw_suser(vfs_context_t ctx) { (void)ctx; return g_suser_ret; }
 #define vfs_busy sim_raw_vfs_busy
 #define vfs_unbusy sim_raw_vfs_unbusy
 #define vnode_put(vp) sim_raw_vnode_put(vp)
@@ -2123,10 +2132,37 @@ static int sim_raw_suser(vfs_context_t ctx) { (void)ctx; return 0; }
 
 /* Original fsgetpath_internal() path (mount_lookupby_volfsid semantics) for non-VG mounts */
 static int g_fsgetpath_internal_calls = 0;
+static int32_t g_fsg_last_fsid0 = 0;
+static uint64_t g_fsg_last_objid = 0;
+static int g_fsg_last_opts = 0;
+static int g_fsg_last_buflen = 0;
+static mount_t g_fsg_result_mount = NULL;
+static mount_t sim_mount_by_fsid0(int32_t fsid0) {
+	mount_t mp;
+	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+		if (mp->mnt_vfsstat.f_fsid.val[0] == fsid0) return mp;
+	}
+	return NULL;
+}
+/* Emulates fsgetpath_internal() -> vnode_getfromid(): VGET on the fsid mount, with the
+ * original MNT_UNION fallback to the covered mount on ENOENT. */
 static int sim_fsgetpath_internal(vfs_context_t ctx, int32_t fsid0, uint64_t objid, int buflen, char *buf, int opts, int *outlen) {
-	(void)ctx; (void)fsid0; (void)objid; (void)buflen; (void)buf; (void)opts;
+	(void)ctx; (void)buf;
 	g_fsgetpath_internal_calls++;
+	g_fsg_last_fsid0 = fsid0;
+	g_fsg_last_objid = objid;
+	g_fsg_last_opts = opts;
+	g_fsg_last_buflen = buflen;
 	if (outlen) *outlen = 1;
+	mount_t mp = sim_mount_by_fsid0(fsid0);
+	g_fsg_result_mount = mp;
+	if (mp != NULL && g_enoent_mount == mp && objid == g_enoent_ino) {
+		if ((mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULL) {
+			g_fsg_result_mount = mp->mnt_vnodecovered; /* unrelated same-numbered file below */
+			return 0;
+		}
+		return ENOENT;
+	}
 	return 0;
 }
 
@@ -2140,6 +2176,7 @@ static int sim_fsevents_fsg_step(vnode_t link_vp, uint64_t *next_linkid_p) {
 	int path_override_len = 16;
 	int iret = 0;
 	int orig_linkcount = 1; (void)orig_linkcount;
+	bool vg_member_walk = g_vg_member_walk;
 	sim_raw_log_reset();
 	g_fsgetpath_internal_calls = 0;
 	#define fsgetpath_internal sim_fsgetpath_internal
@@ -2651,6 +2688,7 @@ int main(void) {
 		/* sys_top sibling: lookup stays on sys_top with the raw id. */
 		struct vnode top_hl = { .v_mount = &sys_top, .ino = 0x21ULL };
 		next_lid = 0x22ULL;
+		sim_fsevents_orig_linkid(&top_hl, 0x21ULL); /* walk start records vg_member_walk */
 		assert(sim_fsevents_fsg_step(&top_hl, &next_lid) == 0);
 		assert(g_fse_lookup_mount_seen == &sys_top && g_fse_lookup_ino_seen == 0x22ULL);
 	}
@@ -2701,6 +2739,8 @@ int main(void) {
 		assert(g_bp_calls == 0);
 		struct vnode top_hl2 = { .v_mount = &sys_top, .ino = 0x10ULL };
 		uint64_t lid = 0x11ULL;
+		sim_fsevents_orig_linkid(&top_hl2, 0x10ULL);
+		assert(g_vg_member_walk);
 		assert(sim_fsevents_fsg_step(&top_hl2, &lid) == ENOENT);
 		assert(g_raw_vget_calls == 1 && g_raw_vget_log_mount[0] == &sys_top);
 		g_enoent_mount = NULL; g_enoent_ino = 0;
@@ -2754,6 +2794,8 @@ int main(void) {
 		assert(native_vg_mount_is_vg_member(&sys_base));
 		lid = 0x11ULL;
 		struct vnode sb_hl2 = { .v_mount = &sys_base, .ino = 0x10ULL };
+		sim_fsevents_orig_linkid(&sb_hl2, 0x10ULL);
+		assert(g_vg_member_walk); /* suspended member is still a member */
 		assert(sim_fsevents_fsg_step(&sb_hl2, &lid) == 0);
 		assert(g_fsgetpath_internal_calls == 0 && g_raw_vget_calls == 1 && g_fse_lookup_mount_seen == &sys_base);
 		native_vg_on_unmount_abort(&data_mp);
@@ -2764,6 +2806,8 @@ int main(void) {
 		struct vnode other_hl = { .v_mount = &other, .ino = 0x10ULL };
 		assert(!native_vg_mount_is_vg_member(&other));
 		lid = 0x11ULL;
+		sim_fsevents_orig_linkid(&other_hl, 0x10ULL);
+		assert(!g_vg_member_walk);
 		assert(sim_fsevents_fsg_step(&other_hl, &lid) == 0);
 		assert(g_fsgetpath_internal_calls == 1 && g_raw_vget_calls == 0);
 
@@ -2868,9 +2912,201 @@ int main(void) {
 		assert(!native_vg_mount_is_vg_member(&sys_base));
 		struct vnode sb_hl3 = { .v_mount = &sys_base, .ino = 0x10ULL };
 		uint64_t lid = 0x11ULL;
+		sim_fsevents_orig_linkid(&sb_hl3, 0x10ULL); /* new walk after permanent deactivation */
+		assert(!g_vg_member_walk);
 		assert(sim_fsevents_fsg_step(&sb_hl3, &lid) == 0);
 		assert(g_fsgetpath_internal_calls == 1 && g_raw_vget_calls == 0);
 	}
+
+	/* Round-7 important: walk decision captured once; Data permanently unmounted mid-walk must not
+	 * switch a sys_top sibling walk to fsgetpath_internal() + MNT_UNION. */
+	{
+		char pb[16];
+		int plen = 0;
+		assert(native_vg_vfs_activate(&sys_top, &sys_base, &data_mp));
+		assert(native_vg_mount_is_vg_member(&sys_top));
+		sys_top.mnt_vnodecovered = &sys_base;
+		struct vnode top_hl7 = { .v_mount = &sys_top, .ino = 0x21ULL };
+		g_fse_vg_raw_linkid = 0x21ULL; g_fse_vg_raw_linkid_valid = true;
+		uint64_t orig7 = sim_fsevents_orig_linkid(&top_hl7, 0x21ULL);
+		assert(orig7 == 0x21ULL);
+		assert(g_vg_member_walk);
+		/* First sibling resolves through the raw helper on sys_top. */
+		uint64_t lid = 0x23ULL;
+		assert(sim_fsevents_fsg_step(&top_hl7, &lid) == 0);
+		assert(g_fsgetpath_internal_calls == 0 && g_raw_vget_calls == 1 && g_fse_lookup_mount_seen == &sys_top);
+
+		/* Data is permanently unmounted between APFSIOC_NEXT_LINK and the next sibling lookup.
+		 * orig_linkid stays non-zero across restart, so the saved decision is reused. */
+		native_vg_on_unmount(&data_mp);
+		assert(!native_vg_mount_is_vg_member(&sys_top));
+		assert(g_vg_member_walk);
+		g_enoent_mount = &sys_top; g_enoent_ino = 0x11ULL; /* sys_base has an unrelated ino 0x11 */
+		lid = 0x11ULL;
+		assert(sim_fsevents_fsg_step(&top_hl7, &lid) == ENOENT);
+		assert(g_fsgetpath_internal_calls == 0);
+		assert(g_raw_vget_calls == 1 && g_raw_vget_log_mount[0] == &sys_top && g_raw_vget_log_ino[0] == 0x11ULL);
+		/* Control: the original path WOULD have succeeded on sys_base through the union fallback. */
+		assert(sim_fsgetpath_internal(NULL, sys_top.mnt_vfsstat.f_fsid.val[0], 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_fsg_result_mount == &sys_base);
+		g_enoent_mount = NULL; g_enoent_ino = 0;
+
+		/* A NEW walk started after the permanent deactivation uses the original path. */
+		sim_fsevents_orig_linkid(&top_hl7, 0x21ULL);
+		assert(!g_vg_member_walk);
+		lid = 0x23ULL;
+		assert(sim_fsevents_fsg_step(&top_hl7, &lid) == 0);
+		assert(g_fsgetpath_internal_calls == 1 && g_raw_vget_calls == 0);
+
+		assert(native_vg_vfs_activate(&sys_top, &sys_base, &data_mp));
+		assert(native_vg_mount_is_vg_member(&sys_top));
+	}
+
+	/* Round-7 minor: privileged/unprivileged build_path flags, busy failure, ROOT vs VGET,
+	 * ordinary lookup arguments, refcount balance, stale LUNMOUNT/LFORCE flags. */
+	{
+		char pb[16];
+		int plen = 0;
+
+		/* Privileged caller (suser succeeds): 0x14 */
+		g_suser_ret = 0;
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_bp_last_flags == (BUILDPATH_CHECK_MOVED | BUILDPATH_NO_FIRMLINK));
+		assert(g_bp_last_flags == 0x14);
+		/* Unprivileged caller (suser fails with EPERM): CHECKACCESS added -> 0x16 */
+		g_suser_ret = EPERM;
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_bp_last_flags == (BUILDPATH_CHECKACCESS | BUILDPATH_CHECK_MOVED | BUILDPATH_NO_FIRMLINK));
+		assert(g_bp_last_flags == 0x16);
+		g_suser_ret = 0;
+
+		/* vfs_busy() failure -> ENOENT (same as mount_lookupby_volfsid), no lookup, no unbusy, no put */
+		g_busy_fail = 1;
+		sim_raw_log_reset(); g_root_calls = 0;
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == ENOENT);
+		assert(g_busy_calls == 1 && g_unbusy_calls == 0 && g_raw_vget_calls == 0 && g_root_calls == 0);
+		assert(g_vnode_puts == 0 && g_bp_calls == 0);
+		g_busy_fail = 0;
+
+		/* ROOT vs VGET: physical id 2 -> VFS_ROOT only; other ids -> VFS_VGET only */
+		sim_raw_log_reset(); g_root_calls = 0;
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 2ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_root_calls == 1 && g_raw_vget_calls == 1);
+		sim_raw_log_reset(); g_root_calls = 0;
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_root_calls == 0 && g_raw_vget_calls == 1);
+		sim_raw_log_reset(); g_root_calls = 0;
+		assert(native_vg_fsgetpath_raw(NULL, &sys_top, 2ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_root_calls == 1 && g_raw_vget_log_mount[0] == &sys_top);
+
+		/* Ordinary lookup arguments: non-member walk passes the mount fsid, the raw sibling id,
+		 * MAXPATHLEN and FSOPT_NOFIRMLINKPATH to fsgetpath_internal(). */
+		struct mount other7 = { .mnt_vfsstat = { .f_fsid = { .val = { 0x01000078, 26 } } }, .id = 78,
+			.mnt_kern_flag = MNTK_PATH_FROM_ID };
+		TAILQ_INSERT_TAIL(&mountlist, &other7, mnt_list);
+		struct vnode other_hl7 = { .v_mount = &other7, .ino = 0x10ULL };
+		sim_fsevents_orig_linkid(&other_hl7, 0x10ULL);
+		assert(!g_vg_member_walk);
+		uint64_t lid = 0x12ULL;
+		assert(sim_fsevents_fsg_step(&other_hl7, &lid) == 0);
+		assert(g_fsgetpath_internal_calls == 1);
+		assert(g_fsg_last_fsid0 == 0x01000078 && g_fsg_last_objid == 0x12ULL);
+		assert(g_fsg_last_opts == FSOPT_NOFIRMLINKPATH && g_fsg_last_buflen == MAXPATHLEN);
+		assert(g_fsg_result_mount == &other7);
+		TAILQ_REMOVE(&mountlist, &other7, mnt_list);
+
+		/* Refcount balance on the union ENOENT path: no vnode obtained, busy/unbusy once */
+		g_enoent_mount = &sys_top; g_enoent_ino = 0x11ULL;
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_top, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == ENOENT);
+		assert(g_raw_vget_calls == 1 && g_vnode_puts == 0 && g_bp_calls == 0 && g_mac_calls == 0);
+		assert(g_busy_calls == 1 && g_unbusy_calls == 1);
+		g_enoent_mount = NULL; g_enoent_ino = 0;
+		/* Successful lookup: exactly one put */
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_top, 0x12ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_vnode_puts == 1 && g_busy_calls == 1 && g_unbusy_calls == 1);
+
+		/* Stale MNT_LUNMOUNT / MNT_LFORCE must not change eligibility */
+		sys_base.mnt_lflag |= MNT_LUNMOUNT | 0x4U /* MNT_LFORCE */;
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_raw_vget_calls == 1);
+		sys_base.mnt_lflag &= ~(MNT_LUNMOUNT | 0x4U);
+	}
+
+	/* Round-7 minor: APFS original-hardlink cache restore + buffer release on the normal exit and
+	 * on restart early exits (drop_link_bufs: bad type, no watchers, ENOSPC); no-watchers returns 0. */
+	{
+		struct sim_addfse_state st;
+		/* Normal exit after sibling resolution: cache restored, both buffers released, event ref released */
+		sim_addfse_init(&st, &sys_base);
+		assert(sim_addfse_normal_exit(&st) == 0);
+		assert(g_cache_reset_calls == 1 && g_cache_reset_mount == &sys_base && g_cache_reset_parent == 0x7ULL);
+		assert(g_cache_lookup_calls == 1);
+		assert(g_name_frees == 1 && g_path_releases == 1 && g_event_ref_releases == 1);
+		assert(st.link_name == NULL && st.path_override == NULL);
+
+		/* Restart, then no watchers: returns 0, cache restored, buffers freed, no second ref release */
+		sim_addfse_init(&st, &sys_base);
+		st.watchers = 0;
+		assert(sim_addfse_restart_entry(&st) == 0);
+		assert(g_cache_reset_calls == 1 && g_name_frees == 1 && g_path_releases == 1);
+		assert(g_event_ref_releases == 0);
+		assert(st.link_name == NULL && st.path_override == NULL);
+
+		/* Restart, then bogus type: EINVAL preserved, cleanup performed */
+		sim_addfse_init(&st, &sys_base);
+		st.type = -1;
+		assert(sim_addfse_restart_entry(&st) == EINVAL);
+		assert(g_cache_reset_calls == 1 && g_name_frees == 1 && g_path_releases == 1);
+
+		/* Restart, then ENOSPC allocating the event path buffer */
+		sim_addfse_init(&st, &sys_base);
+		st.enospc = true;
+		assert(sim_addfse_restart_entry(&st) == ENOSPC);
+		assert(g_cache_reset_calls == 1 && g_name_frees == 1 && g_path_releases == 1);
+
+		/* Prior failed sibling iteration left ENOENT; no watchers must still return 0 */
+		sim_addfse_init(&st, &sys_base);
+		st.error = ENOENT;
+		st.watchers = 0;
+		assert(sim_addfse_restart_entry(&st) == 0);
+
+		/* Failed cache-restore VGET still frees both buffers */
+		sim_addfse_init(&st, &sys_base);
+		g_cache_vget_fail = 1;
+		assert(sim_addfse_normal_exit(&st) == 0);
+		assert(g_cache_reset_calls == 1 && g_cache_lookup_calls == 0 && g_name_frees == 1 && g_path_releases == 1);
+		g_cache_vget_fail = 0;
+
+		/* No sibling resolution (do_cache_reset false): buffers freed, no cache lookup */
+		sim_addfse_init(&st, &sys_base);
+		st.do_cache_reset = false;
+		assert(sim_addfse_normal_exit(&st) == 0);
+		assert(g_cache_reset_calls == 0 && g_name_frees == 1 && g_path_releases == 1);
+	}
+
+	/* Round-7 minor: never-enabled VG (owner-vg-vfs=0) -> walks are never member walks */
+	{
+		native_owner_vg_vfs = 0;
+		/* Never enabled: no VG context was ever published. */
+		struct native_vg_ctx *saved_vg = atomic_load_explicit(&native_vg_ctx_ptr, memory_order_acquire);
+		atomic_store_explicit(&native_vg_ctx_ptr, NULL, memory_order_release);
+		assert(!native_vg_mount_is_vg_member(&sys_base));
+		assert(!native_vg_mount_is_vg_member(&sys_top));
+		struct vnode sb_off = { .v_mount = &sys_base, .ino = 0x10ULL };
+		sim_fsevents_orig_linkid(&sb_off, 0x10ULL);
+		assert(!g_vg_member_walk);
+		uint64_t lid = 0x11ULL;
+		assert(sim_fsevents_fsg_step(&sb_off, &lid) == 0);
+		assert(g_fsgetpath_internal_calls == 1 && g_raw_vget_calls == 0);
+		atomic_store_explicit(&native_vg_ctx_ptr, saved_vg, memory_order_release);
+		native_owner_vg_vfs = 1;
+	}
+
 
 	free(atomic_load_explicit(&native_vg_ctx_ptr, memory_order_relaxed));
 	puts("PASS: owner-vg-vfs call-site & MT CAS tests");
@@ -2878,6 +3114,101 @@ int main(void) {
 }
 """
         harness = harness.replace('__VG_VNODE_H_FLAGS__', vg_flags_c)
+        _r7_helpers = (
+r"""
+/* Verbatim bsd/vfs/vfs_fsevents.c finish_link_cleanup() */
+static int g_cache_reset_calls = 0, g_cache_lookup_calls = 0, g_name_frees = 0, g_path_releases = 0;
+static int g_event_ref_releases = 0, g_cache_vget_fail = 0;
+static mount_t g_cache_reset_mount = NULL;
+static uint64_t g_cache_reset_parent = 0;
+static int sim_cl_VFS_VGET(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx) {
+	(void)ctx;
+	g_cache_reset_calls++;
+	g_cache_reset_mount = mp;
+	g_cache_reset_parent = (uint64_t)ino;
+	if (g_cache_vget_fail) return ENOENT;
+	*vpp = (vnode_t)mp;
+	return 0;
+}
+static int sim_cl_lookupat(const char *name, int flags, vnode_t *vpp, vfs_context_t ctx, vnode_t dvp) {
+	(void)name; (void)flags; (void)ctx; (void)dvp;
+	g_cache_lookup_calls++;
+	*vpp = (vnode_t)dvp;
+	return 0;
+}
+static void sim_cl_vnode_put(vnode_t vp) { (void)vp; }
+static void sim_cl_zfree(int zone, void *p) { (void)zone; assert(p != NULL); g_name_frees++; }
+static void sim_cl_release_pathbuff(char *p) { assert(p != NULL); g_path_releases++; }
+#define VFS_VGET sim_cl_VFS_VGET
+#define vnode_lookupat sim_cl_lookupat
+#define vnode_put(vp) sim_cl_vnode_put(vp)
+#define zfree(z, p) sim_cl_zfree(z, p)
+#define release_pathbuff(p) sim_cl_release_pathbuff(p)
+#define ZV_NAMEI 0
+#define vfs_context_kernel() ((vfs_context_t)NULL)
+""" + hunk_fsevents_cleanup[hunk_fsevents_cleanup.index('static void'):hunk_fsevents_cleanup.index('int\nadd_fsevent')] + r"""
+#undef VFS_VGET
+#undef vnode_lookupat
+#undef vnode_put
+#undef zfree
+#undef release_pathbuff
+#undef vfs_context_kernel
+
+struct sim_addfse_state {
+	int type;
+	int watchers;
+	int error;
+	bool enospc;
+	vnode_t link_vp;
+	char *link_name;
+	char *path_override;
+	bool do_cache_reset;
+	uint64_t link_parentid;
+};
+static char sim_name_buf[8], sim_path_buf[8];
+static void sim_addfse_init(struct sim_addfse_state *st, mount_t mp) {
+	static struct vnode lv;
+	lv.v_mount = mp;
+	*st = (struct sim_addfse_state){ .type = 1, .watchers = 1, .error = 0, .enospc = false,
+		.link_vp = &lv, .link_name = sim_name_buf, .path_override = sim_path_buf,
+		.do_cache_reset = true, .link_parentid = 0x7ULL };
+	g_cache_reset_calls = 0; g_cache_lookup_calls = 0; g_name_frees = 0; g_path_releases = 0;
+	g_event_ref_releases = 0; g_cache_reset_mount = NULL; g_cache_reset_parent = 0;
+}
+static void sim_release_event_ref(void) { g_event_ref_releases++; }
+/* Normal exit of add_fsevent(): cleanup then release_event_ref(kfse). */
+static int sim_addfse_normal_exit(struct sim_addfse_state *st) {
+	int error = st->error;
+	finish_link_cleanup(st->link_vp, NULL, &st->link_name, &st->path_override,
+	    st->do_cache_reset, st->link_parentid);
+	sim_release_event_ref();
+	return error;
+}
+/* restart: entry checks of add_fsevent() after a sibling restart (event ref already released). */
+static int sim_addfse_restart_entry(struct sim_addfse_state *st) {
+	int error = st->error;
+	int type = st->type;
+	if (type < 0 || type >= 64 /* FSE_MAX_EVENTS */) {
+		error = EINVAL;
+		goto drop_link_bufs;
+	}
+	if (st->watchers == 0) {
+""" + hunk_fsevents_nowatch[hunk_fsevents_nowatch.index("if (fs_event_type_watchers[type] == 0) {"):].split("{", 1)[1].split("}")[0].replace("va_end(ap);", "") + r"""
+	}
+	if (st->enospc) {
+""" + hunk_fsevents_enospc[hunk_fsevents_enospc.rindex("error = ENOSPC;"):].split("goto drop_link_bufs;")[0] + "goto drop_link_bufs;" + r"""
+	}
+	return sim_addfse_normal_exit(st);
+drop_link_bufs:
+	finish_link_cleanup(st->link_vp, NULL, &st->link_name, &st->path_override,
+	    st->do_cache_reset, st->link_parentid);
+	return error;
+}
+
+int main(void) {
+	struct mount sys_top  = { .mnt_vfsstat = { .f_fsid = { .val = { 0x01000010, 26 } } }, .mnt_flag = MNT_UNION, .id = 1 };"""
+        )
+        harness = harness.replace('int main(void) {\n\tstruct mount sys_top  = { .mnt_vfsstat = { .f_fsid = { .val = { 0x01000010, 26 } } }, .mnt_flag = MNT_UNION, .id = 1 };', _r7_helpers, 1)
         with tempfile.TemporaryDirectory(prefix='vg-vfs-cs-') as td:
             c_path = Path(td) / 'vg_vfs_cs.c'
             exe_path = Path(td) / 'vg_vfs_cs'
@@ -2986,7 +3317,18 @@ int main(void) {
             run_mutation('mut_nofirm', 'bpflags |= BUILDPATH_NO_FIRMLINK;', ';')
             run_mutation('mut_retry', 'unsigned int retries = 0x10;', 'unsigned int retries = 0x1;')
             # Round-6 minor 2: routing non-members through the raw helper must be caught.
-            run_mutation('mut_member', 'if (native_vg_mount_is_vg_member(link_vp->v_mount)) {', 'if (1) {')
+            run_mutation('mut_member', 'if (vg_member_walk) {', 'if (1) {')
+            # Round-7 important: re-evaluating membership at lookup time (instead of the saved walk
+            # decision) must be caught by the Data-unmount-mid-walk test.
+            run_mutation('mut_reeval_member', 'bool vg_member_walk = g_vg_member_walk;',
+                         'bool vg_member_walk = native_vg_mount_is_vg_member(link_vp->v_mount);')
+            # Round-7 important: never recording the decision must be caught.
+            run_mutation('mut_no_capture', 'vg_member_walk = native_vg_mount_is_vg_member(vp->v_mount);', '(void)0;')
+            # Round-7 minor: unprivileged callers must get BUILDPATH_CHECKACCESS (0x16).
+            run_mutation('mut_checkaccess', 'bpflags = vfs_context_suser(ctx) ? BUILDPATH_CHECKACCESS : 0;', 'bpflags = 0;')
+            # Round-7 minor: dropping the APFS cache restore from cleanup must be caught.
+            run_mutation('mut_cache_reset', 'if (do_cache_reset) {\n\t\t\tvnode_t dvp = NULLVP;', 'if (0) {\n\t\t\tvnode_t dvp = NULLVP;')
+
             # Round-5 important 2: routing the raw id by live VG state (suspended -> Data) must be caught.
             run_mutation('mut_route', 'native_vg_fsgetpath_raw(ctx, link_vp->v_mount, next_linkid, MAXPATHLEN,',
                          'native_vg_fsgetpath_raw(ctx, link_vp->v_mount, native_vg_mount_role(link_vp->v_mount) != 0 ? native_vg_encode_ino(native_vg_mount_role(link_vp->v_mount), next_linkid) : next_linkid, MAXPATHLEN,')
