@@ -1419,7 +1419,7 @@ int main(void) {
         hunk_alt_firmlink = extract_file_hunk('bsd/vfs/vfs_attrlist.c', 'native_vg_mounts_same_group')
         hunk_null_raw = extract_file_hunk('bsd/miscfs/nullfs/null_vnops.c', 'VA_NATIVE_VG_RAW')
         hunk_fsevents_firstraw = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'Fetch the physical file id once')
-        hunk_fsevents_encode = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'vg_raw_linkid = (uint64_t)va.va_fileid;')
+        hunk_fsevents_encode = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'vg_raw_linkid = vg_raw_linkid_valid ? (uint64_t)va.va_fileid : 0;')
         hunk_fsevents_orig = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'orig_linkid = vg_raw_linkid_valid ? vg_raw_linkid : 0;')
         hunk_fsevents_fsg = extract_file_hunk('bsd/vfs/vfs_fsevents.c', 'native_vg_fsgetpath_raw(ctx, link_vp->v_mount, next_linkid')
         hunk_syscalls_rawpath = extract_file_hunk('bsd/vfs/vfs_syscalls.c', 'native_vg_vnode_from_raw_id(mount_t')
@@ -1450,6 +1450,7 @@ int main(void) {
 #endif
 
 #define MNTK_UNMOUNT 0x01000000U
+#define MNTK_PATH_FROM_ID 0x00010000
 #define MNT_LDEAD    0x00000100U
 #define MNT_LUNMOUNT 0x00000002U
 #define MNT_LFORCE   0x00000004U
@@ -1490,6 +1491,7 @@ struct mount {
 	uint32_t mnt_kern_flag;
 	uint32_t mnt_lflag;
 	int id;
+	mount_t mnt_vnodecovered;
 };
 struct vnode {
 	mount_t v_mount;
@@ -1899,7 +1901,8 @@ static int sim_vfs_attr_pack_ext_call(mount_t mp, vnode_t vp, struct attrlist *a
 }
 
 /* Verbatim bsd/vfs/kpi_vfs.c vnode_getattr() entry (flag clear + strip RAW) & exit (!vg_raw) */
-#define VATTR_INIT(v) do { memset((v), 0, sizeof(*(v))); } while (0)
+#define VATTR_INIT(v) do { (v)->va_supported = 0; (v)->va_active = 0; (v)->va_vaflags = 0; } while (0)
+#define VATTR_STALE_FILEID 0xDEADBEEFULL
 #define VATTR_WANTED(v, a) do { (v)->va_active |= VNODE_ATTR_ ## a; } while (0)
 #define VATTR_SET_SUPPORTED(v, a) do { (v)->va_supported |= VNODE_ATTR_ ## a; } while (0)
 #define VATTR_CLEAR_SUPPORTED_ALL(v) do { (v)->va_supported = 0ULL; } while (0)
@@ -1924,6 +1927,8 @@ static int sim_vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t c
 	if (VATTR_IS_ACTIVE(vap, va_fileid) && g_sim_fs_support_fileid) {
 		vap->va_fileid = vp->ino ? vp->ino : g_sim_fs_fileid;
 		VATTR_SET_SUPPORTED(vap, va_fileid);
+	} else if (VATTR_IS_ACTIVE(vap, va_fileid)) {
+		vap->va_fileid = VATTR_STALE_FILEID; /* filesystem did not return va_fileid */
 	}
 	if (VATTR_IS_ACTIVE(vap, va_parentid)) {
 		vap->va_parentid = g_sim_fs_parentid;
@@ -2036,55 +2041,94 @@ typedef char *caddr_t;
 static mount_t g_raw_vget_mount = NULL;
 static uint64_t g_raw_vget_ino = 0;
 static int g_raw_vget_calls = 0;
+static mount_t g_raw_vget_log_mount[32];
+static uint64_t g_raw_vget_log_ino[32];
+static int g_vnode_puts = 0;
+static int g_mac_calls = 0;
+static int g_mac_err = 0;
+static int g_bp_calls = 0;
+static int g_bp_last_flags = 0;
+static int g_bp_eagain_left = 0;
+static int g_busy_calls = 0;
+static int g_unbusy_calls = 0;
+static mount_t g_enoent_mount = NULL;     /* VFS_VGET on this mount returns ENOENT */
+static uint64_t g_enoent_ino = 0;
+static void sim_raw_log_reset(void) {
+	g_raw_vget_calls = 0; g_raw_vget_mount = NULL; g_raw_vget_ino = 0;
+	g_vnode_puts = 0; g_mac_calls = 0; g_bp_calls = 0; g_bp_last_flags = 0;
+	g_busy_calls = 0; g_unbusy_calls = 0;
+}
+static int sim_raw_vfs_busy(mount_t mp, int flags) { (void)mp; (void)flags; g_busy_calls++; return 0; }
+static void sim_raw_vfs_unbusy(mount_t mp) { (void)mp; g_unbusy_calls++; }
+static void sim_raw_vnode_put(vnode_t vp) { (void)vp; g_vnode_puts++; }
 static int sim_raw_VFS_VGET(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx) {
 	g_raw_vget_mount = mp;
 	g_raw_vget_ino = (uint64_t)ino;
+	if (g_raw_vget_calls < 32) {
+		g_raw_vget_log_mount[g_raw_vget_calls] = mp;
+		g_raw_vget_log_ino[g_raw_vget_calls] = (uint64_t)ino;
+	}
 	g_raw_vget_calls++;
+	if (g_enoent_mount != NULL && mp == g_enoent_mount && (uint64_t)ino == g_enoent_ino) {
+		return ENOENT;
+	}
 	return VFS_VGET(mp, ino, vpp, ctx);
 }
 static int sim_raw_VFS_ROOT(mount_t mp, vnode_t *vpp, vfs_context_t ctx) {
 	g_raw_vget_mount = mp;
 	g_raw_vget_ino = 2;
+	if (g_raw_vget_calls < 32) {
+		g_raw_vget_log_mount[g_raw_vget_calls] = mp;
+		g_raw_vget_log_ino[g_raw_vget_calls] = 2;
+	}
 	g_raw_vget_calls++;
 	return VFS_ROOT(mp, vpp, ctx);
 }
 static int sim_raw_build_path(vnode_t vp, char *buf, int buflen, int *len, int flags, vfs_context_t ctx) {
-	(void)vp; (void)flags; (void)ctx;
+	(void)vp; (void)ctx;
+	g_bp_calls++;
+	g_bp_last_flags = flags;
+	if (g_bp_eagain_left > 0) { g_bp_eagain_left--; return EAGAIN; }
 	if (buflen > 0) buf[0] = 0;
 	*len = 1;
 	return 0;
 }
-__attribute__((unused)) static int sim_raw_mac_check(vfs_context_t ctx, vnode_t vp) { (void)ctx; (void)vp; return 0; }
+static int sim_raw_mac_check(vfs_context_t ctx, vnode_t vp) { (void)ctx; (void)vp; g_mac_calls++; return g_mac_err; }
 static int sim_raw_suser(vfs_context_t ctx) { (void)ctx; return 0; }
+#define vfs_busy sim_raw_vfs_busy
+#define vfs_unbusy sim_raw_vfs_unbusy
+#define vnode_put(vp) sim_raw_vnode_put(vp)
 #define VFS_VGET sim_raw_VFS_VGET
 #define VFS_ROOT sim_raw_VFS_ROOT
 #define build_path sim_raw_build_path
 #define mac_vnode_check_fsgetpath sim_raw_mac_check
 #define vfs_context_suser sim_raw_suser
-#define vnode_put(vp) ((void)(vp))
 #define AUDIT_ARG(a, b) ((void)0)
 #define kdebug_debugid_enabled(x) 0
 #define kdebug_vfs_lookup(...) ((void)0)
-#define MAXLONGPATHLEN 1024
+#define MAXLONGPATHLEN 8192
 #define BUILDPATH_CHECKACCESS 0x2
 #define BUILDPATH_CHECK_MOVED 0x4
 #define BUILDPATH_NO_FIRMLINK 0x10
 #define FSOPT_NOFIRMLINKPATH 0x00000080
-#define VFSATTR_INIT(v) ((void)(v))
-#define VFSATTR_WANTED(v, a) ((void)(v))
-#define VFSATTR_IS_SUPPORTED(v, a) 0
-#define VOL_CAPABILITIES_FORMAT 0
-#define VOL_CAP_FMT_VOL_GROUPS 0x00200000
-#define vfs_getattr(m, v, c) 0
-#define TRUE 1
-#define FALSE 0
+#define CONFIG_UNION_MOUNTS 1
+#define CONFIG_MACF 1
 #define NULLVP NULL
-struct vfs_attr {
-	struct { uint32_t capabilities[4]; uint32_t valid[4]; } f_capabilities;
-};
 """ + hunk_syscalls_rawpath[hunk_syscalls_rawpath.index('#if XNU_TARGET_OS_OSX'):hunk_syscalls_rawpath.rindex('#endif /* XNU_TARGET_OS_OSX */') + len('#endif /* XNU_TARGET_OS_OSX */')] + r"""
 #undef VFS_VGET
 #undef VFS_ROOT
+#undef vfs_busy
+#undef vfs_unbusy
+#undef vnode_put
+
+/* Original fsgetpath_internal() path (mount_lookupby_volfsid semantics) for non-VG mounts */
+static int g_fsgetpath_internal_calls = 0;
+static int sim_fsgetpath_internal(vfs_context_t ctx, int32_t fsid0, uint64_t objid, int buflen, char *buf, int opts, int *outlen) {
+	(void)ctx; (void)fsid0; (void)objid; (void)buflen; (void)buf; (void)opts;
+	g_fsgetpath_internal_calls++;
+	if (outlen) *outlen = 1;
+	return 0;
+}
 
 /* Verbatim bsd/vfs/vfs_fsevents.c sibling lookup step; next_linkid passed BY POINTER so cursor writes are visible */
 static uint64_t g_fse_lookup_ino_seen = 0;
@@ -2092,20 +2136,19 @@ static mount_t g_fse_lookup_mount_seen = NULL;
 static int sim_fsevents_fsg_step(vnode_t link_vp, uint64_t *next_linkid_p) {
 	uint64_t next_linkid = *next_linkid_p;
 	vfs_context_t ctx = NULL;
-	int32_t fsid0 = link_vp->v_mount->mnt_vfsstat.f_fsid.val[0];
 	char path_override[16];
 	int path_override_len = 16;
 	int iret = 0;
 	int orig_linkcount = 1; (void)orig_linkcount;
-	g_raw_vget_calls = 0;
-	g_raw_vget_mount = NULL;
-	g_raw_vget_ino = 0;
+	sim_raw_log_reset();
+	g_fsgetpath_internal_calls = 0;
+	#define fsgetpath_internal sim_fsgetpath_internal
 """ + hunk_fsevents_fsg[hunk_fsevents_fsg.index('#if XNU_TARGET_OS_OSX'):].split('orig_linkcount--')[0] + r"""
 	}
+	#undef fsgetpath_internal
 	*next_linkid_p = next_linkid;
 	g_fse_lookup_ino_seen = g_raw_vget_ino;
 	g_fse_lookup_mount_seen = g_raw_vget_mount;
-	(void)fsid0;
 	return iret;
 }
 
@@ -2131,6 +2174,9 @@ int main(void) {
 	TAILQ_INSERT_TAIL(&mountlist, &sys_top, mnt_list);
 	TAILQ_INSERT_TAIL(&mountlist, &sys_base, mnt_list);
 	TAILQ_INSERT_TAIL(&mountlist, &data_mp, mnt_list);
+	sys_top.mnt_kern_flag |= MNTK_PATH_FROM_ID;
+	sys_base.mnt_kern_flag |= MNTK_PATH_FROM_ID;
+	data_mp.mnt_kern_flag |= MNTK_PATH_FROM_ID;
 
 	native_owner_vg_vfs = 1;
 	assert(native_vg_vfs_activate(&sys_top, &sys_base, &data_mp));
@@ -2545,6 +2591,11 @@ int main(void) {
 		assert(!VATTR_IS_SUPPORTED(&va_fm_novg, va_parentid));
 	}
 
+	/* Earlier simulated unmounts leave MNTK_UNMOUNT set; live mounts support path-from-id. */
+	sys_top.mnt_kern_flag &= ~MNTK_UNMOUNT;
+	sys_base.mnt_kern_flag &= ~MNTK_UNMOUNT;
+	data_mp.mnt_kern_flag &= ~MNTK_UNMOUNT;
+
 	/* FSEvents sibling hardlinks (REAL HUNKS): raw orig_linkid from the single first getattr,
 	 * raw cursor across rounds, physical-mount lookup independent of live VG state. */
 	{
@@ -2630,6 +2681,105 @@ int main(void) {
 		assert(native_vg_mount_role(&sys_base) == NATIVE_VG_ROLE_SYS_BASE);
 	}
 
+
+	/* Round-6: physical raw lookup stays on the given mount (no MNT_UNION fallback), keeps MACF,
+	 * vnode_put, build_path flags, retry budget and mount eligibility checks. */
+	{
+		char pb[16];
+		int plen = 0;
+		sys_top.mnt_vnodecovered = &sys_base;
+		sys_top.mnt_kern_flag |= MNTK_PATH_FROM_ID;
+		sys_base.mnt_kern_flag |= MNTK_PATH_FROM_ID;
+		data_mp.mnt_kern_flag |= MNTK_PATH_FROM_ID;
+
+		/* sys_top sibling missing, sys_base has same-numbered unrelated file -> ENOENT, exactly one VGET on sys_top */
+		g_enoent_mount = &sys_top; g_enoent_ino = 0x11ULL;
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_top, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == ENOENT);
+		assert(g_raw_vget_calls == 1);
+		assert(g_raw_vget_log_mount[0] == &sys_top && g_raw_vget_log_ino[0] == 0x11ULL);
+		assert(g_bp_calls == 0);
+		struct vnode top_hl2 = { .v_mount = &sys_top, .ino = 0x10ULL };
+		uint64_t lid = 0x11ULL;
+		assert(sim_fsevents_fsg_step(&top_hl2, &lid) == ENOENT);
+		assert(g_raw_vget_calls == 1 && g_raw_vget_log_mount[0] == &sys_top);
+		g_enoent_mount = NULL; g_enoent_ino = 0;
+
+		/* Normal lookup: MACF checked once, vnode put once, busy/unbusy balanced, flags 0x16 */
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_mac_calls == 1 && g_vnode_puts == 1 && g_bp_calls == 1);
+		assert(g_busy_calls == 1 && g_unbusy_calls == 1);
+		assert(g_bp_last_flags == (BUILDPATH_CHECK_MOVED | BUILDPATH_NO_FIRMLINK)); /* non-suser ctx */
+
+		/* MACF denial: EPERM, no build_path, vnode still put */
+		g_mac_err = EPERM;
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == EPERM);
+		assert(g_mac_calls == 1 && g_bp_calls == 0 && g_vnode_puts == 1);
+		g_mac_err = 0;
+
+		/* EAGAIN once then success: 2 lookups */
+		g_bp_eagain_left = 1;
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_bp_calls == 2 && g_vnode_puts == 2);
+
+		/* Persistent EAGAIN: retry budget 16 -> ENOENT */
+		g_bp_eagain_left = 100;
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == ENOENT);
+		assert(g_bp_calls == 16 && g_vnode_puts == 16);
+		g_bp_eagain_left = 0;
+
+		/* Eligibility: no MNTK_PATH_FROM_ID or unmounting -> ENOENT without VGET */
+		sys_base.mnt_kern_flag &= ~MNTK_PATH_FROM_ID;
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == ENOENT);
+		assert(g_raw_vget_calls == 0);
+		sys_base.mnt_kern_flag |= MNTK_PATH_FROM_ID | MNTK_UNMOUNT;
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 0x11ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == ENOENT);
+		assert(g_raw_vget_calls == 0);
+		sys_base.mnt_kern_flag &= ~MNTK_UNMOUNT;
+
+		/* Physical id 2 always uses VFS_ROOT on the same mount, active or suspended */
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 2ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_raw_vget_calls == 1 && g_raw_vget_log_mount[0] == &sys_base);
+		assert(native_vg_on_unmount_begin(&data_mp));
+		sim_raw_log_reset();
+		assert(native_vg_fsgetpath_raw(NULL, &sys_base, 2ULL, MAXPATHLEN, pb, FSOPT_NOFIRMLINKPATH, &plen) == 0);
+		assert(g_raw_vget_calls == 1 && g_raw_vget_log_mount[0] == &sys_base);
+		/* Suspended member still uses the physical raw helper */
+		assert(native_vg_mount_is_vg_member(&sys_base));
+		lid = 0x11ULL;
+		struct vnode sb_hl2 = { .v_mount = &sys_base, .ino = 0x10ULL };
+		assert(sim_fsevents_fsg_step(&sb_hl2, &lid) == 0);
+		assert(g_fsgetpath_internal_calls == 0 && g_raw_vget_calls == 1 && g_fse_lookup_mount_seen == &sys_base);
+		native_vg_on_unmount_abort(&data_mp);
+
+		/* Non-member mount uses the original fsgetpath_internal() path */
+		struct mount other = { .mnt_vfsstat = { .f_fsid = { .val = { 0x01000077, 26 } } }, .id = 77,
+			.mnt_kern_flag = MNTK_PATH_FROM_ID };
+		struct vnode other_hl = { .v_mount = &other, .ino = 0x10ULL };
+		assert(!native_vg_mount_is_vg_member(&other));
+		lid = 0x11ULL;
+		assert(sim_fsevents_fsg_step(&other_hl, &lid) == 0);
+		assert(g_fsgetpath_internal_calls == 1 && g_raw_vget_calls == 0);
+
+		/* Unsupported va_fileid: stale contents are not read; event inode becomes defined 0 */
+		struct vnode hl_vp3 = { .v_mount = &sys_base, .ino = 0x10ULL };
+		struct vnode_attr va_unsup;
+		g_sim_fs_support_fileid = false;
+		memset(&va_unsup, 0xAB, sizeof(va_unsup));
+		VATTR_INIT(&va_unsup);
+		va_unsup.va_fileid = VATTR_STALE_FILEID;
+		assert(sim_fsevents_first_getattr(&hl_vp3, &va_unsup) == 0);
+		assert(!g_fse_vg_raw_linkid_valid && g_fse_vg_raw_linkid == 0);
+		assert(va_unsup.va_fileid == 0);
+		g_sim_fs_support_fileid = true;
+	}
+
 	/* Round-4 Finding 5 (REAL HUNK). vattr_get_alt_data checks VATTR_IS_SUPPORTED(&lva, va_fileid), NOT vap! */
 	{
 		struct vnode sb_dvp = { .v_mount = &sys_base, .ino = 0x10ULL };
@@ -2710,6 +2860,16 @@ int main(void) {
 		fsid_t s_reuse = {{0}};
 		assert(!native_vg_encode_vattr_snapshot(&sys_base, &va_reuse, false, &s_reuse));
 		assert(!native_vg_vattr_has_data_fsid(&sys_base, &va_reuse));
+	}
+
+	/* Round-6: permanently deactivated VG (active == 0) -> original fsgetpath_internal() path */
+	{
+		native_vg_on_unmount(&data_mp);
+		assert(!native_vg_mount_is_vg_member(&sys_base));
+		struct vnode sb_hl3 = { .v_mount = &sys_base, .ino = 0x10ULL };
+		uint64_t lid = 0x11ULL;
+		assert(sim_fsevents_fsg_step(&sb_hl3, &lid) == 0);
+		assert(g_fsgetpath_internal_calls == 1 && g_raw_vget_calls == 0);
 	}
 
 	free(atomic_load_explicit(&native_vg_ctx_ptr, memory_order_relaxed));
@@ -2813,8 +2973,20 @@ int main(void) {
             run_mutation('mut_fallback', 'orig_linkid = vg_raw_linkid_valid ? vg_raw_linkid : 0;',
                          'orig_linkid = vg_raw_linkid_valid ? vg_raw_linkid : cur->regular_event.ino;')
             # Round-5 important 1: an extra vnode_getattr must be caught by the getattr call counter.
-            run_mutation('mut_extra_getattr', 'vg_raw_linkid = (uint64_t)va.va_fileid;',
-                         'vg_raw_linkid = (uint64_t)va.va_fileid; (void)sim_vnode_getattr(vp, vap, NULL);')
+            run_mutation('mut_extra_getattr', 'vg_raw_linkid = vg_raw_linkid_valid ? (uint64_t)va.va_fileid : 0;',
+                         'vg_raw_linkid = vg_raw_linkid_valid ? (uint64_t)va.va_fileid : 0; (void)sim_vnode_getattr(vp, vap, NULL);')
+            # Round-6 minor 4: reading va_fileid without checking support leaves stale contents in the event.
+            run_mutation('mut_stale_fileid', 'if (!vg_raw_linkid_valid) {', 'if (0) {')
+            # Round-6 important: reintroducing the MNT_UNION fallback must be caught.
+            run_mutation('mut_union', 'vfs_unbusy(mp);\n\n\t/*\n\t * No MNT_UNION fallback',
+                         'if (error == ENOENT && (mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULL) { vfs_unbusy(mp); mp = mp->mnt_vnodecovered; error = VFS_VGET(mp, (ino64_t)raw_objid, &vp, ctx); }\n\tvfs_unbusy(mp);\n\n\t/*\n\t * No MNT_UNION fallback')
+            # Round-6 minor 6: dropping MACF / vnode_put / NO_FIRMLINK / retries must be caught.
+            run_mutation('mut_macf', 'error = mac_vnode_check_fsgetpath(ctx, vp);', 'error = 0;')
+            run_mutation('mut_put', 'vnode_put(vp);\n\n\tif (error) {\n\t\tif (error == EAGAIN) {', '/* no put */\n\n\tif (error) {\n\t\tif (error == EAGAIN) {')
+            run_mutation('mut_nofirm', 'bpflags |= BUILDPATH_NO_FIRMLINK;', ';')
+            run_mutation('mut_retry', 'unsigned int retries = 0x10;', 'unsigned int retries = 0x1;')
+            # Round-6 minor 2: routing non-members through the raw helper must be caught.
+            run_mutation('mut_member', 'if (native_vg_mount_is_vg_member(link_vp->v_mount)) {', 'if (1) {')
             # Round-5 important 2: routing the raw id by live VG state (suspended -> Data) must be caught.
             run_mutation('mut_route', 'native_vg_fsgetpath_raw(ctx, link_vp->v_mount, next_linkid, MAXPATHLEN,',
                          'native_vg_fsgetpath_raw(ctx, link_vp->v_mount, native_vg_mount_role(link_vp->v_mount) != 0 ? native_vg_encode_ino(native_vg_mount_role(link_vp->v_mount), next_linkid) : next_linkid, MAXPATHLEN,')

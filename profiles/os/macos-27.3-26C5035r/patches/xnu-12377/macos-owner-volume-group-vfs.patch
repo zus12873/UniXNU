@@ -337,7 +337,7 @@ index f9c46f2..213d136 100644
  
  			if (fixhardlink) {
 diff --git a/bsd/vfs/vfs_fsevents.c b/bsd/vfs/vfs_fsevents.c
-index 074d92d..dcf11ee 100644
+index 074d92d..5d4ec84 100644
 --- a/bsd/vfs/vfs_fsevents.c
 +++ b/bsd/vfs/vfs_fsevents.c
 @@ -386,6 +386,10 @@ add_fsevent(int type, vfs_context_t ctx, ...)
@@ -351,7 +351,35 @@ index 074d92d..dcf11ee 100644
  	uint64_t          link_parentid = 0;
  	char             *pathbuff = NULL, *path_override = NULL;
  	char              *link_name = NULL;
-@@ -830,6 +834,14 @@ restart:
+@@ -406,14 +410,15 @@ restart:
+ 
+ 	// ignore bogus event types..
+ 	if (type < 0 || type >= FSE_MAX_EVENTS) {
+-		return EINVAL;
++		error = EINVAL;
++		goto drop_link_bufs;
+ 	}
+ 
+ 	// if no one cares about this type of event, bail out
+ 	if (fs_event_type_watchers[type] == 0) {
+ 		va_end(ap);
+ 
+-		return 0;
++		goto drop_link_bufs;
+ 	}
+ 
+ 	now = mach_absolute_time();
+@@ -574,7 +579,8 @@ restart:
+ 			release_pathbuff(pathbuff);
+ 			pathbuff = NULL;
+ 		}
+-		return ENOSPC;
++		error = ENOSPC;
++		goto drop_link_bufs;
+ 	}
+ 
+ 	kfse_init(kfse, type, now, p);
+@@ -830,6 +836,14 @@ restart:
  			}
  
  			VATTR_INIT(&va);
@@ -366,13 +394,17 @@ index 074d92d..dcf11ee 100644
  			VATTR_WANTED(&va, va_fsid);
  			VATTR_WANTED(&va, va_fileid);
  			VATTR_WANTED(&va, va_mode);
-@@ -843,6 +855,15 @@ restart:
+@@ -843,6 +857,19 @@ restart:
  				goto clean_up;
  			}
  
 +#if XNU_TARGET_OS_OSX
-+			vg_raw_linkid = (uint64_t)va.va_fileid;
 +			vg_raw_linkid_valid = VATTR_IS_SUPPORTED(&va, va_fileid);
++			vg_raw_linkid = vg_raw_linkid_valid ? (uint64_t)va.va_fileid : 0;
++			if (!vg_raw_linkid_valid) {
++				/* VATTR_INIT() does not clear va_fileid; give the event a defined inode. */
++				va.va_fileid = 0;
++			}
 +			if (vp->v_mount != NULL) {
 +				extern void native_vg_encode_vattr(mount_t mp, struct vnode_attr *vap, bool realfsid);
 +				native_vg_encode_vattr(vp->v_mount, &va, (va.va_vaflags & VA_REALFSID) != 0);
@@ -382,7 +414,7 @@ index 074d92d..dcf11ee 100644
  			cur->regular_event.dev  = dev = (dev_t)va.va_fsid;
  			cur->regular_event.ino  = (ino64_t)va.va_fileid;
  			cur->regular_event.mode = (int32_t)vnode_vttoif(vnode_vtype(vp)) | va.va_mode;
-@@ -854,11 +875,23 @@ restart:
+@@ -854,11 +881,23 @@ restart:
  					cur->regular_event.mode |= FSE_MODE_LAST_HLINK;
  				}
  				if (orig_linkid == 0) {
@@ -406,22 +438,46 @@ index 074d92d..dcf11ee 100644
  						VATTR_WANTED(&va, va_parentid);
  						VATTR_WANTED(&va, va_name);
  						link_name = zalloc(ZV_NAMEI);
-@@ -1086,7 +1119,22 @@ clean_up:
+@@ -1075,18 +1114,46 @@ clean_up:
+ 					vnode_put(mnt_rootvp);
+ 				}
+ 
++#if !XNU_TARGET_OS_OSX
+ 				int32_t fsid0;
++#endif
+ 				int path_override_len = MAXPATHLEN;
+ 
+ 				// continue resolving hardlink paths if there is a valid next_linkid retrieved
+ 				// file systems not supporting APFSIOC_NEXT_LINK will skip replicating events for sibling hardlinks
+ 				if (iret == 0 && next_linkid != 0) {
++#if !XNU_TARGET_OS_OSX
+ 					fsid0 = link_vp->v_mount->mnt_vfsstat.f_fsid.val[0];
++#endif
+ 					ut->uu_flag |= UT_KERN_RAGE_VNODES;
  					if (!do_cache_reset) {
  						do_cache_reset = true;
  					}
 -					if ((iret = fsgetpath_internal(ctx, fsid0, next_linkid, MAXPATHLEN, path_override, FSOPT_NOFIRMLINKPATH, &path_override_len)) == 0) {
 +#if XNU_TARGET_OS_OSX
 +					/*
-+					 * next_linkid is a physical id on link_vp->v_mount. Resolve it on that
-+					 * mount directly so the lookup never re-reads live VG state (which could
-+					 * change across a forced-unmount abort) and misroute the id.
++					 * next_linkid is a physical id on link_vp->v_mount. For VG member
++					 * mounts (active or merely suspended by a forced unmount) resolve it
++					 * on that mount directly so the lookup never re-reads live VG state
++					 * and misroutes the id. Other mounts, owner-vg-vfs=0 and a permanently
++					 * deactivated VG keep the original fsgetpath_internal() path.
 +					 */
 +					{
++						extern bool native_vg_mount_is_vg_member(mount_t mp);
 +						extern int native_vg_fsgetpath_raw(vfs_context_t ctx, mount_t mp, uint64_t raw_objid,
 +						    vm_size_t bufsize, caddr_t buf, uint32_t options, int *pathlen);
-+						iret = native_vg_fsgetpath_raw(ctx, link_vp->v_mount, next_linkid, MAXPATHLEN,
-+						    path_override, FSOPT_NOFIRMLINKPATH, &path_override_len);
++						if (native_vg_mount_is_vg_member(link_vp->v_mount)) {
++							iret = native_vg_fsgetpath_raw(ctx, link_vp->v_mount, next_linkid, MAXPATHLEN,
++							    path_override, FSOPT_NOFIRMLINKPATH, &path_override_len);
++						} else {
++							int32_t fsid0 = link_vp->v_mount->mnt_vfsstat.f_fsid.val[0];
++							iret = fsgetpath_internal(ctx, fsid0, next_linkid, MAXPATHLEN,
++							    path_override, FSOPT_NOFIRMLINKPATH, &path_override_len);
++						}
 +					}
 +#else
 +					iret = fsgetpath_internal(ctx, fsid0, next_linkid, MAXPATHLEN, path_override, FSOPT_NOFIRMLINKPATH, &path_override_len);
@@ -430,6 +486,25 @@ index 074d92d..dcf11ee 100644
  						orig_linkcount--;
  						ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
  
+@@ -1144,6 +1211,18 @@ clean_up:
+ 	release_event_ref(kfse);
+ 
+ 	return error;
++
++drop_link_bufs:
++	/* Early exits after a sibling-hardlink restart must still free these buffers. */
++	if (link_name) {
++		zfree(ZV_NAMEI, link_name);
++		link_name = NULL;
++	}
++	if (path_override) {
++		release_pathbuff(path_override);
++		path_override = NULL;
++	}
++	return error;
+ }
+ 
+ int
 diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 index 3570c7b..fc126ba 100644
 --- a/bsd/vfs/vfs_lookup.c
@@ -475,7 +550,7 @@ index 3570c7b..fc126ba 100644
  		goto out;
  	}
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
-index c54b8ea..9612cab 100644
+index c54b8ea..1995d26 100644
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -137,6 +137,7 @@
@@ -496,7 +571,7 @@ index c54b8ea..9612cab 100644
  	VATTR_WANTED(&va, va_parentid);
  
  	/* Get the vnode's parent id from the file system. */
-@@ -13769,4 +13773,626 @@ native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap)
+@@ -13769,4 +13773,644 @@ native_owner_root_vfsattr(mount_t mp, vfs_context_t ctx, struct vfs_attr *vap)
  	}
  	vfs_unbusy(dmp);
  }
@@ -729,6 +804,7 @@ index c54b8ea..9612cab 100644
 +uint64_t native_vg_encode_ino(int role, uint64_t raw_ino);
 +uint64_t native_vg_encode_ino_for_mount_uncond(mount_t mp, uint64_t raw_ino);
 +bool native_vg_mounts_same_group(mount_t a, mount_t b);
++bool native_vg_mount_is_vg_member(mount_t mp);
 +bool native_vg_vattr_has_data_fsid(mount_t mp, const struct vnode_attr *vap);
 +bool native_vg_encode_vattr_snapshot(mount_t mp, struct vnode_attr *vap, bool realfsid, fsid_t *out_fsid);
 +void native_vg_encode_vattr(mount_t mp, struct vnode_attr *vap, bool realfsid);
@@ -890,6 +966,23 @@ index c54b8ea..9612cab 100644
 +		return NATIVE_VG_ROLE_SYS_BASE;
 +	}
 +	return NATIVE_VG_ROLE_NONE;
++}
++
++/*
++ * True if mp is one of the VG mounts and the VG is active OR only suspended by
++ * in-flight forced unmounts (active >= 1). Independent of the transient
++ * suspend/abort toggles; false when owner-vg-vfs=0 (no ctx) or after the VG
++ * was permanently deactivated (active == 0), so stale mount addresses can
++ * never match a reused mount.
++ */
++bool
++native_vg_mount_is_vg_member(mount_t mp)
++{
++	struct native_vg_ctx *vg = os_atomic_load(&native_vg_ctx_ptr, acquire);
++	if (__probable(vg == NULL) || mp == NULL || os_atomic_load(&vg->active, acquire) == 0U) {
++		return false;
++	}
++	return native_vg_is_member(vg, mp);
 +}
 +
 +bool
@@ -1124,7 +1217,7 @@ index c54b8ea..9612cab 100644
 +    NULL, 0, sysctl_vfs_owner_vg_vfs, "A", "");
  #endif /* XNU_TARGET_OS_OSX */
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 27bf633..2871bb0 100644
+index 27bf633..f311435 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -3123,6 +3123,14 @@ dounmount(struct mount *mp, int flags, int withref, vfs_context_t ctx)
@@ -1252,7 +1345,7 @@ index 27bf633..2871bb0 100644
  	if (error) {
  		(void)vnode_put(vp);
  		goto out;
-@@ -14668,6 +14751,140 @@ out:
+@@ -14668,6 +14751,119 @@ out:
  	return error;
  }
  
@@ -1270,51 +1363,30 @@ index 27bf633..2871bb0 100644
 +	int error;
 +	vnode_t vp = NULLVP;
 +
++	/*
++	 * Keep the eligibility checks of mount_lookupby_volfsid(): the mount must
++	 * support path-from-id and must not be unmounting.
++	 */
++	if ((mp->mnt_kern_flag & MNTK_UNMOUNT) || !(mp->mnt_kern_flag & MNTK_PATH_FROM_ID)) {
++		return ENOENT;
++	}
++
 +	if (vfs_busy(mp, LK_NOWAIT) != 0) {
 +		return ENOENT;
 +	}
 +
-+#if CONFIG_UNION_MOUNTS
-+native_vg_raw_unionget:
-+#endif /* CONFIG_UNION_MOUNTS */
 +	if (raw_objid == 2) {
-+		struct vfs_attr vfsattr;
-+		int use_vfs_root = TRUE;
-+
-+		VFSATTR_INIT(&vfsattr);
-+		VFSATTR_WANTED(&vfsattr, f_capabilities);
-+		if (vfs_getattr(mp, &vfsattr, vfs_context_kernel()) == 0 &&
-+		    VFSATTR_IS_SUPPORTED(&vfsattr, f_capabilities)) {
-+			if ((vfsattr.f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_VOL_GROUPS) &&
-+			    (vfsattr.f_capabilities.valid[VOL_CAPABILITIES_FORMAT] & VOL_CAP_FMT_VOL_GROUPS)) {
-+				use_vfs_root = FALSE;
-+			}
-+		}
-+
-+		if (use_vfs_root) {
-+			error = VFS_ROOT(mp, &vp, ctx);
-+		} else {
-+			error = VFS_VGET(mp, (ino64_t)raw_objid, &vp, ctx);
-+		}
++		/* Physical root id on this mount; never consult VG-dependent capabilities. */
++		error = VFS_ROOT(mp, &vp, ctx);
 +	} else {
 +		error = VFS_VGET(mp, (ino64_t)raw_objid, &vp, ctx);
 +	}
-+
-+#if CONFIG_UNION_MOUNTS
-+	if (error == ENOENT && (mp->mnt_flag & MNT_UNION)) {
-+		struct mount *tmp = mp;
-+		mp = vnode_mount(tmp->mnt_vnodecovered);
-+		vfs_unbusy(tmp);
-+		if (mp != NULL && vfs_busy(mp, LK_NOWAIT) == 0) {
-+			goto native_vg_raw_unionget;
-+		}
-+	} else {
-+		vfs_unbusy(mp);
-+	}
-+#else
 +	vfs_unbusy(mp);
-+#endif /* CONFIG_UNION_MOUNTS */
 +
++	/*
++	 * No MNT_UNION fallback: raw_objid belongs to mp. If it is gone (ENOENT),
++	 * a same-numbered file on the covered mount must never be substituted.
++	 */
 +	if (!error) {
 +		*vpp = vp;
 +	}
