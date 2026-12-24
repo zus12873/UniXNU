@@ -274,9 +274,20 @@ def build(ctx, kernel=None):
         if not install.get('confirm') or not titles or len(titles) != len(extra):
             raise Error('board.toml [payload.install] needs confirm and equally long confirm_titles and confirm_args')
         # The second boot menu entry: the same kernel and seed behind a confirmation whose choices add a boot argument (for example the Data reset).
+        # The fresh-install entry may carry its own boot arguments on top of the shared line: an argument whose name the
+        # entry already has takes that place (as --kernel-arg does), any other is appended.
+        install_arguments = arguments
+        install_extra = install.get('kernel_args', [])
+        if (not isinstance(install_extra, list) or
+                any(not isinstance(item, str) or not item or any(c in item for c in ' \t\r\n"') for item in install_extra)):
+            raise Error('board.toml [payload.install] kernel_args must be an array of boot arguments without spaces or quotes')
+        if install_extra:
+            install_names = {item.split('=', 1)[0] for item in install_extra}
+            install_arguments = [item for item in arguments if item.split('=', 1)[0] not in install_names] + install_extra
+        install_line = check_args(install_arguments)
         config += (f'[[entry]]\nid = "install"\ntitle = {json.dumps(install.get("title", "Install and boot"))}\n'
                    f'confirm = {json.dumps(install["confirm"])}\nconfirm_titles = {json.dumps(titles)}\nconfirm_args = {json.dumps(extra)}\n'
-                   f'type = "xnu"\npath = "Payloads/kernel.macho"\n{initrd}args = "{line}"\n')
+                   f'type = "xnu"\npath = "Payloads/kernel.macho"\n{initrd}args = "{install_line}"\n')
     # A loaded configuration replaces the built-in menu (UniXNULib Config.c) and with it that menu's Restart and Power off.
     config += ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
                '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n')
