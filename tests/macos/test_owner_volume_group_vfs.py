@@ -456,7 +456,8 @@ class OwnerVolumeGroupVfsTest(unittest.TestCase):
             'vg_role == 1 || vg_role == 2',
             'native_vg_rewrite_dirent64_buf(vg_kbuf, nread, vg_role);',
             'native_vg_encode_vattr(',
-            'native_vg_pack_data_fsid(',
+            'native_vg_encode_vattr_snapshot(',
+            'kalloc_data_tag(',
             'mount_t pack_mp = is_realdev ?',
             '(needsrealdev != 0 || native_vg_mount_role(vp->v_mount) == 0)',
             'native_vg_vget(',
@@ -482,6 +483,8 @@ class OwnerVolumeGroupVfsTest(unittest.TestCase):
         self.assertNotIn('mount_t', ctx_body)
         self.assertNotIn('struct mount', ctx_body)
         self.assertNotIn('panic(', added)
+        self.assertNotIn('kalloc_data(', added, 'use kalloc_data_tag() to avoid 32 B __DATA,__data site overhead')
+        self.assertNotIn('unmount_callback(', diff_body, 'dounmount() must be the single unmount authority')
 
         # Verify every unified diff hunk header matches exact old/new line counts and offsets.
         diff_lines = diff_body.splitlines()
@@ -534,35 +537,121 @@ class OwnerVolumeGroupVfsTest(unittest.TestCase):
         self.assertGreaterEqual(hunk_count, 10)
 
     def test_arm64e_core_segment_budget(self):
-        core_src = extract_core_c()
+        full_vg = extract_full_vfs_subr_vg()
         src = (
-            '#include <stdatomic.h>\n'
-            + HOST_C_PREFIX
-            + '\n'
-            + core_src
-            + r'''
-static void * _Atomic test_ctx_ptr;
-static const char test_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
-    "%u vget=%llu dirent=%llu anom=%llu";
+            r"""
+#include <errno.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/queue.h>
 
-uint64_t keep_encode(enum native_vg_role r, uint64_t ino, bool *a) {
-	return native_vg_encode_ino_pure(r, ino, a);
-}
-int keep_decode(enum native_vg_role lr, uint64_t id, int rf, enum native_vg_role *tr, uint64_t *ri, bool *ur) {
-	return native_vg_decode_route(lr, id, rf, tr, ri, ur);
-}
-size_t keep_rewrite(void *b, size_t n, enum native_vg_role r, uint64_t *rw, uint64_t *an) {
-	return native_vg_rewrite_direntries64(b, n, r, rw, an);
-}
-const char *keep_meta(void **out) {
-	*out = atomic_load_explicit(&test_ctx_ptr, memory_order_acquire);
-	return test_fmt;
-}
-'''
+#define MAXPATHLEN 1024
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#ifndef __probable
+#define __probable(x)   __builtin_expect(!!(x), 1)
+#endif
+#ifndef __improbable
+#define __improbable(x) __builtin_expect(!!(x), 0)
+#endif
+
+#define MNTK_UNMOUNT 0x01000000U
+#define MNT_LDEAD    0x00000020U
+#define MNT_LUNMOUNT 0x00000002U
+#define LK_NOWAIT    0x00000010
+#define Z_WAITOK     0x0000
+#define Z_ZERO       0x0004
+#define VM_KERN_MEMORY_FILE 12
+#define VM_KERN_MEMORY_FILE 12
+
+typedef int64_t ino64_t;
+typedef struct { int32_t val[2]; } fsid_t;
+typedef struct vnode *vnode_t;
+typedef struct mount *mount_t;
+struct vfs_context { int dummy; };
+typedef struct vfs_context *vfs_context_t;
+
+struct direntry {
+	uint64_t d_ino;
+	uint64_t d_seekoff;
+	uint16_t d_reclen;
+	uint16_t d_namlen;
+	uint8_t  d_type;
+	char     d_name[MAXPATHLEN];
+};
+struct vfsstatfs { fsid_t f_fsid; };
+struct mount {
+	TAILQ_ENTRY(mount) mnt_list;
+	struct vfsstatfs mnt_vfsstat;
+	uint32_t mnt_kern_flag;
+	uint32_t mnt_lflag;
+};
+struct vnode_attr {
+	uint64_t va_active;
+	uint64_t va_supported;
+	uint64_t va_fileid;
+	uint64_t va_linkid;
+	uint64_t va_parentid;
+	uint32_t va_fsid;
+	fsid_t   va_fsid64;
+	uint32_t va_devid;
+};
+#define VNODE_ATTR_va_fileid   (1ULL << 0)
+#define VNODE_ATTR_va_linkid   (1ULL << 1)
+#define VNODE_ATTR_va_parentid (1ULL << 2)
+#define VNODE_ATTR_va_fsid     (1ULL << 3)
+#define VNODE_ATTR_va_fsid64   (1ULL << 4)
+#define VNODE_ATTR_va_devid    (1ULL << 5)
+#define VATTR_IS_ACTIVE(v, a)    (((v)->va_active & VNODE_ATTR_ ## a) != 0)
+#define VATTR_IS_SUPPORTED(v, a) (((v)->va_supported & VNODE_ATTR_ ## a) != 0)
+#define VATTR_RETURN(v, a, x)    do { (v)->a = (x); (v)->va_supported |= VNODE_ATTR_ ## a; } while (0)
+
+#define os_atomic_load(p, m)        atomic_load_explicit((p), memory_order_acquire)
+#define os_atomic_store(p, v, m)    atomic_store_explicit((p), (v), memory_order_release)
+#define os_atomic_inc(p, m)         atomic_fetch_add_explicit((p), 1ULL, memory_order_relaxed)
+#define os_atomic_add(p, v, m)      atomic_fetch_add_explicit((p), (v), memory_order_relaxed)
+#define os_atomic_cmpxchg(p, e, v, m) ({ \
+	__typeof__(e) __e = (e); \
+	atomic_compare_exchange_strong_explicit((p), &__e, (v), memory_order_acq_rel, memory_order_acquire); \
+})
+
+#define TUNABLE(t, v, k, d) const t v __attribute__((section("__DATA_CONST,__const"))) = (d)
+struct sysctl_oid { int dummy; };
+struct sysctl_req { int dummy; };
+extern int SYSCTL_OUT(struct sysctl_req *req, const void *buf, size_t len);
+#define SYSCTL_PROC(p, n, name, k, a1, a2, fn, fmt, desc) \
+	int (*const keep_sysctl_##name)(struct sysctl_oid *, void *, int, struct sysctl_req *) \
+	    __attribute__((section("__DATA_CONST,__const"))) = (fn)
+
+/* Realistic XNU kalloc_data() trap: emits a 32-byte __DATA,__data site if accidentally called. */
+extern void *__kalloc_data_ext(size_t sz, int fl, int tag);
+#define kalloc_data_tag(sz, fl, tag) __kalloc_data_ext((sz), (fl), (tag))
+#define kalloc_data(sz, fl) ({ \
+	static uint64_t __site[4] = { 1, 2, 3, 4 }; \
+	__kalloc_data_ext((sz), (fl), (int)__site[0]); \
+})
+
+extern TAILQ_HEAD(, mount) mountlist;
+extern void mount_list_lock(void);
+extern void mount_list_unlock(void);
+extern int mount_iterref(mount_t mp, int locked);
+extern void mount_iterdrop(mount_t mp);
+extern int vfs_busy(mount_t mp, int flags);
+extern void vfs_unbusy(mount_t mp);
+extern int VFS_ROOT(mount_t mp, vnode_t *vpp, vfs_context_t ctx);
+extern int VFS_VGET(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx);
+"""
+            + '\n'
+            + full_vg
         )
         with tempfile.TemporaryDirectory(prefix='vg-vfs-size-') as td:
-            c_path = Path(td) / 'vg_core.c'
-            o_path = Path(td) / 'vg_core.o'
+            c_path = Path(td) / 'vg_full.c'
+            o_path = Path(td) / 'vg_full.o'
             c_path.write_text(src)
             subprocess.run(
                 [
@@ -585,7 +674,9 @@ const char *keep_meta(void **out) {
         for m in re.finditer(r'Section \(([^,]+),\s*([^)]+)\):\s*(\d+)', size_out):
             sections[(m.group(1).strip(), m.group(2).strip())] = int(m.group(3))
 
+        data_data = sections.get(('__DATA', '__data'), 0)
         data_bytes = sum(v for (seg, _), v in sections.items() if seg == '__DATA')
+        self.assertEqual(data_data, 0, f'expected 0 B in __DATA,__data, got {data_data} B:\n{size_out}')
         self.assertLessEqual(data_bytes, 8, f'expected <= 8 B in __DATA, got {data_bytes} B:\n{size_out}')
         self.assertEqual(sections.get(('__TEXT', '__cstring'), 0), 0, f'expected 0 B in __TEXT,__cstring:\n{size_out}')
         self.assertGreater(sections.get(('__DATA_CONST', '__const'), 0), 0)
@@ -647,11 +738,13 @@ const char *keep_meta(void **out) {
 #define LK_NOWAIT    0x00000010
 #define Z_WAITOK     0x0000
 #define Z_ZERO       0x0004
+#define VM_KERN_MEMORY_FILE 12
 
 typedef int64_t ino64_t;
 typedef struct { int32_t val[2]; } fsid_t;
 typedef struct vnode *vnode_t;
 typedef struct mount *mount_t;
+struct vfs_context { int dummy; };
 typedef struct vfs_context *vfs_context_t;
 
 struct direntry {
@@ -726,8 +819,9 @@ static int g_kalloc_cnt = 0;
 static bool g_kalloc_fail = false;
 static struct vnode g_res_vp;
 
-static void *kalloc_data(size_t sz, int fl) {
+static void *kalloc_data_tag(size_t sz, int fl, int tag) {
 	(void)fl;
+	(void)tag;
 	if (g_kalloc_fail) return NULL;
 	g_kalloc_cnt++;
 	return calloc(1, sz);
@@ -1087,6 +1181,509 @@ int main(void) {
             self.assertEqual(run.returncode, 0, f'run failed:\n{run.stderr}')
             self.assertIn('PASS: owner-vg-vfs runtime state machine', run.stdout)
 
+
+    def test_host_callsite_paths_and_mt_cas_asan_ubsan(self):
+        """Extract actual dounmount() and getdirentries_common() hunks from the patch and execute
+        them against mocked VFS_UNMOUNT/vflush/copyout/union traversal + real pthread CAS contention."""
+        full_vg = extract_full_vfs_subr_vg()
+        patch_text = PATCH.read_text()
+        sys_start = patch_text.index('diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c')
+        sys_next = patch_text.find('diff --git ', sys_start + 1)
+        sys_section = patch_text[sys_start:sys_next] if sys_next != -1 else patch_text[sys_start:]
+
+        def extract_added_hunk(marker: str) -> str:
+            hunks = sys_section.split('\n@@ ')
+            for h in hunks[1:]:
+                if marker in h:
+                    out = []
+                    for ln in h.splitlines()[1:]:
+                        if ln.startswith('+') and not ln.startswith('+++'):
+                            out.append(ln[1:])
+                        elif ln.startswith(' '):
+                            if ln[1:].strip() in ('#if CONFIG_TRIGGERS', '#endif /* MAC */'):
+                                continue
+                            out.append(ln[1:])
+                    return '\n'.join(out) + '\n'
+            raise AssertionError(f'missing hunk for {marker}')
+
+        hunk_dounmount_begin = extract_added_hunk('native_vg_on_unmount_begin')
+        hunk_dounmount_body = extract_added_hunk('native_vg_on_unmount_abort')
+        hunk_dirent_pre = extract_added_hunk('vg_role == 1 || vg_role == 2')
+        hunk_dirent_post = extract_added_hunk('native_vg_rewrite_dirent64_buf(vg_kbuf, nread, vg_role)')
+
+        harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/queue.h>
+
+#define XNU_TARGET_OS_OSX 1
+#define MAXPATHLEN 1024
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#ifndef __probable
+#define __probable(x)   __builtin_expect(!!(x), 1)
+#endif
+#ifndef __improbable
+#define __improbable(x) __builtin_expect(!!(x), 0)
+#endif
+
+#define MNTK_UNMOUNT 0x01000000U
+#define MNT_LDEAD    0x00000020U
+#define MNT_LUNMOUNT 0x00000002U
+#define MNT_LFORCE   0x00000008U
+#define MNT_UNION    0x00000020U
+#define MNT_FORCE    0x00080000
+#define LK_NOWAIT    0x00000010
+#define Z_WAITOK     0x0000
+#define Z_ZERO       0x0004
+#define VM_KERN_MEMORY_FILE 12
+#define VNODE_READDIR_EXTENDED 0x0001
+#define UIO_SYSSPACE 2
+#define UIO_USERSPACE64 1
+#define UIO_READ 0
+#define kIOMountChangeUnmount 1
+
+typedef int64_t ino64_t;
+typedef struct { int32_t val[2]; } fsid_t;
+typedef struct vnode *vnode_t;
+typedef struct mount *mount_t;
+struct vfs_context { int dummy; };
+typedef struct vfs_context *vfs_context_t;
+typedef struct uio_sim *uio_t;
+
+
+struct direntry {
+	uint64_t d_ino;
+	uint64_t d_seekoff;
+	uint16_t d_reclen;
+	uint16_t d_namlen;
+	uint8_t  d_type;
+	char     d_name[MAXPATHLEN];
+};
+struct vfsstatfs { fsid_t f_fsid; };
+struct mount {
+	TAILQ_ENTRY(mount) mnt_list;
+	struct vfsstatfs mnt_vfsstat;
+	uint32_t mnt_flag;
+	uint32_t mnt_kern_flag;
+	uint32_t mnt_lflag;
+	int id;
+};
+struct vnode {
+	mount_t v_mount;
+	uint64_t ino;
+	bool is_root;
+	vnode_t union_below;
+	const uint8_t *dirent_data;
+	size_t dirent_len;
+	bool dirent_eof_returned;
+};
+struct vnode_attr {
+	uint64_t va_active;
+	uint64_t va_supported;
+	uint64_t va_fileid;
+	uint64_t va_linkid;
+	uint64_t va_parentid;
+	uint32_t va_fsid;
+	fsid_t   va_fsid64;
+	uint32_t va_devid;
+};
+
+#define VNODE_ATTR_va_fileid   (1ULL << 0)
+#define VNODE_ATTR_va_linkid   (1ULL << 1)
+#define VNODE_ATTR_va_parentid (1ULL << 2)
+#define VNODE_ATTR_va_fsid     (1ULL << 3)
+#define VNODE_ATTR_va_fsid64   (1ULL << 4)
+#define VNODE_ATTR_va_devid    (1ULL << 5)
+#define VATTR_IS_ACTIVE(v, a)    (((v)->va_active & VNODE_ATTR_ ## a) != 0)
+#define VATTR_IS_SUPPORTED(v, a) (((v)->va_supported & VNODE_ATTR_ ## a) != 0)
+#define VATTR_RETURN(v, a, x)    do { (v)->a = (x); (v)->va_supported |= VNODE_ATTR_ ## a; } while (0)
+
+#define os_atomic_load(p, m)        atomic_load_explicit((p), memory_order_acquire)
+#define os_atomic_store(p, v, m)    atomic_store_explicit((p), (v), memory_order_release)
+#define os_atomic_inc(p, m)         atomic_fetch_add_explicit((p), 1ULL, memory_order_relaxed)
+#define os_atomic_add(p, v, m)      atomic_fetch_add_explicit((p), (v), memory_order_relaxed)
+#define os_atomic_cmpxchg(p, e, v, m) ({ \
+	__typeof__(e) __e = (e); \
+	atomic_compare_exchange_strong_explicit((p), &__e, (v), memory_order_acq_rel, memory_order_acquire); \
+})
+
+#define TUNABLE(t, v, k, d) t v = (d)
+struct sysctl_oid { int dummy; };
+struct sysctl_req { char out[128]; size_t outlen; };
+#define SYSCTL_OUT(req, buf, len) ({ \
+	size_t __n = (len) < sizeof((req)->out) ? (len) : sizeof((req)->out); \
+	memcpy((req)->out, (buf), __n); \
+	(req)->outlen = __n; \
+	0; \
+})
+#define SYSCTL_PROC(p, n, name, k, a1, a2, fn, fmt, desc) \
+	static int (*const g_sysctl_handler)(struct sysctl_oid *, void *, int, struct sysctl_req *) = (fn)
+
+static TAILQ_HEAD(, mount) mountlist = TAILQ_HEAD_INITIALIZER(mountlist);
+static int g_kalloc_tag_cnt = 0;
+static int g_kfree_cnt = 0;
+static int g_vfs_unmount_err = 0;
+static int g_vfs_unmount_active_seen = -1;
+static int g_dounmount_entry_ebusy = 0;
+static int g_vfs_nummntops = 0;
+static struct vnode g_res_vp;
+
+static void *kalloc_data_tag(size_t sz, int fl, int tag) {
+	(void)fl;
+	assert(tag == VM_KERN_MEMORY_FILE);
+	g_kalloc_tag_cnt++;
+	return calloc(1, sz);
+}
+static void kfree_data(void *p, size_t sz) {
+	(void)sz;
+	g_kfree_cnt++;
+	free(p);
+}
+static void mount_list_lock(void) {}
+static void mount_list_unlock(void) {}
+static int mount_iterref(mount_t mp, int locked) { (void)mp; (void)locked; return 0; }
+static void mount_iterdrop(mount_t mp) { (void)mp; }
+static int vfs_busy(mount_t mp, int flags) { (void)mp; (void)flags; return 0; }
+static void vfs_unbusy(mount_t mp) { (void)mp; }
+static int VFS_ROOT(mount_t mp, vnode_t *vpp, vfs_context_t ctx) {
+	(void)ctx;
+	g_res_vp = (struct vnode){ .v_mount = mp, .ino = 2, .is_root = true };
+	*vpp = &g_res_vp;
+	return 0;
+}
+static int VFS_VGET(mount_t mp, ino64_t ino, vnode_t *vpp, vfs_context_t ctx) {
+	(void)ctx;
+	g_res_vp = (struct vnode){ .v_mount = mp, .ino = (uint64_t)ino, .is_root = false };
+	*vpp = &g_res_vp;
+	return 0;
+}
+""" + '\n' + full_vg + r"""
+static void IOBSDMountChange(mount_t mp, int ev) { (void)mp; (void)ev; }
+static void mount_iterreset(mount_t mp) { (void)mp; }
+static void mount_lock(mount_t mp) { (void)mp; }
+static void OSAddAtomic(int delta, int *val) { *val += delta; }
+static int VFS_UNMOUNT(mount_t mp, int flags, vfs_context_t ctx) {
+	(void)mp; (void)flags; (void)ctx;
+	struct sysctl_req req;
+	memset(&req, 0, sizeof(req));
+	g_sysctl_handler(NULL, NULL, 0, &req);
+	g_vfs_unmount_active_seen = (req.out[0] == '1') ? 1 : 0;
+	return g_vfs_unmount_err;
+}
+
+/* Real dounmount() control flow using the VERBATIM patched hunks from bsd/vfs/vfs_syscalls.c */
+static int sim_dounmount(struct mount *mp, int flags, int withref, vfs_context_t ctx) {
+	(void)withref;
+	if (g_dounmount_entry_ebusy) {
+		return EBUSY;
+	}
+	int forcedunmount = (flags & MNT_FORCE) ? 1 : 0;
+	int error = 0;
+	mp->mnt_kern_flag |= MNTK_UNMOUNT;
+	mp->mnt_lflag |= MNT_LUNMOUNT;
+	if (forcedunmount) {
+		mp->mnt_lflag |= MNT_LFORCE;
+	}
+	{
+		{
+""" + hunk_dounmount_begin + r"""
+	int vfs_nummntops = 0;
+""" + hunk_dounmount_body + r"""
+	g_vfs_nummntops += vfs_nummntops;
+out:
+	return error;
+}
+
+/* Real unmount_callback() control flow: NO premature native_vg_on_unmount()! */
+static int sim_unmount_callback(mount_t mp) {
+	return sim_dounmount(mp, MNT_FORCE, 1, NULL);
+}
+
+/* Real getdirentries_common() control flow using the VERBATIM patched hunks from bsd/vfs/vfs_syscalls.c */
+struct uio_sim {
+	void *buf;
+	size_t len;
+	user_ssize_t resid;
+	int64_t offset;
+	int spacetype;
+};
+struct fileglob_sim { int64_t fg_offset; };
+struct fileproc_sim { struct fileglob_sim *fp_glob; };
+
+static uio_t uio_createwithbuffer(int n, int64_t off, int spacetype, int rw, void *buf, size_t bsz) {
+	(void)n; (void)rw;
+	assert(bsz >= sizeof(struct uio_sim));
+	uio_t u = (uio_t)buf;
+	memset(u, 0, sizeof(*u));
+	u->offset = off;
+	u->spacetype = spacetype;
+	return u;
+}
+static void uio_addiov(uio_t u, user_addr_t base, size_t len) {
+	u->buf = (void *)base;
+	u->len = len;
+	u->resid = (user_ssize_t)len;
+}
+static user_ssize_t uio_resid(uio_t u) { return u->resid; }
+static int64_t uio_offset(uio_t u) { return u->offset; }
+static int vnode_put(vnode_t vp) { (void)vp; return 0; }
+static int copyout(const void *kaddr, user_addr_t uaddr, size_t len) {
+	memcpy((void *)uaddr, kaddr, len);
+	return 0;
+}
+static int vnode_readdir64(vnode_t vp, uio_t auio, int flags, int *eofflag, int *numdirent, vfs_context_t ctx) {
+	(void)flags; (void)numdirent; (void)ctx;
+	if (vp->dirent_len == 0 || vp->dirent_eof_returned) {
+		*eofflag = 1;
+		return 0;
+	}
+	assert(vp->dirent_len <= auio->len);
+	memcpy(auio->buf, vp->dirent_data, vp->dirent_len);
+	auio->resid = (user_ssize_t)(auio->len - vp->dirent_len);
+	auio->offset += (int64_t)vp->dirent_len;
+	vp->dirent_eof_returned = true;
+	*eofflag = 0;
+	return 0;
+}
+static int VNOP_READDIR(vnode_t vp, uio_t auio, int flags, int *eofflag, int *numdirent, vfs_context_t ctx) {
+	return vnode_readdir64(vp, auio, flags, eofflag, numdirent, ctx);
+}
+
+static int sim_getdirentries_common(vnode_t vp, user_addr_t bufp, user_size_t bufsize,
+    ssize_t *bytesread, int *eofflag, int flags) {
+	struct fileglob_sim fg = { .fg_offset = 0 };
+	struct fileproc_sim fp_s = { .fp_glob = &fg };
+	struct fileproc_sim *fp = &fp_s;
+	int spacetype = UIO_USERSPACE64;
+	char uio_buf[sizeof(struct uio_sim)];
+	uio_t auio = NULL;
+	struct vfs_context context = { 0 };
+	int numdirent = 0;
+	int error = 0;
+	int64_t loff = 0;
+unionread:
+""" + hunk_dirent_pre + "\t} else {\n" + hunk_dirent_post + "\t}\n" + r"""
+	if ((user_ssize_t)bufsize == uio_resid(auio) &&
+	    (vp->v_mount->mnt_flag & MNT_UNION) && vp->union_below != NULL) {
+		vp = vp->union_below;
+		goto unionread;
+	}
+	*bytesread = (ssize_t)(bufsize - (size_t)uio_resid(auio));
+out:
+	return error;
+}
+
+static size_t pack_de(uint8_t *buf, size_t off, uint64_t ino, const char *name) {
+	struct direntry d;
+	memset(&d, 0, sizeof(d));
+	size_t nlen = strlen(name);
+	d.d_ino = ino;
+	d.d_seekoff = off + 1;
+	d.d_namlen = (uint16_t)nlen;
+	d.d_type = 8;
+	memcpy(d.d_name, name, nlen + 1);
+	d.d_reclen = (uint16_t)((offsetof(struct direntry, d_name) + nlen + 1 + 7) & ~7ULL);
+	memcpy(buf + off, &d, d.d_reclen);
+	return off + d.d_reclen;
+}
+
+/* Multi-threaded CAS contention + snapshot consistency worker state */
+static struct mount *g_mt_data, *g_mt_base;
+static _Atomic bool g_mt_stop;
+static _Atomic uint64_t g_mt_snap_checks;
+
+static void *mt_unmount_worker(void *arg) {
+	mount_t mp = (mount_t)arg;
+	for (int i = 0; i < 4000; i++) {
+		if (native_vg_on_unmount_begin(mp)) {
+			native_vg_on_unmount_abort(mp);
+		}
+	}
+	return NULL;
+}
+
+static void *mt_reader_worker(void *arg) {
+	(void)arg;
+	while (!atomic_load_explicit(&g_mt_stop, memory_order_acquire)) {
+		struct vnode_attr va = {
+			.va_active = VNODE_ATTR_va_fileid | VNODE_ATTR_va_fsid,
+			.va_supported = VNODE_ATTR_va_fileid | VNODE_ATTR_va_fsid,
+			.va_fileid = 0x123ULL,
+			.va_fsid = 0x01000011U,
+		};
+		fsid_t out_fsid = {{0}};
+		bool applied = native_vg_encode_vattr_snapshot(g_mt_base, &va, false, &out_fsid);
+		if (applied) {
+			/* Inode and fsid MUST both be encoded -- never mixed! */
+			assert(va.va_fileid == 0x0FFFFFFD00000123ULL);
+			assert(va.va_fsid == 0x01000012U);
+			assert(out_fsid.val[0] == 0x01000012);
+		} else {
+			/* Inode and fsid MUST both be raw -- never mixed! */
+			assert(va.va_fileid == 0x123ULL);
+			assert(va.va_fsid == 0x01000011U);
+		}
+		atomic_fetch_add_explicit(&g_mt_snap_checks, 1ULL, memory_order_relaxed);
+	}
+	return NULL;
+}
+
+int main(void) {
+	struct mount sys_top  = { .mnt_vfsstat = { .f_fsid = { .val = { 0x01000010, 26 } } }, .mnt_flag = MNT_UNION, .id = 1 };
+	struct mount sys_base = { .mnt_vfsstat = { .f_fsid = { .val = { 0x01000011, 26 } } }, .id = 2 };
+	struct mount data_mp  = { .mnt_vfsstat = { .f_fsid = { .val = { 0x01000012, 26 } } }, .id = 3 };
+	TAILQ_INSERT_TAIL(&mountlist, &sys_top, mnt_list);
+	TAILQ_INSERT_TAIL(&mountlist, &sys_base, mnt_list);
+	TAILQ_INSERT_TAIL(&mountlist, &data_mp, mnt_list);
+
+	native_owner_vg_vfs = 1;
+	assert(native_vg_vfs_activate(&sys_top, &sys_base, &data_mp));
+
+	/* A. Real dounmount() MNT_FORCE failure with goto out: must suspend during VFS_UNMOUNT and restore after! */
+	g_vfs_unmount_err = EBUSY;
+	g_vfs_unmount_active_seen = -1;
+	assert(sim_dounmount(&data_mp, MNT_FORCE, 1, NULL) == EBUSY);
+	assert(g_vfs_unmount_active_seen == 0);
+	assert(native_vg_mount_role(&data_mp) == NATIVE_VG_ROLE_DATA);
+	assert(native_vg_mount_role(&sys_base) == NATIVE_VG_ROLE_SYS_BASE);
+	assert((data_mp.mnt_lflag & (MNT_LUNMOUNT | MNT_LFORCE)) == 0);
+
+	/* B. unmount_callback() failure at entry (EBUSY) and in VFS_UNMOUNT: must NOT prematurely zero active! */
+	g_dounmount_entry_ebusy = 1;
+	assert(sim_unmount_callback(&sys_base) == EBUSY);
+	assert(native_vg_mount_role(&sys_base) == NATIVE_VG_ROLE_SYS_BASE);
+	g_dounmount_entry_ebusy = 0;
+
+	g_vfs_unmount_err = EBUSY;
+	assert(sim_unmount_callback(&sys_base) == EBUSY);
+	assert(native_vg_mount_role(&sys_base) == NATIVE_VG_ROLE_SYS_BASE);
+
+	/* Retry succeeds -> permanently deactivated. */
+	g_vfs_unmount_err = 0;
+	assert(sim_unmount_callback(&sys_base) == 0);
+	assert(native_vg_mount_role(&sys_base) == 0);
+	assert(native_vg_mount_role(&data_mp) == 0);
+
+	/* C. Real getdirentries_common() call-site: direct sys_base + union sys_top -> sys_base traversal! */
+	assert(native_vg_vfs_activate(&sys_top, &sys_base, &data_mp));
+	uint8_t raw_sb[512];
+	size_t off = 0;
+	size_t p0 = off; off = pack_de(raw_sb, off, 2ULL, ".");
+	size_t p1 = off; off = pack_de(raw_sb, off, 1ULL, "low1");
+	size_t p2 = off; off = pack_de(raw_sb, off, 0x10ULL, "low10");
+	size_t p3 = off; off = pack_de(raw_sb, off, 0xFFFFFFFFULL, "lowff");
+	size_t p4 = off; off = pack_de(raw_sb, off, 0x0FFFFFFF00000019ULL, "nat19");
+
+	struct vnode sb_dir = { .v_mount = &sys_base, .dirent_data = raw_sb, .dirent_len = off };
+	uint8_t uout[512];
+	ssize_t nbytes = 0;
+	int eof = 0;
+	assert(sim_getdirentries_common(&sb_dir, CAST_USER_ADDR_T(uout), sizeof(uout), &nbytes, &eof, VNODE_READDIR_EXTENDED) == 0);
+	assert((size_t)nbytes == off);
+	const struct { size_t pos; uint64_t exp; } exp_sb[] = {
+		{ p0, 2ULL },
+		{ p1, 0x0FFFFFFD00000001ULL },
+		{ p2, 0x0FFFFFFD00000010ULL },
+		{ p3, 0x0FFFFFFDFFFFFFFFULL },
+		{ p4, 0x0FFFFFFF00000019ULL },
+	};
+	for (size_t i = 0; i < 5; i++) {
+		uint64_t got = 0;
+		memcpy(&got, uout + exp_sb[i].pos + offsetof(struct direntry, d_ino), sizeof(got));
+		assert(got == exp_sb[i].exp);
+	}
+
+	/* Union traversal: upper sys_top returns EOF (0 bytes) -> goto unionread on lower sys_base! */
+	sb_dir.dirent_eof_returned = false;
+	struct vnode top_dir = { .v_mount = &sys_top, .union_below = &sb_dir, .dirent_data = NULL, .dirent_len = 0 };
+	memset(uout, 0, sizeof(uout));
+	nbytes = 0;
+	assert(sim_getdirentries_common(&top_dir, CAST_USER_ADDR_T(uout), sizeof(uout), &nbytes, &eof, VNODE_READDIR_EXTENDED) == 0);
+	assert((size_t)nbytes == off);
+	for (size_t i = 0; i < 5; i++) {
+		uint64_t got = 0;
+		memcpy(&got, uout + exp_sb[i].pos + offsetof(struct direntry, d_ino), sizeof(got));
+		assert(got == exp_sb[i].exp);
+	}
+
+	/* data_mp must NOT allocate a bounce buffer */
+	int kalloc_before = g_kalloc_tag_cnt;
+	struct vnode data_dir = { .v_mount = &data_mp, .dirent_data = raw_sb, .dirent_len = off };
+	assert(sim_getdirentries_common(&data_dir, CAST_USER_ADDR_T(uout), sizeof(uout), &nbytes, &eof, VNODE_READDIR_EXTENDED) == 0);
+	assert(g_kalloc_tag_cnt == kalloc_before);
+
+	/* D. Snapshot consistency across Case D (vnode_getattr active -> unmount suspends -> pack_internal) */
+	struct vnode_attr va_d = {
+		.va_active = VNODE_ATTR_va_fileid | VNODE_ATTR_va_fsid,
+		.va_supported = VNODE_ATTR_va_fileid | VNODE_ATTR_va_fsid,
+		.va_fileid = 0x42ULL,
+		.va_fsid = 0x01000011U,
+	};
+	native_vg_encode_vattr(&sys_base, &va_d, false);
+	assert(va_d.va_fileid == 0x0FFFFFFD00000042ULL && va_d.va_fsid == 0x01000012U);
+	assert(native_vg_on_unmount_begin(&data_mp));
+	fsid_t snap_fsid = {{0}};
+	assert(native_vg_encode_vattr_snapshot(&sys_base, &va_d, false, &snap_fsid));
+	assert(snap_fsid.val[0] == 0x01000012);
+	native_vg_on_unmount_abort(&data_mp);
+
+	/* E. Real multi-threaded CAS contention + concurrent snapshot readers */
+	g_mt_data = &data_mp;
+	g_mt_base = &sys_base;
+	atomic_store(&g_mt_stop, false);
+	atomic_store(&g_mt_snap_checks, 0ULL);
+	pthread_t w1, w2, w3, r1;
+	assert(pthread_create(&r1, NULL, mt_reader_worker, NULL) == 0);
+	assert(pthread_create(&w1, NULL, mt_unmount_worker, &data_mp) == 0);
+	assert(pthread_create(&w2, NULL, mt_unmount_worker, &sys_base) == 0);
+	assert(pthread_create(&w3, NULL, mt_unmount_worker, &sys_top) == 0);
+	assert(pthread_join(w1, NULL) == 0);
+	assert(pthread_join(w2, NULL) == 0);
+	assert(pthread_join(w3, NULL) == 0);
+	atomic_store_explicit(&g_mt_stop, true, memory_order_release);
+	assert(pthread_join(r1, NULL) == 0);
+	assert(native_vg_mount_role(&data_mp) == NATIVE_VG_ROLE_DATA);
+	assert(native_vg_mount_role(&sys_base) == NATIVE_VG_ROLE_SYS_BASE);
+	assert(atomic_load(&g_mt_snap_checks) > 0ULL);
+
+	free(atomic_load_explicit(&native_vg_ctx_ptr, memory_order_relaxed));
+	puts("PASS: owner-vg-vfs call-site & MT CAS tests");
+	return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(prefix='vg-vfs-cs-') as td:
+            c_path = Path(td) / 'vg_vfs_cs.c'
+            exe_path = Path(td) / 'vg_vfs_cs'
+            c_path.write_text(harness)
+            build = subprocess.run(
+                [
+                    'clang',
+                    '-std=c11',
+                    '-O1', '-g',
+                    '-pthread',
+                    '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined',
+                    '-fno-omit-frame-pointer',
+                    str(c_path),
+                    '-o', str(exe_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, f'compile failed:\n{build.stderr}')
+            run = subprocess.run([str(exe_path)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, f'run failed:\n{run.stderr}')
+            self.assertIn('PASS: owner-vg-vfs call-site & MT CAS tests', run.stdout)
 
 if __name__ == '__main__':
     unittest.main()
