@@ -45,8 +45,8 @@ index cdad90e..bd11c7d 100644
 +	}
 +#endif
  	native_owner_cache_stage = 3;
- 	error = mount(p, &request, &result);
- 	native_owner_cache_mount_status = error;
+ #if defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS
+ 	/* vfs_mountroot() took one vnode_ref(rootvnode) shared by rootvnode and
 @@ -8447,6 +8464,16 @@ done:
  	int root_recheck = root_authorized && native_verified_block_root_authorized(root_device);
  	native_owner_cache_root_recheck = root_recheck;
